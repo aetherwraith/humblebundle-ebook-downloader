@@ -53,7 +53,14 @@ function buildExplicitFlagSet(args: string[]): Set<string> {
   for (const arg of args) {
     if (!arg.startsWith("-")) continue;
     const eqIdx = arg.indexOf("=");
-    set.add(eqIdx === -1 ? arg : arg.slice(0, eqIdx));
+    const flag = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+    set.add(flag);
+    // Split bundled short flags such as `-nu` -> `-n`, `-u`
+    if (!flag.startsWith("--") && flag.length > 2) {
+      for (const ch of flag.slice(1)) {
+        set.add(`-${ch}`);
+      }
+    }
   }
   return set;
 }
@@ -79,13 +86,15 @@ export function applyConfigAndEnv(
   args: string[],
   env: Record<string, string | undefined>,
   configObj: Partial<Options> = {},
-): void {
+): Set<string> {
   const passedFlags = buildExplicitFlagSet(args);
+  const configuredKeys = new Set<string>();
 
   // 1. Apply .humblerc.json values if not explicitly set on CLI
   for (const [key, value] of Object.entries(configObj)) {
     if (value !== undefined && !isOptionExplicitlySet(key, args, passedFlags)) {
       options[key] = value;
+      configuredKeys.add(key);
     }
   }
 
@@ -99,21 +108,26 @@ export function applyConfigAndEnv(
 
     if (schema.type === "string") {
       options[optKey] = rawVal;
+      configuredKeys.add(optKey);
     } else if (schema.type === "boolean") {
       const lower = rawVal.toLowerCase();
       options[optKey] = lower === "true" || lower === "1" || lower === "yes";
+      configuredKeys.add(optKey);
     } else if (schema.type === "string[]") {
       options[optKey] = rawVal
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
+      configuredKeys.add(optKey);
     } else if (schema.type === "number") {
       const num = Number(rawVal);
       if (!isNaN(num) && num >= 0) {
         options[optKey] = num;
+        configuredKeys.add(optKey);
       }
     }
   }
+  return configuredKeys;
 }
 
 /**
@@ -171,7 +185,12 @@ export async function checkOptions(options: Options): Promise<void> {
   } catch {
     // Ignore if --allow-env is not granted
   }
-  applyConfigAndEnv(options, Deno.args, envObj, rcConfig);
+  const configuredKeys = applyConfigAndEnv(
+    options,
+    Deno.args,
+    envObj,
+    rcConfig,
+  );
 
   if (options.extractClean) {
     options.extract = true;
@@ -218,7 +237,12 @@ export async function checkOptions(options: Options): Promise<void> {
     optionsFileName,
   );
   const optionsToSave = initializeOptionsToSave();
-  processOptions(options, savedOptions as Options, optionsToSave);
+  processOptions(
+    options,
+    savedOptions as Options,
+    optionsToSave,
+    configuredKeys,
+  );
 
   if (options.showConfig) {
     const redacted = {
@@ -294,7 +318,12 @@ export function validateInitialOptions(options: Options): void {
         commandArg === COMMANDS.unclaimed ||
         commandArg === COMMANDS.stats ||
         commandArg === COMMANDS.list ||
-        commandArg === COMMANDS.export));
+        commandArg === COMMANDS.export ||
+        commandArg === COMMANDS.cleanup ||
+        commandArg === COMMANDS.cleanupAudio ||
+        commandArg === COMMANDS.cleanupEbooks ||
+        commandArg === COMMANDS.cleanupTrove ||
+        commandArg === COMMANDS.cleanupVideos));
 
   if (
     argsList.length > 1 ||
@@ -331,8 +360,25 @@ function processOptions(
   options: Options,
   savedOptions: Options,
   optionsToSave: Partial<Options>,
+  configuredKeys?: ReadonlySet<string>,
 ): void {
   const passedFlags = buildExplicitFlagSet(Deno.args);
+
+  if (isNaN(options.parallel) || options.parallel <= 0) {
+    optionError(`Invalid --parallel value: "${options.parallel}"`);
+  }
+  if (
+    options.trashMaxAge !== undefined &&
+    (isNaN(options.trashMaxAge) || options.trashMaxAge < 0)
+  ) {
+    optionError(`Invalid --trash-max-age value: "${options.trashMaxAge}"`);
+  }
+  if (
+    options.httpTimeout !== undefined &&
+    (isNaN(options.httpTimeout) || options.httpTimeout < 0)
+  ) {
+    optionError(`Invalid --http-timeout value: "${options.httpTimeout}"`);
+  }
 
   if (options.minSize && parseSize(options.minSize) === undefined) {
     optionError(`Invalid --min-size value: "${options.minSize}"`);
@@ -394,6 +440,7 @@ function processOptions(
         savedOptions,
         optionsToSave,
         passedFlags,
+        configuredKeys,
       );
     }
   }
@@ -445,6 +492,7 @@ function handleOptionDifferences(
   savedOptions: Options,
   optionsToSave: Partial<Options>,
   passedFlags?: ReadonlySet<string>,
+  configuredKeys?: ReadonlySet<string>,
 ): void {
   if (options[key] !== undefined) {
     optionsToSave[key] = options[key];
@@ -453,11 +501,18 @@ function handleOptionDifferences(
     Object.hasOwn(savedOptions, key) &&
     !isOptionValueEqual(savedOptions[key], options[key])
   ) {
-    if (!isOptionExplicitlySet(key, Deno.args, passedFlags)) {
-      // If not explicitly passed on CLI, use the previously saved option
+    const isExplicitCli = isOptionExplicitlySet(key, Deno.args, passedFlags);
+    const isConfigured = Boolean(configuredKeys?.has(key));
+    if (!isExplicitCli && !isConfigured) {
+      // If not explicitly passed on CLI or via env/.humblerc.json, use the previously saved option
       options[key] = savedOptions[key];
       optionsToSave[key] = savedOptions[key];
-    } else if (!options.yes && Deno.stdin.isTerminal()) {
+    } else if (
+      isExplicitCli &&
+      !options.yes &&
+      !options.json &&
+      Deno.stdin.isTerminal()
+    ) {
       // Explicitly passed on CLI in interactive terminal, prompt to confirm override
       const useNewValue = promptOptionChange(
         key,
@@ -592,6 +647,9 @@ export function generateShellCompletion(
         `complete -c ${programName} -n "__fish_use_subcommand" -a "${cmd}" -d '${desc}'`,
       );
     }
+    lines.push(
+      `complete -c ${programName} -n "__fish_seen_subcommand_from completions" -a "bash zsh fish" -d 'Shell name'`,
+    );
     for (const [key, rawDesc] of Object.entries(argDescriptions)) {
       const kebab = toKebabCase(key);
       const desc = rawDesc.split(".")[0].replace(/'/g, "\\'");
@@ -660,6 +718,10 @@ ${fnName}() {
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
   case "\${prev}" in
+    completions)
+      COMPREPLY=( $(compgen -W "bash zsh fish" -- "\${cur}") )
+      return 0
+      ;;
     -f|--format)
       COMPREPLY=( $(compgen -W "${valueCompletions.format}" -- "\${cur}") )
       return 0

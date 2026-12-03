@@ -95,7 +95,10 @@ export function parseCookieInput(input: string): string {
         const domain = parts[0].toLowerCase();
         const expires = Number(parts[4]);
         if (expires > 0 && expires < nowSec) continue;
-        if (domain.includes("humblebundle.com")) {
+        if (
+          domain === "humblebundle.com" ||
+          domain.endsWith(".humblebundle.com")
+        ) {
           pairs.push(`${parts[5].trim()}=${parts[6].trim()}`);
         }
       } else if (l.includes("_simpleauth_sess")) {
@@ -196,7 +199,10 @@ export function sanitizeFilename(input: string, replacement = ""): string {
     .replace(RESERVED_RE, replacement)
     .replace(WINDOWS_RESERVED_RE, replacement)
     .replace(WINDOWS_TRAILING_RE, replacement);
-  return truncateUtf8Bytes(sanitized, 255);
+  return truncateUtf8Bytes(sanitized, 255).replace(
+    WINDOWS_TRAILING_RE,
+    replacement,
+  );
 }
 
 export const COMIC_BOOK_FORMATS = ["cbz", "cbr", "cb7", "cbt", "cba"];
@@ -333,14 +339,23 @@ export function normalizeAudioFormat(format: string): string {
 }
 
 const VIDEO_QUALITY_RULES: ReadonlyArray<readonly [RegExp, string]> = [
-  [/\b(2160p|4k|uhd)\b|2160p|(?:^|[a-z_-])2160p?(?:[_.-]|$)/i, "2160p"],
-  [/\b(1440p|2k|qhd)\b|1440p|(?:^|[a-z_-])1440p?(?:[_.-]|$)/i, "1440p"],
-  [/\b(1080p|fhd|full\s*hd)\b|1080p|(?:^|[a-z_-])1080p?(?:[_.-]|$)/i, "1080p"],
-  [/\b720p\b|720p|(?:^|[a-z_-])720p?(?:[_.-]|$)/i, "720p"],
-  [/\b480p\b|480p|(?:^|[a-z_-])480p?(?:[_.-]|$)/i, "480p"],
-  [/\b360p\b|360p|(?:^|[a-z_-])360p?(?:[_.-]|$)/i, "360p"],
-  [/\bhd\b/i, "hd"],
-  [/\bsd\b/i, "sd"],
+  [
+    /(?:^|[\W_])(2160p|4k|uhd)(?:$|[\W_])|2160p|(?:^|[a-z_-])2160p?(?:[_.-]|$)/i,
+    "2160p",
+  ],
+  [
+    /(?:^|[\W_])(1440p|2k|qhd)(?:$|[\W_])|1440p|(?:^|[a-z_-])1440p?(?:[_.-]|$)/i,
+    "1440p",
+  ],
+  [
+    /(?:^|[\W_])(1080p|fhd|full\s*hd)(?:$|[\W_])|1080p|(?:^|[a-z_-])1080p?(?:[_.-]|$)/i,
+    "1080p",
+  ],
+  [/(?:^|[\W_])720p(?:$|[\W_])|720p|(?:^|[a-z_-])720p?(?:[_.-]|$)/i, "720p"],
+  [/(?:^|[\W_])480p(?:$|[\W_])|480p|(?:^|[a-z_-])480p?(?:[_.-]|$)/i, "480p"],
+  [/(?:^|[\W_])360p(?:$|[\W_])|360p|(?:^|[a-z_-])360p?(?:[_.-]|$)/i, "360p"],
+  [/(?:^|[\W_])hd(?:$|[\W_])/i, "hd"],
+  [/(?:^|[\W_])sd(?:$|[\W_])/i, "sd"],
 ];
 
 /**
@@ -604,7 +619,7 @@ export function resolveOutputTemplate(
     .filter(Boolean);
 
   if (segments.length === 0) {
-    const fallbackName = sanitizeFilename(vars.filename);
+    const fallbackName = sanitizeFilename(vars.filename) || `file${dotExt}`;
     const downloadPath = resolve(downloadFolder);
     return {
       downloadPath,
@@ -618,7 +633,7 @@ export function resolveOutputTemplate(
     dotExt &&
     !fileName.toLowerCase().endsWith(dotExt.toLowerCase())
   ) {
-    const extBytes = new TextEncoder().encode(dotExt).length;
+    const extBytes = textEncoder.encode(dotExt).length;
     const maxBaseBytes = Math.max(1, 255 - extBytes);
     const basePart =
       sanitizeFilename(truncateUtf8Bytes(fileName, maxBaseBytes)) ||

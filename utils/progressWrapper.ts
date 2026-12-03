@@ -171,7 +171,7 @@ export class MultiBarWrapper {
     this.clearBars();
     this.originalConsole.log(joined);
     this.lastLineCount = 0;
-    this.render(true);
+    this.render();
   }
 
   log(...messages: unknown[]) {
@@ -413,14 +413,15 @@ export class SingleBarWrapper {
 
     let text = "";
     const baseTemplate = ` ${percent}% | ${elapsedStr}/${etaStr} | ${stats} |`;
+    const baseLen = stripAnsi(baseTemplate).length;
     if (this.payload.file) {
-      const maxFileLen = Math.max(
-        12,
-        width - stripAnsi(baseTemplate).length - 18,
-      );
+      const availableForFile = Math.max(4, width - baseLen - 18);
       const rawFile = String(this.payload.file);
-      const displayFile = rawFile.length > maxFileLen
-        ? `...${rawFile.slice(-(maxFileLen - 3))}`
+      const plainFile = stripAnsi(rawFile);
+      const displayFile = plainFile.length > availableForFile
+        ? (availableForFile > 4
+          ? `...${plainFile.slice(-(availableForFile - 3))}`
+          : plainFile.slice(-availableForFile))
         : rawFile;
       text = ` "${displayFile}"`;
     }
@@ -430,7 +431,7 @@ export class SingleBarWrapper {
     // Available space (use visible width without ANSI color codes)
     const template = `${baseTemplate}${text}`;
     const visibleTemplateLen = stripAnsi(template).length;
-    const barWidth = Math.max(width - visibleTemplateLen - 4, 10); // reserve space
+    const barWidth = Math.max(width - visibleTemplateLen - 4, 4); // reserve space
     const clampedPct = Math.max(0, Math.min(pct, 1));
     const filled = Math.round(barWidth * clampedPct);
     const empty = Math.max(0, barWidth - filled);
@@ -438,6 +439,20 @@ export class SingleBarWrapper {
     const barStr = `[${"=".repeat(filled)}${" ".repeat(empty)}]`;
 
     return `${barStr}${template}`;
+  }
+}
+
+/**
+ * Logs a message via `progress.log` when available, falling back to `console.log`.
+ */
+export function progressLog(
+  progress: MultiBarWrapper | undefined,
+  ...args: unknown[]
+): void {
+  if (progress) {
+    progress.log(...args);
+  } else {
+    console.log(...args);
   }
 }
 

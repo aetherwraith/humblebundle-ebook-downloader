@@ -2,7 +2,7 @@ import { cyan, green, red, yellow } from "@std/fmt/colors";
 import { format } from "@std/fmt/bytes";
 import { walk } from "@std/fs/walk";
 import { basename, dirname, extname, relative, resolve } from "@std/path";
-import { getChecksumCacheKey } from "./checksums.ts";
+import { COVER_EXTENSIONS, getChecksumCacheKey } from "./checksums.ts";
 import { cacheFileName, logFileName } from "./constants.ts";
 import {
   compileItemFilters,
@@ -10,7 +10,7 @@ import {
   sanitizeFilename,
   stripFileExtension,
 } from "./generic.ts";
-import { MultiBarWrapper } from "./progressWrapper.ts";
+import { MultiBarWrapper, progressLog } from "./progressWrapper.ts";
 
 import { DownloadInfo, Options, Totals } from "../types/general.ts";
 import { Bundle, Checksums } from "../types/bundle.ts";
@@ -179,6 +179,7 @@ export async function writeJsonFile(
     await Deno.writeTextFile(tmpPath, serialized);
     await Deno.rename(tmpPath, filePath);
   } catch (err) {
+    await Deno.remove(tmpPath).catch(() => {});
     if (isObj) {
       markChecksumCacheDirty(contents as Record<string, Checksums>);
     }
@@ -259,9 +260,9 @@ function buildAllowedCleanPaths(
   filteredBundles: DownloadInfo[],
   options: Options,
   activePartFiles?: ReadonlySet<string>,
-): { allowedPaths: Set<string>; extractedPrefixes: string[] } {
+): { allowedPaths: Set<string>; extractedDirs: Set<string> } {
   const allowedPaths = new Set<string>();
-  const extractedPrefixes: string[] = [];
+  const extractedDirs = new Set<string>();
   allowedPaths.add(resolve(options.downloadFolder, logFileName).toLowerCase());
   if (options.logFile) {
     allowedPaths.add(resolve(options.logFile).toLowerCase());
@@ -271,14 +272,6 @@ function buildAllowedCleanPaths(
       allowedPaths.add(resolve(part).toLowerCase());
     }
   }
-  const COVER_SIDECAR_EXTS = [
-    ".jpg",
-    ".jpeg",
-    ".png",
-    ".webp",
-    ".gif",
-    ".avif",
-  ];
   for (const d of filteredBundles) {
     allowedPaths.add(resolve(d.filePath).toLowerCase());
     // Protect existing .opf/.nfo metadata and cover art sidecars alongside valid library items
@@ -289,7 +282,7 @@ function buildAllowedCleanPaths(
     allowedPaths.add(
       resolve(replaceFileExtension(d.filePath, ".nfo")).toLowerCase(),
     );
-    for (const ext of COVER_SIDECAR_EXTS) {
+    for (const ext of COVER_EXTENSIONS) {
       allowedPaths.add(
         resolve(replaceFileExtension(d.filePath, ext)).toLowerCase(),
       );
@@ -300,25 +293,29 @@ function buildAllowedCleanPaths(
       );
     }
     if (options.extract && isExtractableArchive(d.filePath)) {
-      const dirLower = getExtractedDirPath(d.filePath).toLowerCase();
-      extractedPrefixes.push(`${dirLower.replace(/\\/g, "/")}/`);
-      if (dirLower.includes("\\")) {
-        extractedPrefixes.push(`${dirLower}\\`);
-      }
+      extractedDirs.add(getExtractedDirPath(d.filePath).toLowerCase());
     }
   }
-  return { allowedPaths, extractedPrefixes };
+  return { allowedPaths, extractedDirs };
 }
 
 function isPathAllowedForClean(
   filePath: string,
   allowedPaths: ReadonlySet<string>,
-  extractedPrefixes: readonly string[],
+  extractedDirs: ReadonlySet<string>,
 ): boolean {
   const lowerPath = resolve(filePath).toLowerCase();
   if (allowedPaths.has(lowerPath)) return true;
   if (lowerPath.endsWith(".url")) return true;
-  return extractedPrefixes.some((p) => lowerPath.startsWith(p));
+  if (extractedDirs.size === 0) return false;
+  let dir = dirname(lowerPath);
+  while (true) {
+    if (extractedDirs.has(dir)) return true;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return false;
 }
 
 /**
@@ -365,7 +362,7 @@ export async function clean(
   debugLog("Removing extra files...");
 
   // Create a Set of allowed file paths for O(1) lookup
-  const { allowedPaths, extractedPrefixes } = buildAllowedCleanPaths(
+  const { allowedPaths, extractedDirs } = buildAllowedCleanPaths(
     filteredBundles,
     options,
     activePartFiles,
@@ -375,7 +372,7 @@ export async function clean(
 
   const extraFiles: string[] = [];
   for await (const file of walkExistingFiles(options, true)) {
-    if (!isPathAllowedForClean(file.path, allowedPaths, extractedPrefixes)) {
+    if (!isPathAllowedForClean(file.path, allowedPaths, extractedDirs)) {
       extraFiles.push(file.path);
     }
   }
@@ -500,7 +497,7 @@ export function getCoverSidecarPath(
   try {
     const iconUrl = new URL(download.icon);
     const parsedExt = extname(basename(iconUrl.pathname)).toLowerCase();
-    if ([".jpg", ".jpeg", ".png", ".webp", ".gif"].includes(parsedExt)) {
+    if (COVER_EXTENSIONS.includes(parsedExt)) {
       ext = parsedExt;
     }
   } catch {
@@ -540,7 +537,10 @@ export function downloadCoverArt(
 
     try {
       const resp = await fetch(download.icon!, { signal });
-      if (!resp.ok || !resp.body) return undefined;
+      if (!resp.ok || !resp.body) {
+        await resp.body?.cancel().catch(() => {});
+        return undefined;
+      }
       await ensureDirCached(download.downloadPath);
       const outFile = await Deno.open(coverPath, {
         write: true,
@@ -589,13 +589,15 @@ export async function extractArchive(
   if (!isExtractableArchive(filePath)) return false;
   const destDir = getExtractedDirPath(filePath);
 
-  if (!overwrite) {
-    try {
-      const st = await Deno.stat(destDir);
-      if (st.isDirectory) return true;
-    } catch {
-      // Directory does not exist yet
+  let dirExistedBefore = false;
+  try {
+    const st = await Deno.stat(destDir);
+    if (st.isDirectory) {
+      if (!overwrite) return true;
+      dirExistedBefore = true;
     }
+  } catch {
+    // Directory does not exist yet
   }
 
   await ensureDirCached(destDir);
@@ -616,9 +618,16 @@ export async function extractArchive(
     const { success } = await cmd.output();
     if (success) {
       progress?.debug?.(`Extracted archive: ${filePath} -> ${destDir}`);
+    } else if (!dirExistedBefore) {
+      ensuredDirs.delete(resolve(destDir));
+      await Deno.remove(destDir, { recursive: true }).catch(() => {});
     }
     return success;
   } catch {
+    if (!dirExistedBefore) {
+      ensuredDirs.delete(resolve(destDir));
+      await Deno.remove(destDir, { recursive: true }).catch(() => {});
+    }
     return false;
   }
 }
@@ -871,6 +880,41 @@ export async function pruneTrash(
   if (!dryRun) {
     await deleteEmptyFolders(trashRoot, false);
   }
+
+  // Also prune orphaned .part files older than maxAgeDays across downloadFolder
+  try {
+    for await (
+      const entry of walk(resolve(downloadFolder), {
+        includeDirs: false,
+        includeSymlinks: false,
+        exts: [".part"],
+        skip: [/[\\/]\.trash([\\/]|$)/],
+      })
+    ) {
+      let shouldDelete = cutoffMs === undefined;
+      if (!shouldDelete && cutoffMs !== undefined) {
+        try {
+          const st = await Deno.stat(entry.path);
+          shouldDelete = (st.mtime?.getTime() ?? 0) <= cutoffMs;
+        } catch {
+          shouldDelete = false;
+        }
+      }
+      if (shouldDelete) {
+        removed++;
+        if (dryRun) {
+          progress?.log(
+            `[Dry Run] Would delete stale .part file: ${entry.path}`,
+          );
+        } else {
+          await Deno.remove(entry.path).catch(() => {});
+        }
+      }
+    }
+  } catch {
+    // Ignore walk errors
+  }
+
   return removed;
 }
 
@@ -1564,14 +1608,14 @@ export async function computeAndPrintDiff(
 
   const removedFiles: string[] = [];
   if (!compileItemFilters(options).hasSubsetFilter) {
-    const { allowedPaths, extractedPrefixes } = buildAllowedCleanPaths(
+    const { allowedPaths, extractedDirs } = buildAllowedCleanPaths(
       filteredBundles,
       options,
     );
     try {
       for await (const file of walkExistingFiles(options, true)) {
         if (
-          !isPathAllowedForClean(file.path, allowedPaths, extractedPrefixes)
+          !isPathAllowedForClean(file.path, allowedPaths, extractedDirs)
         ) {
           removedFiles.push(file.path);
         }
@@ -1589,13 +1633,7 @@ export async function computeAndPrintDiff(
     removedFiles,
   };
 
-  const log = (msg: string) => {
-    if (progress) {
-      progress.log(msg);
-    } else {
-      console.log(msg);
-    }
-  };
+  const log = (msg: string) => progressLog(progress, msg);
 
   if (options.json) {
     console.log(JSON.stringify(report, null, 2));

@@ -53,6 +53,7 @@ import {
   getAllBundles,
   getAllTroves,
   sendCompletionWebhook,
+  setDefaultHttpTimeoutSeconds,
 } from "./utils/web.ts";
 import { DownloadInfo, Options, Totals } from "./types/general.ts";
 import { Bundle, Checksums } from "./types/bundle.ts";
@@ -134,6 +135,8 @@ async function main(): Promise<void> {
     orderInfo: newQueue(Math.max(1, Math.min(options.parallel, 5))),
     downloads: newQueue(options.parallel),
   };
+
+  setDefaultHttpTimeoutSeconds(options.httpTimeout);
 
   const totals: Totals = {
     bundles: 0,
@@ -233,6 +236,7 @@ async function main(): Promise<void> {
       checksumProgress.setTotal(checksumProgress.getTotal() + 1);
       queues.fileCheck.add(async () => {
         try {
+          if (signal.aborted) return;
           const cacheKey = getChecksumCacheKey(
             file.path,
             file.name,
@@ -247,8 +251,16 @@ async function main(): Promise<void> {
             (existing.verifiedSize === undefined ||
               existing.verifiedSize === st.size)
           ) {
-            if (cacheKey !== file.name && !checksums[cacheKey]) {
-              checksums[cacheKey] = existing;
+            if (
+              (cacheKey !== file.name && !checksums[cacheKey]) ||
+              existing.verifiedSize === undefined ||
+              (existing.verifiedMtime === undefined && st.mtime)
+            ) {
+              checksums[cacheKey] = {
+                ...existing,
+                verifiedSize: st.size,
+                ...(st.mtime ? { verifiedMtime: st.mtime.getTime() } : {}),
+              };
             }
             return;
           }
@@ -361,11 +373,11 @@ async function main(): Promise<void> {
         progress,
       );
     } else {
-      const previousBundlesForDiff = options.diff
-        ? ((await readJsonFile<Bundle[]>(
-          options.downloadFolder,
-          "bundles.json",
-        )) ?? [])
+      const rawPrevDiff = options.diff
+        ? await readJsonFile<Bundle[]>(options.downloadFolder, "bundles.json")
+        : undefined;
+      const previousBundlesForDiff = Array.isArray(rawPrevDiff)
+        ? rawPrevDiff
         : [];
       allBundles = await getAllBundles(options, totals, queues, progress);
       if (command !== COMMANDS.unclaimed) {

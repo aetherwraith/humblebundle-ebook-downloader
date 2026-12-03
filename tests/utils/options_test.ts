@@ -231,4 +231,14 @@ Deno.test("generateShellCompletion - zsh includes short flags, --no- options, an
   assertEquals(zsh.includes("--no-dedup["), true);
   assertEquals(zsh.includes("{-f,--format}"), true);
   assertEquals(zsh.includes("cleanuptrash"), true);
+
+  const fish = generateShellCompletion("fish");
+  assertEquals(fish.includes("-l no-dedup"), true);
+  assertEquals(fish.includes("bash zsh fish"), true);
+});
+
+Deno.test("isOptionExplicitlySet - detects bundled short flags like -nu", () => {
+  assertEquals(isOptionExplicitlySet("dryRun", ["-nu"]), true);
+  assertEquals(isOptionExplicitlySet("update", ["-nu"]), true);
+  assertEquals(isOptionExplicitlySet("verbose", ["-nu"]), false);
 });

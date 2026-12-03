@@ -197,6 +197,7 @@ export async function checkSignatureMatch(
     cacheKey,
     previousEntry,
   );
+  if (!download.sha1 && !download.md5) return true;
   const verified = isHashVerified(download, hash);
   if (verified) return true;
 
@@ -211,6 +212,7 @@ export async function checkSignatureMatch(
 
   // If this file already had a recorded API hash mismatch and the file on disk
   // still matches that cached entry's hash and size (if recorded), skip re-downloading.
+  let rehashedFromDisk: Checksums | undefined;
   if (previousEntry?.hashErrors && previousEntry.hashErrors > 0) {
     const fileMtime = stat.mtime?.getTime();
     // Zero-read fast path: if size and mtime match the previously verified download on disk
@@ -226,20 +228,20 @@ export async function checkSignatureMatch(
     }
 
     // Reuse diskHash if getOrComputeChecksum already hashed the file on this call;
-    // otherwise hash once now.
-    const diskHash = fromDisk
+    // otherwise hash both algorithms once now so we don't re-read the file if it changed.
+    rehashedFromDisk = fromDisk
       ? hash
       : await checksum(download.filePath, progress, stat.size, {
-        sha1: Boolean(previousEntry.sha1),
-        md5: Boolean(previousEntry.md5),
+        sha1: true,
+        md5: true,
       });
     if (!fromDisk) totals.checksums++;
 
     if (
       (!previousEntry.verifiedSize ||
         previousEntry.verifiedSize === stat.size) &&
-      ((previousEntry.sha1 && previousEntry.sha1 === diskHash.sha1) ||
-        (previousEntry.md5 && previousEntry.md5 === diskHash.md5))
+      ((previousEntry.sha1 && previousEntry.sha1 === rehashedFromDisk.sha1) ||
+        (previousEntry.md5 && previousEntry.md5 === rehashedFromDisk.md5))
     ) {
       if (fileMtime !== undefined) {
         previousEntry.verifiedMtime = fileMtime;
@@ -252,8 +254,8 @@ export async function checkSignatureMatch(
   }
 
   // Otherwise, record the hash mismatch and compute the actual disk file hash only if we didn't just hash from disk
-  let diskHash = hash;
-  if (previousEntry && !fromDisk) {
+  let diskHash = rehashedFromDisk ?? hash;
+  if (previousEntry && !fromDisk && !rehashedFromDisk) {
     diskHash = await checksum(download.filePath, progress, stat.size, {
       sha1: true,
       md5: true,
@@ -391,15 +393,19 @@ export function buildChecksumHashIndex(
   return index;
 }
 
-export const SIDECAR_EXTENSIONS = [
-  ".opf",
-  ".nfo",
+export const COVER_EXTENSIONS = [
   ".jpg",
   ".jpeg",
   ".png",
   ".webp",
   ".gif",
   ".avif",
+];
+
+export const SIDECAR_EXTENSIONS = [
+  ".opf",
+  ".nfo",
+  ...COVER_EXTENSIONS,
 ];
 
 function findCandidateCacheKeys(

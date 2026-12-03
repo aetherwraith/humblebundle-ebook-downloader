@@ -518,3 +518,47 @@ Deno.test("validateFileStructure - validates audio and video magic headers", asy
     await Deno.remove(tempDir, { recursive: true }).catch(() => {});
   }
 });
+
+Deno.test("checkSignatureMatch - returns true when API omits both sha1 and md5", async () => {
+  const tempDir = await Deno.makeTempDir();
+  try {
+    const filePath = `${tempDir}/no_hash.epub`;
+    await Deno.writeTextFile(filePath, "valid content");
+    const checksums: Record<string, Checksums> = {};
+    const totals: Totals = {
+      bundles: 0,
+      checksums: 0,
+      checksumsLoaded: 0,
+      hashErrors: 0,
+      preFilteredDownloads: 0,
+      filteredDownloads: 0,
+      removedFiles: 0,
+      removedChecksums: 0,
+      downloads: 0,
+      doneDownloads: 0,
+    };
+    const dl = {
+      name: "No Hash",
+      bundle: "Bundle",
+      gameKey: "gk",
+      machineName: "m",
+      fileName: "no_hash.epub",
+      downloadPath: tempDir,
+      filePath,
+      url: new URL("https://example.com/no_hash.epub"),
+      structName: "EPUB",
+      date: new Date(),
+    } as DownloadInfo;
+    const ok = await checkSignatureMatch(
+      dl,
+      checksums,
+      new MultiBarWrapper({ quietTerminal: true }),
+      totals,
+      tempDir,
+    );
+    assertEquals(ok, true);
+    assertEquals(totals.hashErrors, 0);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true }).catch(() => {});
+  }
+});

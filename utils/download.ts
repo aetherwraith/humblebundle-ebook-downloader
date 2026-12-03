@@ -1,3 +1,4 @@
+import { newQueue } from "@henrygd/queue";
 import { retry, RetryError } from "@std/async";
 import { cyan } from "@std/fmt/colors";
 import { resolve } from "@std/path/resolve";
@@ -58,6 +59,8 @@ function recordFailedDownload(
   });
 }
 
+const extractionQueue = newQueue(2);
+
 /**
  * Removes any currently active `.part` files synchronously (called on SIGINT/SIGTERM).
  */
@@ -109,15 +112,24 @@ export async function doDownload(
   const resumePartPath = `${filePath}.part`;
   await ensureDirCached(download.downloadPath);
 
-  // Check if an interrupted .part file already exists for HTTP Range resume
+  // Claim the resumable .part path before inspecting/requesting HTTP Range so
+  // concurrent workers never send Range against a file owned by another worker.
+  const canResumePart = !activePartFiles.has(resumePartPath);
+  const partPath = canResumePart
+    ? resumePartPath
+    : `${filePath}.${crypto.randomUUID()}.part`;
+  activePartFiles.add(partPath);
+
   let existingPartSize = 0;
-  try {
-    const partStat = await Deno.stat(resumePartPath);
-    if (partStat.isFile && partStat.size > 0) {
-      existingPartSize = partStat.size;
+  if (canResumePart) {
+    try {
+      const partStat = await Deno.stat(partPath);
+      if (partStat.isFile && partStat.size > 0) {
+        existingPartSize = partStat.size;
+      }
+    } catch {
+      // No existing .part file
     }
-  } catch {
-    // No existing .part file
   }
 
   const fetchWithRange = (url: URL, offset: number) => {
@@ -128,20 +140,30 @@ export async function doDownload(
     return fetch(url, { signal, headers });
   };
 
-  let req = await fetchWithRange(download.url, existingPartSize);
+  const handle416 = async (
+    resp: Response,
+    url: URL,
+  ): Promise<Response> => {
+    if (resp.status === 416 && existingPartSize > 0) {
+      await resp.body?.cancel().catch(() => {});
+      await Deno.remove(partPath).catch(() => {});
+      existingPartSize = 0;
+      return fetchWithRange(url, 0);
+    }
+    return resp;
+  };
 
-  if (req.status === 416 && existingPartSize > 0) {
-    // Range Not Satisfiable: remove stale .part and retry from 0
-    await Deno.remove(resumePartPath).catch(() => {});
-    existingPartSize = 0;
-    req = await fetchWithRange(download.url, 0);
-  }
+  let req = await handle416(
+    await fetchWithRange(download.url, existingPartSize),
+    download.url,
+  );
 
   if (!req.ok) {
     if (
       (req.status === 403 || req.status === 401 || req.status === 404) &&
       options
     ) {
+      await req.body?.cancel().catch(() => {});
       progressDebug(
         progress,
         `URL expired for ${download.fileName}, refreshing...`,
@@ -155,18 +177,18 @@ export async function doDownload(
           true,
         )
         : await refreshDownloadUrl(download, options, true);
-      req = await fetchWithRange(download.url, existingPartSize);
-      if (req.status === 416 && existingPartSize > 0) {
-        await Deno.remove(resumePartPath).catch(() => {});
-        existingPartSize = 0;
-        req = await fetchWithRange(download.url, 0);
-      }
+      req = await handle416(
+        await fetchWithRange(download.url, existingPartSize),
+        download.url,
+      );
       if (!req.ok) {
+        await req.body?.cancel().catch(() => {});
         throw new Error(
           `Failed to download after refresh: HTTP ${req.status} ${req.statusText}`,
         );
       }
     } else {
+      await req.body?.cancel().catch(() => {});
       throw new Error(`HTTP ${req.status}: ${req.statusText}`);
     }
   }
@@ -177,11 +199,12 @@ export async function doDownload(
     const totalMatch = cr?.match(/\/(\d+)$/);
     if (totalMatch && Number(totalMatch[1]) !== download.file_size) {
       await req.body?.cancel().catch(() => {});
-      await Deno.remove(resumePartPath).catch(() => {});
+      await Deno.remove(partPath).catch(() => {});
       existingPartSize = 0;
       isPartial = false;
       req = await fetchWithRange(download.url, 0);
       if (!req.ok) {
+        await req.body?.cancel().catch(() => {});
         throw new Error(`HTTP ${req.status}: ${req.statusText}`);
       }
     }
@@ -195,15 +218,9 @@ export async function doDownload(
     throw new Error("Response body is empty");
   }
 
-  // Use the resumable .part path unless another worker already has it open in activePartFiles
-  const partPath = !activePartFiles.has(resumePartPath)
-    ? resumePartPath
-    : `${filePath}.${crypto.randomUUID()}.part`;
-  activePartFiles.add(partPath);
-
   const saveFile = await Deno.open(
     partPath,
-    isPartial && partPath === resumePartPath
+    isPartial
       ? { read: true, write: true, create: true, append: true }
       : { read: true, write: true, create: true, truncate: true },
   );
@@ -566,17 +583,19 @@ export function downloadItems(
         if (!options?.dryRun) {
           await applyPostDownloadSidecars(download, false, options, signal);
           if (options?.extract) {
-            queues.downloads.add(async () => {
-              if (signal?.aborted) return;
-              const extracted = await extractArchive(
-                download.filePath,
-                false,
-                progress,
-              ).catch(() => false);
-              if (extracted && options?.extractClean) {
-                await Deno.remove(download.filePath).catch(() => {});
-              }
-            });
+            queues.downloads.add(() =>
+              extractionQueue.add(async () => {
+                if (signal?.aborted) return;
+                const extracted = await extractArchive(
+                  download.filePath,
+                  false,
+                  progress,
+                ).catch(() => false);
+                if (extracted && options?.extractClean) {
+                  await Deno.remove(download.filePath).catch(() => {});
+                }
+              })
+            );
           }
         }
         totals.doneDownloads++;
@@ -657,6 +676,40 @@ export function verifyItems(
           throw new Error("Not a regular file");
         }
       } catch {
+        if (
+          options?.extract &&
+          options?.extractClean &&
+          isExtractableArchive(download.filePath)
+        ) {
+          const extractedDir = getExtractedDirPath(download.filePath);
+          const cacheKey = getChecksumCacheKey(
+            download.filePath,
+            download.fileName,
+            options?.downloadFolder,
+          );
+          const cached = getChecksumEntry(
+            checksums,
+            cacheKey,
+            download.fileName,
+          );
+          if (
+            cached &&
+            ((download.sha1 || download.md5)
+              ? isHashVerified(download, cached)
+              : Boolean(cached.verifiedSize))
+          ) {
+            try {
+              const dirStat = await Deno.stat(extractedDir);
+              if (dirStat.isDirectory) {
+                totals.doneDownloads++;
+                verifyProgress.increment();
+                return;
+              }
+            } catch {
+              // Extracted directory also missing; fall through to fail/repair
+            }
+          }
+        }
         progressDebug(progress, `Missing file on disk: ${download.filePath}`);
         failOrRepair("missing on disk", "Missing on disk");
         return;

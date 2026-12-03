@@ -77,6 +77,7 @@ export interface Options extends Record<string, unknown> {
   trashMaxAge?: number;
   prune?: boolean;
   externalLinks?: boolean;
+  httpTimeout?: number;
 }
 
 /**

@@ -201,7 +201,12 @@ function registerChunkPaths(routeKey: string, text: string): string[] {
   return knownChunkPathsByRoute.get(routeKey) ?? [];
 }
 
-const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
+let defaultHttpTimeoutMs = 30_000;
+
+export function setDefaultHttpTimeoutSeconds(seconds?: number): void {
+  if (seconds === undefined || isNaN(seconds)) return;
+  defaultHttpTimeoutMs = seconds <= 0 ? 0 : Math.round(seconds * 1000);
+}
 
 function parseRetryAfterMs(headerVal: string | null): number | undefined {
   if (!headerVal) return undefined;
@@ -231,10 +236,12 @@ export async function fetchWithRetry(
   while (attempt < maxAttempts) {
     attempt++;
     try {
-      const timeoutSignal = AbortSignal.timeout(DEFAULT_HTTP_TIMEOUT_MS);
-      const signal = init?.signal
+      const timeoutSignal = defaultHttpTimeoutMs > 0
+        ? AbortSignal.timeout(defaultHttpTimeoutMs)
+        : undefined;
+      const signal = init?.signal && timeoutSignal
         ? AbortSignal.any([init.signal, timeoutSignal])
-        : timeoutSignal;
+        : (init?.signal ?? timeoutSignal);
       const response = await fetch(url, { ...init, signal });
       if (
         (response.status === 429 || response.status >= 500) &&
@@ -305,11 +312,15 @@ function getRscHeaders(baseHeaders: Headers): Headers {
 }
 
 let actionIdsLoadPromise: Promise<void> | undefined;
+let actionIdsLoadedFolder: string | undefined;
 const inFlightActionIdLookups = new Map<string, Promise<string>>();
 
 async function ensureActionIdsLoaded(options: Options): Promise<void> {
   if (!options.downloadFolder) return;
-  if (!actionIdsLoadPromise) {
+  if (
+    !actionIdsLoadPromise || actionIdsLoadedFolder !== options.downloadFolder
+  ) {
+    actionIdsLoadedFolder = options.downloadFolder;
     actionIdsLoadPromise = (async () => {
       try {
         const saved = await readJsonFile(
@@ -401,6 +412,11 @@ async function resolveNextActionId(
               nextActionIdCache.set(m[2], m[1]);
               discoveredNew = true;
             }
+          }
+          const cachedAfterScan = nextActionIdCache.get(actionName);
+          if (cachedAfterScan) {
+            await persistActionIds(options);
+            return cachedAfterScan;
           }
           const match = js.match(actionRe);
           if (match?.[1]) {
@@ -624,6 +640,23 @@ function findObjectWithKeys(
   return undefined;
 }
 
+async function decodeRscOrHtmlResponse(
+  response: Response,
+  routePath: string,
+): Promise<Uint8Array> {
+  const contentType = response.headers.get("content-type") ?? "";
+  if (contentType.includes("text/x-component")) {
+    const flightBytes = new Uint8Array(await response.arrayBuffer());
+    if (!knownChunkPathsByRoute.has(routePath)) {
+      registerChunkPaths(routePath, textDecoder.decode(flightBytes));
+    }
+    return flightBytes;
+  }
+  const html = await response.text();
+  registerChunkPaths(routePath, html);
+  return extractFlightBytesFromHtml(html);
+}
+
 /**
  * Fetches `/home/library` and extracts `UserLibrary` props (`vaultItems` and `bundleItems`).
  * Verifies authentication if the library payload is absent.
@@ -636,23 +669,13 @@ async function fetchUserLibraryProps(
     headers,
   });
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     throw new Error(
       `Failed to fetch Humble Library: HTTP ${response.status} ${response.statusText}. Please verify your cookie.txt / auth token.`,
     );
   }
 
-  const contentType = response.headers.get("content-type") ?? "";
-  let flightBytes: Uint8Array;
-  if (contentType.includes("text/x-component")) {
-    flightBytes = new Uint8Array(await response.arrayBuffer());
-    if (!knownChunkPathsByRoute.has(LIBRARY_PATH)) {
-      registerChunkPaths(LIBRARY_PATH, textDecoder.decode(flightBytes));
-    }
-  } else {
-    const html = await response.text();
-    registerChunkPaths(LIBRARY_PATH, html);
-    flightBytes = extractFlightBytesFromHtml(html);
-  }
+  const flightBytes = await decodeRscOrHtmlResponse(response, LIBRARY_PATH);
 
   const rows = parseRscStream(flightBytes);
   for (const [, rowVal] of rows) {
@@ -879,20 +902,10 @@ export async function fetchBundleDetails(
       );
     }
 
-    let flightBytes: Uint8Array;
-    if (contentType.includes("text/x-component")) {
-      flightBytes = new Uint8Array(await response.arrayBuffer());
-      if (!knownChunkPathsByRoute.has("/home/library/[id]")) {
-        registerChunkPaths(
-          "/home/library/[id]",
-          textDecoder.decode(flightBytes),
-        );
-      }
-    } else {
-      const html = await response.text();
-      registerChunkPaths("/home/library/[id]", html);
-      flightBytes = extractFlightBytesFromHtml(html);
-    }
+    const flightBytes = await decodeRscOrHtmlResponse(
+      response,
+      "/home/library/[id]",
+    );
 
     const rows = parseRscStream(flightBytes);
     for (const [, rowVal] of rows) {
@@ -1581,10 +1594,7 @@ export async function getAllBundles(
             }); falling back to cached bundles.json`,
           );
           totals.bundles = existingDiskBundles.length;
-          return existingDiskBundles.sort(
-            (a, b) =>
-              new Date(b.created).valueOf() - new Date(a.created).valueOf(),
-          );
+          return sortBundlesByCreatedDesc(existingDiskBundles);
         }
         throw err;
       }
@@ -1622,11 +1632,17 @@ export async function getAllBundles(
 
   const needsKeyOnlyBundles = cmd === COMMANDS.bundles ||
     cmd === COMMANDS.unclaimed;
-  const cachedKeys = new Set(cachedBundles.map((b) => b.gamekey));
+  const cachedKeysLower = new Set(
+    cachedBundles.map((b) => b.gamekey.toLowerCase()),
+  );
+  const allLiveBundleIdsLower = new Set(
+    [...allLiveBundleIds].map((id) => id.toLowerCase()),
+  );
 
   const idsToFetch = [...allLiveBundleIds].filter((id) => {
-    if (cachedKeys.has(id)) return false;
-    if (targetBundleKeys && !targetBundleKeys.has(id.toLowerCase())) {
+    const lowerId = id.toLowerCase();
+    if (cachedKeysLower.has(lowerId)) return false;
+    if (targetBundleKeys && !targetBundleKeys.has(lowerId)) {
       return false;
     }
     if (!needsKeyOnlyBundles && !downloadableBundleIds.has(id)) {
@@ -1637,7 +1653,7 @@ export async function getAllBundles(
 
   const liveBundles: Bundle[] = cachedBundles.filter(
     (b) =>
-      allLiveBundleIds.has(b.gamekey) &&
+      allLiveBundleIdsLower.has(b.gamekey.toLowerCase()) &&
       (!targetBundleKeys || targetBundleKeys.has(b.gamekey.toLowerCase())),
   );
 
@@ -1736,10 +1752,12 @@ export async function getAllBundles(
     if (targetBundleKeys) {
       const mergedMap = new Map<string, Bundle>();
       for (const b of existingDiskBundles) {
-        if (isMigratedPlatformKey(b.gamekey)) mergedMap.set(b.gamekey, b);
+        if (isMigratedPlatformKey(b.gamekey)) {
+          mergedMap.set(b.gamekey.toLowerCase(), b);
+        }
       }
-      for (const b of liveBundles) mergedMap.set(b.gamekey, b);
-      for (const b of legacyPool) mergedMap.set(b.gamekey, b);
+      for (const b of liveBundles) mergedMap.set(b.gamekey.toLowerCase(), b);
+      for (const b of legacyPool) mergedMap.set(b.gamekey.toLowerCase(), b);
       if (bundlesFlushPromise) await bundlesFlushPromise;
       await writeJsonFile(
         options.downloadFolder,
@@ -1779,33 +1797,36 @@ export function convertVaultItemsToTroves(
 
       for (const dl of ent.downloads ?? []) {
         const platform = dl.platform?.toLowerCase();
-        const st = dl.downloadStruct?.[0];
-        if (!platform || !st?.url?.web) continue;
+        if (!platform) continue;
+        const structs = (dl.downloadStruct ?? []).filter((s) => s?.url?.web);
+        for (let idx = 0; idx < structs.length; idx++) {
+          const st = structs[idx];
+          const tsIso = st.uploadedAt ?? dl.updatedAt ?? dl.createdAt;
+          const tsSec = tsIso ? Math.floor(Date.parse(tsIso) / 1000) : 0;
+          if (
+            !isNaN(tsSec) && tsSec > 0 &&
+            (dateAddedSec === 0 || tsSec < dateAddedSec)
+          ) {
+            dateAddedSec = tsSec;
+          }
 
-        const tsIso = st.uploadedAt ?? dl.updatedAt ?? dl.createdAt;
-        const tsSec = tsIso ? Math.floor(Date.parse(tsIso) / 1000) : 0;
-        if (
-          !isNaN(tsSec) && tsSec > 0 &&
-          (dateAddedSec === 0 || tsSec < dateAddedSec)
-        ) {
-          dateAddedSec = tsSec;
+          const mapKey = idx === 0 ? platform : `${platform}_${idx}`;
+          downloadsMap[mapKey] = {
+            uploaded_at: !isNaN(tsSec) ? tsSec : 0,
+            name: st.name ?? "ZIP",
+            url: {
+              web: st.url!.web!,
+              bittorrent: st.url!.bittorrent ?? "",
+            },
+            timestamp: st.timestamp ?? (!isNaN(tsSec) ? tsSec : 0),
+            machine_name: dl.key ?? `${subProductId}_${mapKey}`,
+            file_size: st.fileSize ?? 0,
+            small: st.small ?? 0,
+            size: st.size ?? "",
+            md5: st.md5 ?? "",
+            sha1: st.sha1 ?? undefined,
+          };
         }
-
-        downloadsMap[platform] = {
-          uploaded_at: !isNaN(tsSec) ? tsSec : 0,
-          name: st.name ?? "ZIP",
-          url: {
-            web: st.url.web,
-            bittorrent: st.url.bittorrent ?? "",
-          },
-          timestamp: st.timestamp ?? (!isNaN(tsSec) ? tsSec : 0),
-          machine_name: dl.key ?? `${subProductId}_${platform}`,
-          file_size: st.fileSize ?? 0,
-          small: st.small ?? 0,
-          size: st.size ?? "",
-          md5: st.md5 ?? "",
-          sha1: st.sha1 ?? undefined,
-        };
       }
 
       if (Object.keys(downloadsMap).length > 0) {
@@ -2033,12 +2054,14 @@ export async function sendCompletionWebhook(
       2,
     );
     if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
       progressDebug(
         progress,
         `Webhook returned HTTP ${resp.status} ${resp.statusText}`,
       );
       return false;
     }
+    await resp.body?.cancel().catch(() => {});
     progressDebug(progress, `Sent completion webhook to ${webhookUrl}`);
     return true;
   } catch (err) {

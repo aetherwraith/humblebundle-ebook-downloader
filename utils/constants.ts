@@ -196,7 +196,6 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   diff: {
     type: "boolean",
     default: false,
-    alias: "diff",
     noSave: true,
     description:
       "Show a summary of new bundles, migrated orders, changed hashes, and files to be removed",
@@ -298,7 +297,6 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   deep: {
     type: "boolean",
     default: false,
-    alias: "deep",
     noSave: true,
     description:
       "Perform deep structural archive/ebook validation (PDF/ZIP/EPUB/CBZ/CBR headers & trailers) during verify/repair",
@@ -313,7 +311,6 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   },
   webhook: {
     type: "string",
-    alias: "webhook",
     noSave: true,
     description:
       "POST run summary JSON to this URL when a sync/repair run completes",
@@ -325,11 +322,19 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     description:
       "Maximum total download bandwidth speed across workers (e.g. 5MB, 500KB)",
   },
+  httpTimeout: {
+    type: "number",
+    default: 30,
+    alias: "http-timeout",
+    noSave: true,
+    description:
+      "HTTP request timeout in seconds for API metadata calls (0 disables)",
+  },
   outputTemplate: {
     type: "string",
     alias: "output-template",
     description:
-      "Custom path template using {bundle}, {publisher}, {product}, {format}, {ext}, {year}, {month}, {day}, {date}, {gamekey}, {filename}",
+      "Custom path template using {bundle}, {publisher}, {product}, {title}, {platform}, {format}, {ext}, {year}, {month}, {day}, {date}, {gamekey}, {filename}",
   },
   json: {
     type: "boolean",
@@ -377,14 +382,12 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   },
   since: {
     type: "string",
-    alias: "since",
     noSave: true,
     description:
       "Only include bundles/items created or updated on or after this date (e.g. 2025-01-01)",
   },
   before: {
     type: "string",
-    alias: "before",
     noSave: true,
     description:
       "Only include bundles/items created or updated on or before this date (e.g. 2025-12-31)",

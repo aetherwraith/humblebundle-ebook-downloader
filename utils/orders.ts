@@ -403,7 +403,6 @@ function createDownloadInfo(
   }
   const useTorrent = Boolean(options.torrent && struct.url.bittorrent);
   const rawTargetUrl = useTorrent ? struct.url.bittorrent! : struct.url.web;
-  const isAbsoluteUrl = /^https?:\/\//i.test(rawTargetUrl);
   const url = new URL(rawTargetUrl, "https://www.humblebundle.com/");
   const rawBaseName = decodeURIComponent(basename(url.pathname));
   let resolvedExt: string;
@@ -454,9 +453,10 @@ function createDownloadInfo(
       const suffix = disambiguateHumanExt
         ? ` (${deriveSiblingQualifier(struct, rawBaseName)})`
         : "";
-      fileName = sanitizeFilename(
-        `${subProduct.human_name}${suffix}${resolvedExt}`,
-      );
+      const safeTitle = sanitizeFilename(subProduct.human_name) ||
+        "Unknown Product";
+      fileName = sanitizeFilename(`${safeTitle}${suffix}${resolvedExt}`) ||
+        `file${resolvedExt}`;
     } else {
       fileName = sanitizeFilename(rawBaseName);
     }
@@ -484,7 +484,7 @@ function createDownloadInfo(
     downloadPath,
     filePath,
     url,
-    ...(!isAbsoluteUrl ? { webFilename: rawTargetUrl } : {}),
+    webFilename: rawTargetUrl,
     sha1: struct.sha1,
     md5: struct.md5,
     structName: struct.name ?? fileName,
@@ -544,9 +544,14 @@ export function filterBundles(
       const sanitizedProductName = options.productFolders
         ? sanitizeFilename(subProduct.human_name)
         : "";
-      const activeDownloads = subProduct.downloads.filter((d) =>
-        platforms.includes(d.platform)
-      );
+      const platformRank = new Map<string, number>();
+      platforms.forEach((p, idx) => platformRank.set(p, idx));
+      const activeDownloads = subProduct.downloads
+        .filter((d) => platformRank.has(d.platform))
+        .sort((a, b) =>
+          (platformRank.get(a.platform) ?? Infinity) -
+          (platformRank.get(b.platform) ?? Infinity)
+        );
 
       for (const download of activeDownloads) {
         let structsToAdd: DownloadStruct[] = [];
@@ -563,11 +568,14 @@ export function filterBundles(
               }
             }
           } else {
+            const seenStructs = new Set<DownloadStruct>();
             for (const format of formats) {
-              const matchingStructs = download.download_struct.filter((s) =>
-                isMatchingEbookStruct(s, format)
-              );
-              structsToAdd.push(...matchingStructs);
+              for (const s of download.download_struct) {
+                if (!seenStructs.has(s) && isMatchingEbookStruct(s, format)) {
+                  seenStructs.add(s);
+                  structsToAdd.push(s);
+                }
+              }
             }
           }
           // In `all` mode, if an item in `platform: "ebook"` had no ebook format match
@@ -611,9 +619,10 @@ export function filterBundles(
           const parsedUpload = struct.uploaded_at
             ? new Date(struct.uploaded_at)
             : bundleDate;
-          const itemDate = isNaN(parsedUpload.getTime())
+          const uploadedAt = isNaN(parsedUpload.getTime())
             ? bundleDate
             : parsedUpload;
+          const itemDate = uploadedAt > bundleDate ? uploadedAt : bundleDate;
           if (!filters.matchesDate(itemDate)) continue;
 
           let disambiguate = false;

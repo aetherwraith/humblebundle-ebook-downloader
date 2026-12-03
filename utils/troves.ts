@@ -3,6 +3,7 @@ import { basename, extname, resolve } from "@std/path";
 import { MultiBarWrapper } from "./progressWrapper.ts";
 import {
   compileItemFilters,
+  COMPOUND_EXTENSIONS,
   resolveOutputTemplate,
   sanitizeFilename,
   sortDownloads,
@@ -38,6 +39,7 @@ export function filterTroves(
     } bundles containing downloadable items`,
   );
   const downloads: DownloadInfo[] = [];
+  const seenFilePaths = new Set<string>();
 
   const platforms = [...new Set(options.platform ?? [])];
   const filters = compileItemFilters(options);
@@ -62,7 +64,7 @@ export function filterTroves(
     for (const platform of platforms) {
       if (!Object.hasOwn(trove.downloads, platform)) continue;
       const download = trove.downloads[platform];
-      if (!download) continue;
+      if (!download?.url?.web) continue;
       if (!filters.matchesSize(download.file_size)) continue;
 
       const rawTimestamp = download.uploaded_at || download.timestamp ||
@@ -74,13 +76,25 @@ export function filterTroves(
       if (isNaN(itemDate.getTime())) continue;
       if (!filters.matchesDate(itemDate)) continue;
 
+      const useTorrent = Boolean(options.torrent && download.url.bittorrent);
+      const rawTargetUrl = useTorrent
+        ? download.url.bittorrent!
+        : download.url.web;
       const placeholderUrl = new URL(
-        download.url.web,
+        rawTargetUrl,
         "https://www.humblebundle.com/",
       );
-      const rawBaseName = decodeURIComponent(basename(placeholderUrl.pathname));
-      const compoundMatch = rawBaseName.match(/\.(tar\.(?:gz|bz2|xz))$/i);
-      const ext = compoundMatch ? `.${compoundMatch[1]}` : extname(rawBaseName);
+      let rawBaseName = decodeURIComponent(basename(placeholderUrl.pathname));
+      if (useTorrent && !rawBaseName.toLowerCase().endsWith(".torrent")) {
+        rawBaseName = `${rawBaseName}.torrent`;
+      }
+      const lowerBase = rawBaseName.toLowerCase();
+      const matchedCompound = COMPOUND_EXTENSIONS.find((c) =>
+        lowerBase.endsWith(c)
+      );
+      const ext = useTorrent
+        ? ".torrent"
+        : (matchedCompound ?? extname(rawBaseName));
 
       let fileName: string;
       let downloadPath: string;
@@ -103,7 +117,7 @@ export function filterTroves(
             gamekey: trove.machine_name,
             platform,
             filename: options.humanFileNames
-              ? `${sanitizedTroveName}${ext}`
+              ? `${sanitizedTroveName || "trove_item"}${ext}`
               : rawBaseName,
           },
         );
@@ -112,11 +126,15 @@ export function filterTroves(
         filePath = resolved.filePath;
       } else {
         fileName = options.humanFileNames
-          ? `${sanitizedTroveName}${ext}`
+          ? sanitizeFilename(`${sanitizedTroveName || "trove_item"}${ext}`)
           : sanitizeFilename(rawBaseName);
         downloadPath = resolve(resolvedDownloadFolder, sanitizedTroveName);
         filePath = resolve(downloadPath, fileName);
       }
+
+      const filePathLower = filePath.toLowerCase();
+      if (seenFilePaths.has(filePathLower)) continue;
+      seenFilePaths.add(filePathLower);
 
       totals.preFilteredDownloads++;
       downloads.push({
@@ -131,9 +149,7 @@ export function filterTroves(
         downloadPath,
         filePath,
         url: placeholderUrl,
-        webFilename: options.torrent && download.url.bittorrent
-          ? download.url.bittorrent
-          : download.url.web,
+        webFilename: rawTargetUrl,
         sha1: download.sha1,
         md5: download.md5,
         structName: fileName,

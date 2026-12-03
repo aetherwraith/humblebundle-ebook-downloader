@@ -9,6 +9,7 @@ import {
   normalizeBundleKey,
   normalizeFormat,
   parseBundleKeys,
+  parseCookieInput,
   parseDateOption,
   parseSize,
   replaceFileExtension,
@@ -189,4 +190,26 @@ Deno.test("normalizeBundleKey & parseBundleKeys - extracts gamekeys from raw str
     "KeyTwo, KeyThree",
   ]);
   assertEquals([...(parsed ?? [])], ["keyone", "keytwo", "keythree"]);
+});
+
+Deno.test("detectVideoQuality, parseCookieInput & resolveOutputTemplate - edge cases", () => {
+  assertEquals(detectVideoQuality("Course_4k_Part1.mp4"), "2160p");
+  assertEquals(detectVideoQuality("video_hd.mp4"), "hd");
+
+  const netscapeCookies = [
+    ".not-humblebundle.com\tTRUE\t/\tTRUE\t0\tevil\t1",
+    ".humblebundle.com\tTRUE\t/\tTRUE\t0\t_simpleauth_sess\tabc123",
+  ].join("\n");
+  assertEquals(parseCookieInput(netscapeCookies), "_simpleauth_sess=abc123");
+
+  const emptyTpl = resolveOutputTemplate("/tmp/dl", "{filename}", {
+    bundle: "B",
+    publisher: "P",
+    product: "Prod",
+    format: "EPUB",
+    ext: "epub",
+    year: "2026",
+    filename: "CON",
+  });
+  assertEquals(emptyTpl.fileName, "file.epub");
 });
