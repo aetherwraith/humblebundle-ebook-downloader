@@ -174,8 +174,14 @@ export class MultiBarWrapper {
     this.render();
   }
 
+  private formatMessages(messages: unknown[]): string {
+    return messages
+      .map((m) => (typeof m === "string" ? m : Deno.inspect(m)))
+      .join(" ");
+  }
+
   log(...messages: unknown[]) {
-    const joined = messages.join(" ");
+    const joined = this.formatMessages(messages);
     this.writeToFile("INFO", joined);
     if (this.quietTerminal) return;
     this.printTerminalLine(joined);
@@ -186,7 +192,7 @@ export class MultiBarWrapper {
    * when `--verbose` (`-v`) is enabled.
    */
   debug(...messages: unknown[]) {
-    const joined = messages.join(" ");
+    const joined = this.formatMessages(messages);
     this.writeToFile("DEBUG", joined);
     if (this.verbose && !this.quietTerminal) {
       this.printTerminalLine(joined);
@@ -272,20 +278,29 @@ export class MultiBarWrapper {
       lines.push(bar.renderString(columns));
     }
     if (this.summaryText) {
-      lines.push(this.summaryText.slice(0, Math.max(20, columns - 1)));
+      const maxLen = Math.max(20, columns - 1);
+      const plainSummary = stripAnsi(this.summaryText);
+      lines.push(
+        plainSummary.length > maxLen
+          ? plainSummary.slice(0, maxLen)
+          : this.summaryText,
+      );
     }
 
-    // Print new lines
+    // Print new lines and count physical terminal rows (accounting for wrapped lines)
+    let renderedRows = 0;
     for (const line of lines) {
       output += `${CLEAR_LINE}${MOVE_LEFT}${line}\n`;
+      const visLen = stripAnsi(line).length;
+      renderedRows += Math.max(1, Math.ceil(visLen / columns));
     }
 
     // If we have fewer lines than before, clear the leftovers
-    if (lines.length < this.lastLineCount) {
-      for (let i = lines.length; i < this.lastLineCount; i++) {
+    if (renderedRows < this.lastLineCount) {
+      for (let i = renderedRows; i < this.lastLineCount; i++) {
         output += `${CLEAR_LINE}\n`;
       }
-      const diff = this.lastLineCount - lines.length;
+      const diff = this.lastLineCount - renderedRows;
       if (diff > 0) {
         output += MOVE_UP(diff);
       }
@@ -295,7 +310,7 @@ export class MultiBarWrapper {
       Deno.stdout.writeSync(textEncoder.encode(output));
     }
 
-    this.lastLineCount = lines.length;
+    this.lastLineCount = renderedRows;
   }
 }
 

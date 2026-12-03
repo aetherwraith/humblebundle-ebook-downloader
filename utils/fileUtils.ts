@@ -19,12 +19,15 @@ import { Bundle, Checksums } from "../types/bundle.ts";
 const ensuredDirs = new Set<string>();
 
 // Tracks whether a loaded checksums dictionary has been modified since disk load/save
-const checksumDirtyState = new WeakMap<object, { dirty: boolean }>();
+const checksumDirtyState = new WeakMap<
+  object,
+  { dirtyVersion: number; persistedVersion: number }
+>();
 
 function wrapChecksumCache(
   raw: Record<string, Checksums>,
 ): Record<string, Checksums> {
-  const state = { dirty: false };
+  const state = { dirtyVersion: 0, persistedVersion: 0 };
   const entryProxyCache = new WeakMap<object, Checksums>();
 
   const wrapEntry = (entry: Checksums): Checksums => {
@@ -33,13 +36,13 @@ function wrapChecksumCache(
     const proxied = new Proxy(entry, {
       set(target, prop, value, receiver) {
         if (Reflect.get(target, prop, receiver) !== value) {
-          state.dirty = true;
+          state.dirtyVersion++;
         }
         return Reflect.set(target, prop, value, receiver);
       },
       deleteProperty(target, prop) {
         if (Reflect.has(target, prop)) {
-          state.dirty = true;
+          state.dirtyVersion++;
         }
         return Reflect.deleteProperty(target, prop);
       },
@@ -59,13 +62,13 @@ function wrapChecksumCache(
     },
     set(target, prop, value, receiver) {
       if (Reflect.get(target, prop, receiver) !== value) {
-        state.dirty = true;
+        state.dirtyVersion++;
       }
       return Reflect.set(target, prop, value, receiver);
     },
     deleteProperty(target, prop) {
       if (Reflect.has(target, prop)) {
-        state.dirty = true;
+        state.dirtyVersion++;
       }
       return Reflect.deleteProperty(target, prop);
     },
@@ -82,7 +85,7 @@ export function isChecksumCacheDirty(
   checksums: Record<string, Checksums>,
 ): boolean {
   const state = checksumDirtyState.get(checksums);
-  return state ? state.dirty : true;
+  return state ? state.dirtyVersion !== state.persistedVersion : true;
 }
 
 /**
@@ -90,9 +93,14 @@ export function isChecksumCacheDirty(
  */
 export function markChecksumCacheClean(
   checksums: Record<string, Checksums>,
+  persistedVersion?: number,
 ): void {
   const state = checksumDirtyState.get(checksums);
-  if (state) state.dirty = false;
+  if (state) {
+    state.persistedVersion = persistedVersion !== undefined
+      ? Math.max(state.persistedVersion, persistedVersion)
+      : state.dirtyVersion;
+  }
 }
 
 /**
@@ -102,7 +110,7 @@ export function markChecksumCacheDirty(
   checksums: Record<string, Checksums>,
 ): void {
   const state = checksumDirtyState.get(checksums);
-  if (state) state.dirty = true;
+  if (state) state.dirtyVersion++;
 }
 
 /**
@@ -169,20 +177,23 @@ export async function writeJsonFile(
 ): Promise<void> {
   const filePath = resolve(folder, sanitizeFilename(file));
   const tmpPath = `${filePath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+  const state = contents && typeof contents === "object"
+    ? checksumDirtyState.get(contents)
+    : undefined;
+  const writeVersion = state?.dirtyVersion;
   const serialized = serializeJsonForFile(file, contents);
-  const isObj = Boolean(contents && typeof contents === "object");
-  if (isObj) {
-    markChecksumCacheClean(contents as Record<string, Checksums>);
-  }
   try {
     await ensureDirCached(folder);
     await Deno.writeTextFile(tmpPath, serialized);
     await Deno.rename(tmpPath, filePath);
+    if (contents && typeof contents === "object") {
+      markChecksumCacheClean(
+        contents as Record<string, Checksums>,
+        writeVersion,
+      );
+    }
   } catch (err) {
     await Deno.remove(tmpPath).catch(() => {});
-    if (isObj) {
-      markChecksumCacheDirty(contents as Record<string, Checksums>);
-    }
     throw err;
   }
 }
@@ -246,13 +257,27 @@ export async function loadChecksumCache(
  */
 const TRASH_DIR_RE = /(?:^|[\\/])\.trash(?:[\\/]|$)/i;
 
-export function walkExistingFiles(options: Options, includePartFiles = false) {
+function escapeRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function walkExistingFiles(
+  options: Options,
+  includePartFiles = false,
+  skipDirPaths?: ReadonlySet<string>,
+) {
+  const skip: RegExp[] = includePartFiles
+    ? [/\.json$/i, /\.log$/i, /\.tmp$/i, TRASH_DIR_RE]
+    : [/\.json$/i, /\.log$/i, /\.part$/i, /\.tmp$/i, TRASH_DIR_RE];
+  if (skipDirPaths && skipDirPaths.size > 0) {
+    for (const dir of skipDirPaths) {
+      skip.push(new RegExp(`^${escapeRegex(dir)}(?:[\\\\/]|$)`, "i"));
+    }
+  }
   return walk(options.downloadFolder, {
     includeDirs: false,
     includeSymlinks: false,
-    skip: includePartFiles
-      ? [/\.json$/i, /\.log$/i, /\.tmp$/i, TRASH_DIR_RE]
-      : [/\.json$/i, /\.log$/i, /\.part$/i, /\.tmp$/i, TRASH_DIR_RE],
+    skip,
   });
 }
 
@@ -371,7 +396,7 @@ export async function clean(
   const trashRoot = resolve(rootFolder, ".trash");
 
   const extraFiles: string[] = [];
-  for await (const file of walkExistingFiles(options, true)) {
+  for await (const file of walkExistingFiles(options, true, extractedDirs)) {
     if (!isPathAllowedForClean(file.path, allowedPaths, extractedDirs)) {
       extraFiles.push(file.path);
     }
@@ -592,10 +617,11 @@ export async function extractArchive(
   let dirExistedBefore = false;
   try {
     const st = await Deno.stat(destDir);
-    if (st.isDirectory) {
-      if (!overwrite) return true;
-      dirExistedBefore = true;
+    if (!st.isDirectory) {
+      return false;
     }
+    if (!overwrite) return true;
+    dirExistedBefore = true;
   } catch {
     // Directory does not exist yet
   }
@@ -1025,9 +1051,12 @@ export async function exportCatalog(
   const tmpCsvPath = `${csvPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
   await Promise.all([
     writeJsonFile(downloadFolder, "catalog.json", catalogItems),
-    Deno.writeTextFile(tmpCsvPath, rows.join("\n")).then(() =>
-      Deno.rename(tmpCsvPath, csvPath)
-    ),
+    Deno.writeTextFile(tmpCsvPath, rows.join("\n"))
+      .then(() => Deno.rename(tmpCsvPath, csvPath))
+      .catch(async (err) => {
+        await Deno.remove(tmpCsvPath).catch(() => {});
+        throw err;
+      }),
   ]);
 }
 
@@ -1060,8 +1089,8 @@ async function statFilesInBatches<T>(
  */
 export async function printLibraryStats(
   filteredBundles: DownloadInfo[],
-  checksums: Record<string, Checksums>,
-  downloadFolder: string,
+  _checksums: Record<string, Checksums>,
+  _downloadFolder: string,
   totalBundlesCount: number,
   jsonOutput = false,
 ): Promise<void> {
@@ -1070,9 +1099,13 @@ export async function printLibraryStats(
   let downloadedCount = 0;
   const byFormat = new Map<string, { count: number; bytes: number }>();
   const byPublisher = new Map<string, { count: number; bytes: number }>();
-  const uncachedItems: DownloadInfo[] = [];
 
-  for (const item of filteredBundles) {
+  const foundItems = await statFilesInBatches(
+    filteredBundles,
+    (i) => i.filePath,
+  );
+  for (let idx = 0; idx < filteredBundles.length; idx++) {
+    const item = filteredBundles[idx];
     const size = item.file_size ?? 0;
     totalBytes += size;
 
@@ -1092,25 +1125,9 @@ export async function printLibraryStats(
       byPublisher.set(item.publisher, pubEntry);
     }
 
-    const cacheKey = getChecksumCacheKey(
-      item.filePath,
-      item.fileName,
-      downloadFolder,
-    );
-    if (checksums[cacheKey] || checksums[item.fileName]) {
+    if (foundItems[idx]) {
       downloadedCount++;
       downloadedBytes += size;
-    } else {
-      uncachedItems.push(item);
-    }
-  }
-
-  // Check uncached items on disk concurrently in batches of 32
-  const foundItems = await statFilesInBatches(uncachedItems, (i) => i.filePath);
-  for (const item of foundItems) {
-    if (item) {
-      downloadedCount++;
-      downloadedBytes += item.file_size ?? 0;
     }
   }
 
@@ -1202,8 +1219,8 @@ export function isUnmigratedLegacyBundle(bundle: Bundle): boolean {
 export async function printBundlesList(
   bundles: Bundle[],
   filteredBundles: DownloadInfo[],
-  checksums: Record<string, Checksums>,
-  downloadFolder: string,
+  _checksums: Record<string, Checksums>,
+  _downloadFolder: string,
   jsonOutput = false,
   options?: Partial<Options>,
 ): Promise<void> {
@@ -1225,9 +1242,13 @@ export async function printBundlesList(
     string,
     { total: number; downloaded: number; bytes: number }
   >();
-  const uncachedChecks: { gameKey: string; filePath: string }[] = [];
 
-  for (const item of filteredBundles) {
+  const foundItems = await statFilesInBatches(
+    filteredBundles,
+    (i) => i.filePath,
+  );
+  for (let idx = 0; idx < filteredBundles.length; idx++) {
+    const item = filteredBundles[idx];
     const entry = byGameKey.get(item.gameKey) ?? {
       total: 0,
       downloaded: 0,
@@ -1235,29 +1256,10 @@ export async function printBundlesList(
     };
     entry.total++;
     entry.bytes += item.file_size ?? 0;
-
-    const cacheKey = getChecksumCacheKey(
-      item.filePath,
-      item.fileName,
-      downloadFolder,
-    );
-    if (checksums[cacheKey] || checksums[item.fileName]) {
+    if (foundItems[idx]) {
       entry.downloaded++;
-    } else {
-      uncachedChecks.push({ gameKey: item.gameKey, filePath: item.filePath });
     }
     byGameKey.set(item.gameKey, entry);
-  }
-
-  const foundUncached = await statFilesInBatches(
-    uncachedChecks,
-    (chk) => chk.filePath,
-  );
-  for (const chk of foundUncached) {
-    if (chk) {
-      const entry = byGameKey.get(chk.gameKey);
-      if (entry) entry.downloaded++;
-    }
   }
 
   const rows = visibleBundles.map((b) => {
@@ -1613,7 +1615,9 @@ export async function computeAndPrintDiff(
       options,
     );
     try {
-      for await (const file of walkExistingFiles(options, true)) {
+      for await (
+        const file of walkExistingFiles(options, true, extractedDirs)
+      ) {
         if (
           !isPathAllowedForClean(file.path, allowedPaths, extractedDirs)
         ) {

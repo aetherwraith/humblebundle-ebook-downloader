@@ -14,6 +14,7 @@ import {
   COMMANDS,
   logFileName,
   parseOptions,
+  retryOptions,
 } from "./utils/constants.ts";
 import {
   cleanupActivePartFilesSync,
@@ -50,6 +51,7 @@ import {
 } from "./utils/orders.ts";
 
 import {
+  checkAuthStatus,
   getAllBundles,
   getAllTroves,
   sendCompletionWebhook,
@@ -137,6 +139,25 @@ async function main(): Promise<void> {
   };
 
   setDefaultHttpTimeoutSeconds(options.httpTimeout);
+  if (options.retries !== undefined) {
+    retryOptions.maxAttempts = options.retries;
+  }
+
+  if (options.checkAuth) {
+    const status = await checkAuthStatus(options);
+    if (options.json) {
+      console.log(JSON.stringify(status, null, 2));
+    } else {
+      console.log(
+        status.authenticated
+          ? `Authenticated (${status.email ?? "session valid"})`
+          : `Not authenticated: ${
+            status.reason ?? "invalid or expired session"
+          }`,
+      );
+    }
+    Deno.exit(status.authenticated ? 0 : 1);
+  }
 
   const totals: Totals = {
     bundles: 0,
@@ -232,16 +253,18 @@ async function main(): Promise<void> {
     const checksumProgress = progress.create(0, 0, { file: "File Hash Queue" });
     const maybeFlushChecksums = createChecksumFlusher(options, checksums);
 
+    const seenCacheKeys = new Set<string>();
     const processFile = (file: WalkEntry) => {
       checksumProgress.setTotal(checksumProgress.getTotal() + 1);
+      const cacheKey = getChecksumCacheKey(
+        file.path,
+        file.name,
+        options.downloadFolder,
+      );
+      seenCacheKeys.add(cacheKey);
       queues.fileCheck.add(async () => {
         try {
           if (signal.aborted) return;
-          const cacheKey = getChecksumCacheKey(
-            file.path,
-            file.name,
-            options.downloadFolder,
-          );
           const existing = checksums[cacheKey] ?? checksums[file.name];
           const st = await Deno.stat(file.path);
           if (
@@ -297,6 +320,7 @@ async function main(): Promise<void> {
         options.downloadFolder,
         Boolean(options.dryRun),
         progress,
+        seenCacheKeys,
       );
       totals.removedChecksums += pruned;
       progress.log(

@@ -330,6 +330,38 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     description:
       "HTTP request timeout in seconds for API metadata calls (0 disables)",
   },
+  retries: {
+    type: "number",
+    alias: "retries",
+    noSave: true,
+    description: "Maximum retry attempts for failed downloads and API calls",
+  },
+  limit: {
+    type: "number",
+    noSave: true,
+    description: "Maximum number of files to download in a single run",
+  },
+  maxBytes: {
+    type: "string",
+    alias: "max-bytes",
+    noSave: true,
+    description:
+      "Maximum total bytes to download in a single run (e.g. 500MB, 5GB)",
+  },
+  config: {
+    type: "string",
+    alias: "c",
+    noSave: true,
+    description: "Path to a JSON config file (overrides .humblerc.json)",
+  },
+  checkAuth: {
+    type: "boolean",
+    default: false,
+    alias: "check-auth",
+    noSave: true,
+    description:
+      "Verify Humble Bundle session/cookie validity and exit (0=valid, 1=invalid)",
+  },
   outputTemplate: {
     type: "string",
     alias: "output-template",

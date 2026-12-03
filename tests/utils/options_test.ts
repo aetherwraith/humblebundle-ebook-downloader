@@ -242,3 +242,24 @@ Deno.test("isOptionExplicitlySet - detects bundled short flags like -nu", () => 
   assertEquals(isOptionExplicitlySet("update", ["-nu"]), true);
   assertEquals(isOptionExplicitlySet("verbose", ["-nu"]), false);
 });
+
+Deno.test("applyConfigAndEnv - normalizes kebab-case keys in config object", () => {
+  const options: Options = {
+    _: ["ebooks"],
+    downloadFolder: "/tmp/dl",
+    authToken: "",
+    dedup: true,
+    bundleFolders: true,
+    productFolders: true,
+    humanFileNames: false,
+    parallel: 5,
+    format: ["epub"],
+    platform: ["ebook"],
+    videoQuality: ["best"],
+  };
+  const configured = applyConfigAndEnv(options, [], {}, {
+    "human-file-names": true,
+  } as Partial<Options>);
+  assertEquals(options.humanFileNames, true);
+  assertEquals(configured.has("humanFileNames"), true);
+});

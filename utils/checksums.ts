@@ -227,15 +227,18 @@ export async function checkSignatureMatch(
       return true;
     }
 
-    // Reuse diskHash if getOrComputeChecksum already hashed the file on this call;
+    // Reuse diskHash if getOrComputeChecksum already hashed the needed algorithms;
     // otherwise hash both algorithms once now so we don't re-read the file if it changed.
-    rehashedFromDisk = fromDisk
+    const needsFullRehash = !fromDisk ||
+      Boolean(previousEntry.sha1 && !hash.sha1) ||
+      Boolean(previousEntry.md5 && !hash.md5);
+    rehashedFromDisk = !needsFullRehash
       ? hash
       : await checksum(download.filePath, progress, stat.size, {
         sha1: true,
         md5: true,
       });
-    if (!fromDisk) totals.checksums++;
+    if (needsFullRehash) totals.checksums++;
 
     if (
       (!previousEntry.verifiedSize ||
@@ -488,7 +491,36 @@ async function findVerifiedCandidateOnDisk(
   return undefined;
 }
 
-export async function tryRelocateExistingFile(
+const activeCandidateClaims = new Set<string>();
+
+async function transferSidecars(
+  candidatePath: string,
+  targetPath: string,
+  mode: "relocate" | "hardlink",
+): Promise<void> {
+  const candidateStem = stripFileExtension(candidatePath);
+  const targetStem = stripFileExtension(targetPath);
+  await Promise.all(
+    SIDECAR_EXTENSIONS.map(async (ext) => {
+      const oldSidecar = `${candidateStem}${ext}`;
+      const newSidecar = `${targetStem}${ext}`;
+      if (mode === "relocate") {
+        await Deno.rename(oldSidecar, newSidecar).catch(() => {});
+      } else {
+        try {
+          await Deno.link(oldSidecar, newSidecar);
+        } catch (err) {
+          if (!(err instanceof Deno.errors.NotFound)) {
+            await Deno.copyFile(oldSidecar, newSidecar).catch(() => {});
+          }
+        }
+      }
+    }),
+  );
+}
+
+async function applyExistingCandidate(
+  mode: "relocate" | "hardlink",
   download: DownloadInfo,
   checksums: Record<string, Checksums>,
   progress: MultiBarWrapper,
@@ -507,56 +539,113 @@ export async function tryRelocateExistingFile(
     downloadFolder,
     targetPath.toLowerCase(),
     hashIndex,
-    activeTargetPaths,
+    mode === "relocate" ? activeTargetPaths : undefined,
+    mode === "hardlink",
   );
   if (!candidate) return false;
 
-  const { key, cachedHash, candidatePath } = candidate;
-  if (dryRun) {
-    progress.log(
-      `[Dry Run] Would relocate existing file: ${key} -> ${download.filePath}`,
-    );
-    totals.movedFiles = (totals.movedFiles ?? 0) + 1;
-    return true;
+  const { key, cachedHash, candidatePath, stat } = candidate;
+  const claimKey = candidatePath.toLowerCase();
+  if (mode === "relocate") {
+    if (activeCandidateClaims.has(claimKey)) return false;
+    activeCandidateClaims.add(claimKey);
   }
 
   try {
-    await Deno.mkdir(resolve(download.downloadPath), { recursive: true });
-    await Deno.rename(candidatePath, targetPath);
+    if (dryRun) {
+      if (mode === "relocate") {
+        progress.log(
+          `[Dry Run] Would relocate existing file: ${key} -> ${download.filePath}`,
+        );
+        totals.movedFiles = (totals.movedFiles ?? 0) + 1;
+      } else {
+        progress.log(
+          `[Dry Run] Would hardlink duplicate file: ${key} -> ${download.filePath}`,
+        );
+        totals.linkedFiles = (totals.linkedFiles ?? 0) + 1;
+      }
+      return true;
+    }
 
-    // Also relocate any existing .opf, .nfo, or cover image sidecars in parallel
-    const candidateStem = stripFileExtension(candidatePath);
-    const targetStem = stripFileExtension(targetPath);
-    await Promise.all(
-      SIDECAR_EXTENSIONS.map((ext) =>
-        Deno.rename(`${candidateStem}${ext}`, `${targetStem}${ext}`).catch(
-          () => {},
-        )
-      ),
-    );
+    await Deno.mkdir(resolve(download.downloadPath), { recursive: true });
+    if (mode === "relocate") {
+      await Deno.rename(candidatePath, targetPath);
+    } else {
+      try {
+        await Deno.link(candidatePath, targetPath);
+      } catch {
+        await Deno.copyFile(candidatePath, targetPath);
+      }
+    }
+
+    await transferSidecars(candidatePath, targetPath, mode);
 
     const newKey = getChecksumCacheKey(
       download.filePath,
       download.fileName,
       downloadFolder,
     );
-    checksums[newKey] = cachedHash;
-    if (newKey !== key) {
-      delete checksums[key];
-      if (hashIndex) {
-        removeChecksumFromHashIndex(hashIndex, key, cachedHash);
-        addChecksumToHashIndex(hashIndex, newKey, cachedHash);
+    if (mode === "relocate") {
+      checksums[newKey] = cachedHash;
+      if (newKey !== key) {
+        delete checksums[key];
+        if (hashIndex) {
+          removeChecksumFromHashIndex(hashIndex, key, cachedHash);
+          addChecksumToHashIndex(hashIndex, newKey, cachedHash);
+        }
       }
+      totals.movedFiles = (totals.movedFiles ?? 0) + 1;
+      progressDebug(
+        progress,
+        `Relocated existing verified file: ${key} -> ${newKey}`,
+      );
+    } else {
+      const entryCopy: Checksums = {
+        ...cachedHash,
+        verifiedSize: stat.size,
+        ...(stat.mtime ? { verifiedMtime: stat.mtime.getTime() } : {}),
+      };
+      checksums[newKey] = entryCopy;
+      if (hashIndex) {
+        addChecksumToHashIndex(hashIndex, newKey, entryCopy);
+      }
+      totals.linkedFiles = (totals.linkedFiles ?? 0) + 1;
+      progressDebug(
+        progress,
+        `Linked duplicate verified file: ${key} -> ${newKey}`,
+      );
     }
-    totals.movedFiles = (totals.movedFiles ?? 0) + 1;
-    progressDebug(
-      progress,
-      `Relocated existing verified file: ${key} -> ${newKey}`,
-    );
     return true;
   } catch {
     return false;
+  } finally {
+    if (mode === "relocate") {
+      activeCandidateClaims.delete(claimKey);
+    }
   }
+}
+
+export function tryRelocateExistingFile(
+  download: DownloadInfo,
+  checksums: Record<string, Checksums>,
+  progress: MultiBarWrapper,
+  totals: Totals,
+  downloadFolder?: string,
+  dryRun = false,
+  hashIndex?: Map<string, Set<string>>,
+  activeTargetPaths?: ReadonlySet<string>,
+): Promise<boolean> {
+  return applyExistingCandidate(
+    "relocate",
+    download,
+    checksums,
+    progress,
+    totals,
+    downloadFolder,
+    dryRun,
+    hashIndex,
+    activeTargetPaths,
+  );
 }
 
 /**
@@ -564,7 +653,7 @@ export async function tryRelocateExistingFile(
  * to `download.filePath` when `--link-duplicates` is enabled, avoiding duplicate network downloads
  * and saving disk space under `--no-dedup`.
  */
-export async function tryHardlinkExistingFile(
+export function tryHardlinkExistingFile(
   download: DownloadInfo,
   checksums: Record<string, Checksums>,
   progress: MultiBarWrapper,
@@ -573,91 +662,47 @@ export async function tryHardlinkExistingFile(
   dryRun = false,
   hashIndex?: Map<string, Set<string>>,
 ): Promise<boolean> {
-  if (!downloadFolder || (!download.sha1 && !download.md5)) return false;
-
-  const targetPath = resolve(download.filePath);
-  const candidate = await findVerifiedCandidateOnDisk(
+  return applyExistingCandidate(
+    "hardlink",
     download,
     checksums,
+    progress,
+    totals,
     downloadFolder,
-    targetPath.toLowerCase(),
+    dryRun,
     hashIndex,
-    undefined,
-    true,
   );
-  if (!candidate) return false;
-
-  const { key, cachedHash, candidatePath, stat } = candidate;
-  if (dryRun) {
-    progress.log(
-      `[Dry Run] Would hardlink duplicate file: ${key} -> ${download.filePath}`,
-    );
-    totals.linkedFiles = (totals.linkedFiles ?? 0) + 1;
-    return true;
-  }
-
-  try {
-    await Deno.mkdir(resolve(download.downloadPath), { recursive: true });
-    try {
-      await Deno.link(candidatePath, targetPath);
-    } catch {
-      await Deno.copyFile(candidatePath, targetPath);
-    }
-
-    // Hardlink/copy matching sidecars alongside the duplicated file
-    const candidateStem = stripFileExtension(candidatePath);
-    const targetStem = stripFileExtension(targetPath);
-    await Promise.all(
-      SIDECAR_EXTENSIONS.map(async (ext) => {
-        const oldSidecar = `${candidateStem}${ext}`;
-        const newSidecar = `${targetStem}${ext}`;
-        try {
-          await Deno.link(oldSidecar, newSidecar);
-        } catch (err) {
-          if (!(err instanceof Deno.errors.NotFound)) {
-            await Deno.copyFile(oldSidecar, newSidecar).catch(() => {});
-          }
-        }
-      }),
-    );
-
-    const newKey = getChecksumCacheKey(
-      download.filePath,
-      download.fileName,
-      downloadFolder,
-    );
-    const entryCopy: Checksums = {
-      ...cachedHash,
-      verifiedSize: stat.size,
-      ...(stat.mtime ? { verifiedMtime: stat.mtime.getTime() } : {}),
-    };
-    checksums[newKey] = entryCopy;
-    if (hashIndex) {
-      addChecksumToHashIndex(hashIndex, newKey, entryCopy);
-    }
-    totals.linkedFiles = (totals.linkedFiles ?? 0) + 1;
-    progressDebug(
-      progress,
-      `Linked duplicate verified file: ${key} -> ${newKey}`,
-    );
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
  * Prunes entries from `checksums` whose corresponding files no longer exist on disk.
+ * When `seenCacheKeys` is provided (e.g. from `walkExistingFiles`), avoids extra `Deno.stat` calls.
  */
 export async function pruneMissingChecksums(
   checksums: Record<string, Checksums>,
   downloadFolder: string,
   dryRun = false,
   progress?: MultiBarWrapper,
+  seenCacheKeys?: ReadonlySet<string>,
 ): Promise<number> {
   const resolvedFolder = resolveDownloadFolderFast(downloadFolder);
   const keys = Object.keys(checksums);
   let pruned = 0;
+
+  if (seenCacheKeys) {
+    for (const k of keys) {
+      if (!seenCacheKeys.has(k)) {
+        pruned++;
+        if (dryRun) {
+          progress?.log(`[Dry Run] Would prune stale checksum entry: ${k}`);
+        } else {
+          delete checksums[k];
+        }
+      }
+    }
+    return pruned;
+  }
+
   const BATCH_SIZE = 32;
   for (let i = 0; i < keys.length; i += BATCH_SIZE) {
     const batch = keys.slice(i, i + BATCH_SIZE);
@@ -694,8 +739,29 @@ const latin1Decoder = new TextDecoder("latin1");
  * (`.pdf`, `.epub`, `.cbz`, `.zip`, `.gz`, `.tgz`, `.bz2`, `.xz`, `.mobi`, `.prc`)
  * to catch truncated or corrupted files even when API hashes are absent or stale.
  */
+async function testArchiveIntegrity(
+  command: "unzip" | "tar",
+  args: string[],
+): Promise<{ valid: boolean; reason?: string }> {
+  try {
+    const { success } = await new Deno.Command(command, {
+      args,
+      stdout: "null",
+      stderr: "null",
+    }).output();
+    return success ? { valid: true } : {
+      valid: false,
+      reason: `Archive CRC/integrity test failed (${command})`,
+    };
+  } catch {
+    // External tool unavailable; fall back to structural header/trailer result
+    return { valid: true };
+  }
+}
+
 export async function validateFileStructure(
   filePath: string,
+  deepArchiveCheck = false,
 ): Promise<{ valid: boolean; reason?: string }> {
   let file: Deno.FsFile;
   let size: number;
@@ -813,6 +879,9 @@ export async function validateFileStructure(
             };
           }
         }
+      }
+      if (deepArchiveCheck && !isEmptyArchive) {
+        return await testArchiveIntegrity("unzip", ["-tq", filePath]);
       }
       return { valid: true };
     }

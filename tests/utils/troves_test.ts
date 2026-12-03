@@ -190,3 +190,94 @@ Deno.test("filterTroves - populates webFilename lazily without network calls", a
   assertEquals(result[0].webFilename, "folder/test_installer.zip");
   assertEquals(result[0].date.getFullYear(), 2023);
 });
+
+Deno.test("filterTroves - includes multi-struct variants and respects --torrent", () => {
+  const troves: Trove[] = [
+    {
+      machine_name: "multi_game",
+      "hero-marketing-blurb": null,
+      "hero-background-image": null,
+      image: "",
+      "human-name": "Multi Game",
+      logo: null,
+      "all-access": true,
+      "trove-showcase-css": null,
+      "youtube-link": null,
+      "humble-original": false,
+      developers: [],
+      "background-color": null,
+      "marketing-blurb": "",
+      publishers: null,
+      downloads: {
+        windows: {
+          uploaded_at: 1700000000,
+          name: "64-bit",
+          url: {
+            web: "multi_64.zip",
+            bittorrent: "multi_64.zip.torrent",
+          },
+          timestamp: 1700000000,
+          machine_name: "multi_win64",
+          file_size: 200,
+          small: 0,
+          size: "200B",
+          md5: "aaa",
+        },
+        windows_1: {
+          uploaded_at: 1700000000,
+          name: "32-bit",
+          url: { web: "multi_32.zip", bittorrent: "" },
+          timestamp: 1700000000,
+          machine_name: "multi_win32",
+          file_size: 100,
+          small: 0,
+          size: "100B",
+          md5: "bbb",
+        },
+      },
+      "description-text": "",
+      "date-added": 1700000000,
+      "background-image": null,
+      popularity: 1,
+      "hero-character-image": null,
+      "hero-game-logo": null,
+      "carousel-content": { thumbnail: [], screenshot: [] },
+      "date-ended": 0,
+      trove_category: "",
+      "is-client-hero": null,
+    },
+  ];
+  const options: Options = {
+    platform: ["windows"],
+    downloadFolder: "/tmp",
+    dedup: true,
+    bundleFolders: true,
+    productFolders: true,
+    humanFileNames: false,
+    torrent: true,
+    parallel: 5,
+    format: [],
+    videoQuality: ["best"],
+    authToken: "test",
+  };
+  const totals: Totals = {
+    bundles: 0,
+    checksums: 0,
+    checksumsLoaded: 0,
+    hashErrors: 0,
+    preFilteredDownloads: 0,
+    filteredDownloads: 0,
+    removedFiles: 0,
+    removedChecksums: 0,
+    downloads: 0,
+    doneDownloads: 0,
+  };
+  const progress = { log: () => {} } as unknown as MultiBarWrapper;
+
+  const result = filterTroves(troves, options, totals, progress);
+  assertEquals(result.length, 2);
+  assertEquals(result.map((r) => r.fileName), [
+    "multi_64.zip.torrent",
+    "multi_32.zip",
+  ]);
+});

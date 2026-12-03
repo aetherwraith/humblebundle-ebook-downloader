@@ -26,7 +26,11 @@ export class BandwidthLimiter {
     if (this.bytesPerSecond <= 0 || bytes <= 0 || signal?.aborted) return;
     const now = Date.now();
     const durationMs = (bytes / this.bytesPerSecond) * 1000;
-    const startAt = Math.max(now, this.nextAvailableMs);
+    const maxLeadMs = 5_000;
+    const startAt = Math.min(
+      Math.max(now, this.nextAvailableMs),
+      now + maxLeadMs,
+    );
     this.nextAvailableMs = startAt + durationMs;
     const waitMs = startAt - now;
     if (waitMs > 5) {
@@ -37,6 +41,7 @@ export class BandwidthLimiter {
         }, waitMs);
         const onAbort = () => {
           clearTimeout(timer);
+          this.nextAvailableMs = Date.now();
           resolve();
         };
         signal?.addEventListener("abort", onAbort, { once: true });
@@ -59,6 +64,7 @@ export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
     operation: string,
     colour: (str: string) => string,
     limiter?: BandwidthLimiter,
+    signal?: AbortSignal,
   ) {
     let progressBar: SingleBarWrapper;
 
@@ -74,7 +80,7 @@ export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
         controller: TransformStreamDefaultController<Uint8Array>,
       ) {
         if (limiter) {
-          await limiter.consume(chunk.byteLength);
+          await limiter.consume(chunk.byteLength, signal);
         }
         progressBar.increment(chunk.byteLength);
         controller.enqueue(chunk);

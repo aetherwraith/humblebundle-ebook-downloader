@@ -1,13 +1,13 @@
 import { yellow } from "@std/fmt/colors";
-import { basename, extname, resolve } from "@std/path";
+import { basename, resolve } from "@std/path";
 import { MultiBarWrapper } from "./progressWrapper.ts";
 import {
   compileItemFilters,
-  COMPOUND_EXTENSIONS,
   resolveOutputTemplate,
   sanitizeFilename,
   sortDownloads,
 } from "./generic.ts";
+import { resolveUrlExtension } from "./orders.ts";
 
 import { DownloadInfo, Options, Totals } from "../types/general.ts";
 import { Trove } from "../types/trove.ts";
@@ -62,100 +62,99 @@ export function filterTroves(
       trove.machine_name.replace(TROVE_SUFFIX_RE, "");
 
     for (const platform of platforms) {
-      if (!Object.hasOwn(trove.downloads, platform)) continue;
-      const download = trove.downloads[platform];
-      if (!download?.url?.web) continue;
-      if (!filters.matchesSize(download.file_size)) continue;
-
-      const rawTimestamp = download.uploaded_at || download.timestamp ||
-        trove["date-added"];
-      const timestampMs = rawTimestamp
-        ? (rawTimestamp < 1e11 ? rawTimestamp * 1000 : rawTimestamp)
-        : 0;
-      const itemDate = new Date(timestampMs);
-      if (isNaN(itemDate.getTime())) continue;
-      if (!filters.matchesDate(itemDate)) continue;
-
-      const useTorrent = Boolean(options.torrent && download.url.bittorrent);
-      const rawTargetUrl = useTorrent
-        ? download.url.bittorrent!
-        : download.url.web;
-      const placeholderUrl = new URL(
-        rawTargetUrl,
-        "https://www.humblebundle.com/",
+      const matchingEntries = Object.entries(trove.downloads).filter(
+        ([k]) => k === platform || k.startsWith(`${platform}_`),
       );
-      let rawBaseName = decodeURIComponent(basename(placeholderUrl.pathname));
-      if (useTorrent && !rawBaseName.toLowerCase().endsWith(".torrent")) {
-        rawBaseName = `${rawBaseName}.torrent`;
-      }
-      const lowerBase = rawBaseName.toLowerCase();
-      const matchedCompound = COMPOUND_EXTENSIONS.find((c) =>
-        lowerBase.endsWith(c)
-      );
-      const ext = useTorrent
-        ? ".torrent"
-        : (matchedCompound ?? extname(rawBaseName));
+      for (const [, download] of matchingEntries) {
+        if (!download?.url?.web) continue;
+        if (!filters.matchesSize(download.file_size)) continue;
 
-      let fileName: string;
-      let downloadPath: string;
-      let filePath: string;
-      if (options.outputTemplate) {
-        const isoDate = itemDate.toISOString().split("T")[0];
-        const resolved = resolveOutputTemplate(
-          resolvedDownloadFolder,
-          options.outputTemplate,
-          {
-            bundle: trove["human-name"],
-            publisher,
-            product: trove["human-name"],
-            format: platform,
-            ext,
-            year: itemDate.getUTCFullYear().toString(),
-            month: isoDate.slice(5, 7),
-            day: isoDate.slice(8, 10),
-            date: isoDate,
-            gamekey: trove.machine_name,
-            platform,
-            filename: options.humanFileNames
-              ? `${sanitizedTroveName || "trove_item"}${ext}`
-              : rawBaseName,
-          },
+        const rawTimestamp = download.uploaded_at || download.timestamp ||
+          trove["date-added"];
+        const timestampMs = rawTimestamp
+          ? (rawTimestamp < 1e11 ? rawTimestamp * 1000 : rawTimestamp)
+          : 0;
+        const itemDate = new Date(timestampMs);
+        if (isNaN(itemDate.getTime())) continue;
+        if (!filters.matchesDate(itemDate)) continue;
+
+        const useTorrent = Boolean(options.torrent && download.url.bittorrent);
+        const rawTargetUrl = useTorrent
+          ? download.url.bittorrent!
+          : download.url.web;
+        const placeholderUrl = new URL(
+          rawTargetUrl,
+          "https://www.humblebundle.com/",
         );
-        fileName = resolved.fileName;
-        downloadPath = resolved.downloadPath;
-        filePath = resolved.filePath;
-      } else {
-        fileName = options.humanFileNames
-          ? sanitizeFilename(`${sanitizedTroveName || "trove_item"}${ext}`)
-          : sanitizeFilename(rawBaseName);
-        downloadPath = resolve(resolvedDownloadFolder, sanitizedTroveName);
-        filePath = resolve(downloadPath, fileName);
+        let rawBaseName = decodeURIComponent(basename(placeholderUrl.pathname));
+        if (useTorrent && !rawBaseName.toLowerCase().endsWith(".torrent")) {
+          rawBaseName = `${rawBaseName}.torrent`;
+        }
+        const ext = useTorrent
+          ? ".torrent"
+          : resolveUrlExtension(rawBaseName, download.name);
+
+        let fileName: string;
+        let downloadPath: string;
+        let filePath: string;
+        if (options.outputTemplate) {
+          const isoDate = itemDate.toISOString().split("T")[0];
+          const resolved = resolveOutputTemplate(
+            resolvedDownloadFolder,
+            options.outputTemplate,
+            {
+              bundle: trove["human-name"],
+              publisher,
+              product: trove["human-name"],
+              format: platform,
+              ext,
+              year: itemDate.getUTCFullYear().toString(),
+              month: isoDate.slice(5, 7),
+              day: isoDate.slice(8, 10),
+              date: isoDate,
+              gamekey: trove.machine_name,
+              platform,
+              filename: options.humanFileNames
+                ? `${sanitizedTroveName || "trove_item"}${ext}`
+                : rawBaseName,
+            },
+          );
+          fileName = resolved.fileName;
+          downloadPath = resolved.downloadPath;
+          filePath = resolved.filePath;
+        } else {
+          fileName = options.humanFileNames
+            ? sanitizeFilename(`${sanitizedTroveName || "trove_item"}${ext}`)
+            : sanitizeFilename(rawBaseName);
+          downloadPath = resolve(resolvedDownloadFolder, sanitizedTroveName);
+          filePath = resolve(downloadPath, fileName);
+        }
+
+        const filePathLower = filePath.toLowerCase();
+        if (seenFilePaths.has(filePathLower)) continue;
+        seenFilePaths.add(filePathLower);
+
+        totals.preFilteredDownloads++;
+        downloads.push({
+          bundle: trove["human-name"],
+          gameKey: trove.machine_name,
+          subProductId,
+          name: trove["human-name"],
+          publisher,
+          icon: trove.image,
+          machineName: download.machine_name,
+          fileName,
+          downloadPath,
+          filePath,
+          url: placeholderUrl,
+          webFilename: rawTargetUrl,
+          sha1: download.sha1,
+          md5: download.md5,
+          structName: fileName,
+          date: itemDate,
+          file_size: download.file_size,
+        });
       }
-
-      const filePathLower = filePath.toLowerCase();
-      if (seenFilePaths.has(filePathLower)) continue;
-      seenFilePaths.add(filePathLower);
-
-      totals.preFilteredDownloads++;
-      downloads.push({
-        bundle: trove["human-name"],
-        gameKey: trove.machine_name,
-        subProductId,
-        name: trove["human-name"],
-        publisher,
-        icon: trove.image,
-        machineName: download.machine_name,
-        fileName,
-        downloadPath,
-        filePath,
-        url: placeholderUrl,
-        webFilename: rawTargetUrl,
-        sha1: download.sha1,
-        md5: download.md5,
-        structName: fileName,
-        date: itemDate,
-        file_size: download.file_size,
-      });
     }
   }
   totals.filteredDownloads = downloads.length;

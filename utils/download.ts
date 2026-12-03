@@ -158,6 +158,17 @@ export async function doDownload(
     download.url,
   );
 
+  if (req.status === 429 || req.status === 503) {
+    const retryHeader = req.headers.get("retry-after");
+    const retrySec = retryHeader ? Number(retryHeader) : NaN;
+    const waitMs = !isNaN(retrySec) && retrySec > 0
+      ? Math.min(retrySec * 1000, 10_000)
+      : 2000;
+    await req.body?.cancel().catch(() => {});
+    await new Promise((r) => setTimeout(r, waitMs));
+    throw new Error(`HTTP ${req.status}: ${req.statusText}`);
+  }
+
   if (!req.ok) {
     if (
       (req.status === 403 || req.status === 401 || req.status === 404) &&
@@ -238,6 +249,7 @@ export async function doDownload(
         isPartial ? "Resuming" : "Downloading",
         cyan,
         globalBandwidthLimiter,
+        signal,
       ),
     );
 
@@ -245,7 +257,15 @@ export async function doDownload(
     if (isPartial && partPath === resumePartPath) {
       await downloadStream.pipeTo(fileStream);
       const fullFile = await Deno.open(partPath, { read: true });
-      hash = await computeFileHash(fullFile.readable, hashOptions);
+      try {
+        hash = await computeFileHash(fullFile.readable, hashOptions);
+      } finally {
+        try {
+          fullFile.close();
+        } catch {
+          // Already closed by readable stream
+        }
+      }
     } else {
       const [writeStream, checksumStream] = downloadStream.tee();
       const [streamHash] = await Promise.all([
@@ -313,7 +333,9 @@ export async function doDownload(
     checksums[cacheKey] = hash;
     await applyPostDownloadSidecars(download, true, options, signal);
     if (options?.extract) {
-      const extracted = await extractArchive(filePath, true, progress);
+      const extracted = await extractionQueue.add(() =>
+        extractArchive(filePath, true, progress)
+      );
       if (extracted && options?.extractClean) {
         await Deno.remove(filePath).catch(() => {});
       }
@@ -464,6 +486,35 @@ function enqueueDownloadWithRetry({
  * @param signal Optional AbortSignal
  * @param options Runtime options
  */
+async function isExtractedArchiveVerifiedOnDisk(
+  download: DownloadInfo,
+  checksums: Record<string, Checksums>,
+  cacheKey: string,
+  options?: Options,
+): Promise<boolean> {
+  if (
+    !options?.extract || !options?.extractClean ||
+    !isExtractableArchive(download.filePath)
+  ) {
+    return false;
+  }
+  const cached = getChecksumEntry(checksums, cacheKey, download.fileName);
+  if (
+    !cached ||
+    !((download.sha1 || download.md5)
+      ? isHashVerified(download, cached)
+      : Boolean(cached.verifiedSize))
+  ) {
+    return false;
+  }
+  try {
+    const dirStat = await Deno.stat(getExtractedDirPath(download.filePath));
+    return dirStat.isDirectory;
+  } catch {
+    return false;
+  }
+}
+
 export function downloadItems(
   filteredBundles: DownloadInfo[],
   progress: MultiBarWrapper,
@@ -483,6 +534,10 @@ export function downloadItems(
     filteredBundles.map((d) => resolve(d.filePath).toLowerCase()),
   );
   const maybeFlushChecksums = createChecksumFlusher(options, checksums);
+  const maxDownloads = options?.limit;
+  const maxTotalBytes = parseSize(options?.maxBytes);
+  let queuedDownloadsCount = 0;
+  let queuedDownloadBytes = 0;
 
   for (const download of filteredBundles) {
     queues.fileCheck.add(async () => {
@@ -507,27 +562,13 @@ export function downloadItems(
       }
       if (signal?.aborted) return;
 
-      if (
-        !match && options?.extract && options?.extractClean &&
-        isExtractableArchive(download.filePath)
-      ) {
-        const extractedDir = getExtractedDirPath(download.filePath);
-        const cached = getChecksumEntry(checksums, cacheKey, download.fileName);
-        if (
-          cached &&
-          ((download.sha1 || download.md5)
-            ? isHashVerified(download, cached)
-            : Boolean(cached.verifiedSize))
-        ) {
-          try {
-            const dirStat = await Deno.stat(extractedDir);
-            if (dirStat.isDirectory) {
-              match = true;
-            }
-          } catch {
-            // Extracted directory missing; proceed with normal check/download
-          }
-        }
+      if (!match) {
+        match = await isExtractedArchiveVerifiedOnDisk(
+          download,
+          checksums,
+          cacheKey,
+          options,
+        );
       }
 
       if (!match) {
@@ -557,6 +598,22 @@ export function downloadItems(
       }
 
       if (!match) {
+        const itemSize = download.file_size ?? 0;
+        const overLimit = maxDownloads !== undefined &&
+          queuedDownloadsCount >= maxDownloads;
+        const overBytes = maxTotalBytes !== undefined &&
+          queuedDownloadsCount > 0 &&
+          queuedDownloadBytes + itemSize > maxTotalBytes;
+        if (overLimit || overBytes) {
+          progressDebug(
+            progress,
+            `Skipping ${download.fileName}: download budget reached (--limit/--max-bytes)`,
+          );
+          downloadProgress.increment();
+          return;
+        }
+        queuedDownloadsCount++;
+        queuedDownloadBytes += itemSize;
         totals.downloads++;
         if (options?.dryRun) {
           progress.log(`[Dry Run] Would download: ${download.filePath}`);
@@ -676,39 +733,22 @@ export function verifyItems(
           throw new Error("Not a regular file");
         }
       } catch {
+        const cacheKey = getChecksumCacheKey(
+          download.filePath,
+          download.fileName,
+          options?.downloadFolder,
+        );
         if (
-          options?.extract &&
-          options?.extractClean &&
-          isExtractableArchive(download.filePath)
-        ) {
-          const extractedDir = getExtractedDirPath(download.filePath);
-          const cacheKey = getChecksumCacheKey(
-            download.filePath,
-            download.fileName,
-            options?.downloadFolder,
-          );
-          const cached = getChecksumEntry(
+          await isExtractedArchiveVerifiedOnDisk(
+            download,
             checksums,
             cacheKey,
-            download.fileName,
-          );
-          if (
-            cached &&
-            ((download.sha1 || download.md5)
-              ? isHashVerified(download, cached)
-              : Boolean(cached.verifiedSize))
-          ) {
-            try {
-              const dirStat = await Deno.stat(extractedDir);
-              if (dirStat.isDirectory) {
-                totals.doneDownloads++;
-                verifyProgress.increment();
-                return;
-              }
-            } catch {
-              // Extracted directory also missing; fall through to fail/repair
-            }
-          }
+            options,
+          )
+        ) {
+          totals.doneDownloads++;
+          verifyProgress.increment();
+          return;
         }
         progressDebug(progress, `Missing file on disk: ${download.filePath}`);
         failOrRepair("missing on disk", "Missing on disk");
@@ -755,7 +795,10 @@ export function verifyItems(
       }
 
       if (options?.deep || !hasExpectedHash) {
-        const structure = await validateFileStructure(download.filePath);
+        const structure = await validateFileStructure(
+          download.filePath,
+          Boolean(options?.deep),
+        );
         if (!structure.valid) {
           const reason = structure.reason ?? "Corrupt file structure";
           progressDebug(

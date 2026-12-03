@@ -285,7 +285,7 @@ function isMatchingEbookStruct(
   struct: DownloadStruct,
   format: string,
 ): struct is DownloadStruct & { name: string; url: { web: string } } {
-  if (!struct.name || !struct.url) return false;
+  if (!struct.name || !struct.url?.web) return false;
   if (normalizeFormat(struct.name) !== format) return false;
 
   // When Humble Bundle labels a download generically as "Download", verify its URL extension
@@ -523,6 +523,8 @@ export function filterBundles(
 
   const formats = expandFormatPreferences(options.format ?? []);
   const platforms = options.platform ?? [];
+  const platformRank = new Map<string, number>();
+  platforms.forEach((p, idx) => platformRank.set(p, idx));
   const filters = compileItemFilters(options);
 
   for (const bundle of bundles) {
@@ -544,8 +546,6 @@ export function filterBundles(
       const sanitizedProductName = options.productFolders
         ? sanitizeFilename(subProduct.human_name)
         : "";
-      const platformRank = new Map<string, number>();
-      platforms.forEach((p, idx) => platformRank.set(p, idx));
       const activeDownloads = subProduct.downloads
         .filter((d) => platformRank.has(d.platform))
         .sort((a, b) =>
@@ -651,9 +651,11 @@ export function filterBundles(
           // Check for duplicates using Maps
           let duplicateSource: DownloadInfo | undefined;
           if (options.dedup) {
-            duplicateSource = byFileName.get(
-              downloadInfo.fileName.toLowerCase(),
-            );
+            if (!options.humanFileNames) {
+              duplicateSource = byFileName.get(
+                downloadInfo.fileName.toLowerCase(),
+              );
+            }
             if (!duplicateSource && struct.sha1 && struct.md5) {
               const key =
                 `${struct.sha1.toLowerCase()}|${struct.md5.toLowerCase()}`;
@@ -752,6 +754,7 @@ export function filterEbooks(
 }
 
 interface SubproductGroupEntry {
+  gameKey: string;
   rank: number;
   score: number;
   date: Date;
@@ -901,7 +904,11 @@ function filterMediaByPriority(
         const existing = options.dedup
           ? byMachineName.get(machineKey)
           : undefined;
+        const sameBundleSubproduct = Boolean(
+          existing && existing.gameKey === bundle.gamekey,
+        );
         const shouldUse = !existing ||
+          sameBundleSubproduct ||
           rank < existing.rank ||
           (rank === existing.rank && maxDate > existing.date) ||
           (rank === existing.rank &&
@@ -910,7 +917,7 @@ function filterMediaByPriority(
 
         if (!shouldUse) continue;
 
-        if (existing) {
+        if (existing && !sameBundleSubproduct) {
           for (const oldItem of existing.items) {
             activeDownloads.delete(oldItem);
             byFilePath.delete(oldItem.filePath.toLowerCase());
@@ -935,12 +942,17 @@ function filterMediaByPriority(
         }
 
         if (options.dedup && keptItems.length > 0) {
-          byMachineName.set(machineKey, {
-            rank,
-            score,
-            date: maxDate,
-            items: keptItems,
-          });
+          if (sameBundleSubproduct && existing) {
+            existing.items.push(...keptItems);
+          } else {
+            byMachineName.set(machineKey, {
+              gameKey: bundle.gamekey,
+              rank,
+              score,
+              date: maxDate,
+              items: keptItems,
+            });
+          }
         }
       }
     }

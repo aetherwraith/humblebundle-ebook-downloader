@@ -7,7 +7,11 @@ import {
 } from "./progressWrapper.ts";
 import { COMMANDS, retryOptions, userAgent } from "./constants.ts";
 import { readJsonFile, writeJsonFile } from "./fileUtils.ts";
-import { parseBundleKeys, parseCookieInput } from "./generic.ts";
+import {
+  normalizeBundleKey,
+  parseBundleKeys,
+  parseCookieInput,
+} from "./generic.ts";
 
 import { DownloadInfo, Options, Queues, Totals } from "../types/general.ts";
 import { Download as TroveDownload, Trove } from "../types/trove.ts";
@@ -156,9 +160,10 @@ export function resolveFlightRefs(
       if (memo.has(refId)) return memo.get(refId);
       if (rows.has(refId)) {
         const rawRef = rows.get(refId);
-        memo.set(refId, rawRef);
         const resolved = resolveFlightRefs(rawRef, rows, depth + 1, memo);
-        memo.set(refId, resolved);
+        if (depth < 16) {
+          memo.set(refId, resolved);
+        }
         return resolved;
       }
     }
@@ -512,6 +517,7 @@ async function invokeNextServerAction<T = unknown>(
     }
 
     if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
       throw new Error(
         `Server Action ${actionName} failed: HTTP ${resp.status} ${resp.statusText}`,
       );
@@ -704,6 +710,43 @@ async function fetchUserLibraryProps(
   );
 }
 
+/**
+ * Checks whether the current `options.authToken` represents an authenticated Humble Bundle session.
+ */
+export async function checkAuthStatus(
+  options: Options,
+): Promise<{ authenticated: boolean; email?: string; reason?: string }> {
+  try {
+    const resp = await fetchWithRetry(
+      `${BASE_URL}/api/auth/session-status`,
+      { headers: getRequestHeaders(options) },
+    );
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return {
+        authenticated: false,
+        reason: `HTTP ${resp.status} ${resp.statusText}`,
+      };
+    }
+    const json = await resp.json().catch(() => ({}));
+    if (json?.status === "anonymous" || json?.authenticated === false) {
+      return {
+        authenticated: false,
+        reason: "Session is anonymous or expired",
+      };
+    }
+    return {
+      authenticated: true,
+      email: typeof json?.email === "string" ? json.email : undefined,
+    };
+  } catch (err) {
+    return {
+      authenticated: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 function slugifyMachineName(text: string): string {
   return text
     .toLowerCase()
@@ -880,6 +923,7 @@ export async function fetchBundleDetails(
       { headers: reqHeaders },
     );
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       throw new Error(
         `Failed to fetch bundle details for ${gameKey}: HTTP ${response.status} ${response.statusText}`,
       );
@@ -1172,6 +1216,17 @@ export async function refreshDownloadUrl(
         if (signed) return new URL(signed);
       }
 
+      let expectedWebBase = download.fileName;
+      if (download.webFilename) {
+        try {
+          expectedWebBase = decodeURIComponent(
+            basename(new URL(download.webFilename, BASE_URL).pathname),
+          );
+        } catch {
+          expectedWebBase = download.fileName;
+        }
+      }
+
       for (const dl of subProduct.downloads) {
         for (const struct of dl.download_struct) {
           if (!struct.url) continue;
@@ -1181,7 +1236,7 @@ export async function refreshDownloadUrl(
           if (!/^https?:\/\//i.test(targetUrlStr)) continue;
           const parsedUrl = new URL(targetUrlStr);
           const urlBase = decodeURIComponent(basename(parsedUrl.pathname));
-          if (urlBase === download.fileName) {
+          if (urlBase === expectedWebBase || urlBase === download.fileName) {
             return parsedUrl;
           }
           if ((struct.name ?? download.fileName) === download.structName) {
@@ -1260,6 +1315,7 @@ async function fetchFilteredLibraryPage(
     }
 
     if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
       throw new Error(
         `filterUserLibrary failed on page ${page}: HTTP ${resp.status} ${resp.statusText}`,
       );
@@ -1530,8 +1586,9 @@ export async function getAllBundles(
     .flatMap((entry) => entry.split(","))
     .map((part) => {
       const trimmed = part.trim();
-      const match = trimmed.match(/\/home\/library\/((?:group\/)?[^/?#]+)/i);
-      return (match?.[1] ?? trimmed).trim();
+      const libMatch = trimmed.match(/\/home\/library\/((?:group\/)?[^/?#]+)/i);
+      if (libMatch?.[1]) return libMatch[1].trim();
+      return normalizeBundleKey(trimmed);
     })
     .filter(Boolean);
   const allTargetsAreExplicitUuids = rawRequestedKeys.length > 0 &&
@@ -1793,14 +1850,14 @@ export function convertVaultItemsToTroves(
     for (const ent of item.entitlements?.downloads ?? []) {
       const subProductId = ent.id ?? slugifyMachineName(cleanTitle);
       const downloadsMap: Record<string, TroveDownload> = {};
+      const platformCounts = new Map<string, number>();
       let dateAddedSec = 0;
 
       for (const dl of ent.downloads ?? []) {
         const platform = dl.platform?.toLowerCase();
         if (!platform) continue;
         const structs = (dl.downloadStruct ?? []).filter((s) => s?.url?.web);
-        for (let idx = 0; idx < structs.length; idx++) {
-          const st = structs[idx];
+        for (const st of structs) {
           const tsIso = st.uploadedAt ?? dl.updatedAt ?? dl.createdAt;
           const tsSec = tsIso ? Math.floor(Date.parse(tsIso) / 1000) : 0;
           if (
@@ -1810,7 +1867,9 @@ export function convertVaultItemsToTroves(
             dateAddedSec = tsSec;
           }
 
-          const mapKey = idx === 0 ? platform : `${platform}_${idx}`;
+          const count = platformCounts.get(platform) ?? 0;
+          platformCounts.set(platform, count + 1);
+          const mapKey = count === 0 ? platform : `${platform}_${count}`;
           downloadsMap[mapKey] = {
             uploaded_at: !isNaN(tsSec) ? tsSec : 0,
             name: st.name ?? "ZIP",

@@ -212,4 +212,17 @@ Deno.test("detectVideoQuality, parseCookieInput & resolveOutputTemplate - edge c
     filename: "CON",
   });
   assertEquals(emptyTpl.fileName, "file.epub");
+
+  const longBase = "a".repeat(260);
+  const longTpl = resolveOutputTemplate("/tmp/dl", "{filename}", {
+    bundle: "B",
+    publisher: "P",
+    product: "Prod",
+    format: "EPUB",
+    ext: "epub",
+    year: "2026",
+    filename: `${longBase}.epub`,
+  });
+  assertEquals(longTpl.fileName.endsWith(".epub"), true);
+  assertEquals(new TextEncoder().encode(longTpl.fileName).length <= 255, true);
 });

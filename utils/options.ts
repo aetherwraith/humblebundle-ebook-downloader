@@ -76,6 +76,10 @@ const READ_ONLY_COMMANDS = new Set<string>([
   COMMANDS.cleanupTrash,
 ]);
 
+function kebabToCamelCase(key: string): string {
+  return key.replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
+}
+
 /**
  * Applies settings from `.humblerc.json` and `HUMBLE_*` environment variables
  * for any option not explicitly provided via CLI flags.
@@ -91,7 +95,8 @@ export function applyConfigAndEnv(
   const configuredKeys = new Set<string>();
 
   // 1. Apply .humblerc.json values if not explicitly set on CLI
-  for (const [key, value] of Object.entries(configObj)) {
+  for (const [rawKey, value] of Object.entries(configObj)) {
+    const key = rawKey.includes("-") ? kebabToCamelCase(rawKey) : rawKey;
     if (value !== undefined && !isOptionExplicitlySet(key, args, passedFlags)) {
       options[key] = value;
       configuredKeys.add(key);
@@ -158,9 +163,21 @@ export async function checkOptions(options: Options): Promise<void> {
     return;
   }
 
-  // Load .humblerc.json from current working directory or XDG config dir
+  // Load explicit --config / HUMBLE_CONFIG, .humblerc.json, or XDG config dir
   let rcConfig: Partial<Options> = {};
-  if (await exists(".humblerc.json")) {
+  let envConfigPath: string | undefined;
+  try {
+    envConfigPath = Deno.env.get("HUMBLE_CONFIG")?.trim();
+  } catch {
+    // Ignore if --allow-env is not granted
+  }
+  const explicitConfigPath = options.config || envConfigPath;
+  if (explicitConfigPath) {
+    if (!(await exists(explicitConfigPath))) {
+      optionError(`Config file not found: "${explicitConfigPath}"`);
+    }
+    rcConfig = await readJsonFile<Partial<Options>>(".", explicitConfigPath);
+  } else if (await exists(".humblerc.json")) {
     rcConfig = await readJsonFile<Partial<Options>>(".", ".humblerc.json");
   } else {
     try {
@@ -302,8 +319,12 @@ export function validateInitialOptions(options: Options): void {
 
   let hasCachedCatalog = false;
   if (options.downloadFolder && !options.update) {
+    const cacheFile = commandArg === COMMANDS.trove ||
+        commandArg === COMMANDS.cleanupTrove
+      ? "troves.json"
+      : "bundles.json";
     try {
-      const st = Deno.statSync(resolve(options.downloadFolder, "bundles.json"));
+      const st = Deno.statSync(resolve(options.downloadFolder, cacheFile));
       hasCachedCatalog = st.isFile && st.size > 2;
     } catch {
       hasCachedCatalog = false;
@@ -331,7 +352,7 @@ export function validateInitialOptions(options: Options): void {
     !includesValue(COMMANDS, commandArg)
   ) {
     optionError(INVALID_COMMAND_ERROR);
-  } else if (!options.downloadFolder) {
+  } else if (!options.downloadFolder && !options.checkAuth) {
     optionError(MISSING_DOWNLOAD_FOLDER_ERROR);
   } else if (!canRunWithoutToken && !options.authToken) {
     optionError(MISSING_AUTH_TOKEN_ERROR);
@@ -379,6 +400,21 @@ function processOptions(
   ) {
     optionError(`Invalid --http-timeout value: "${options.httpTimeout}"`);
   }
+  if (
+    options.retries !== undefined &&
+    (isNaN(options.retries) || options.retries < 1)
+  ) {
+    optionError(`Invalid --retries value: "${options.retries}"`);
+  }
+  if (
+    options.limit !== undefined &&
+    (isNaN(options.limit) || options.limit <= 0)
+  ) {
+    optionError(`Invalid --limit value: "${options.limit}"`);
+  }
+  if (options.maxBytes && parseSize(options.maxBytes) === undefined) {
+    optionError(`Invalid --max-bytes value: "${options.maxBytes}"`);
+  }
 
   if (options.minSize && parseSize(options.minSize) === undefined) {
     optionError(`Invalid --min-size value: "${options.minSize}"`);
@@ -419,7 +455,10 @@ function processOptions(
           options.command === COMMANDS.trove ||
           options.command === COMMANDS.cleanupTrove
         ) {
-          if (!isOptionExplicitlySet("platform", Deno.args, passedFlags)) {
+          if (
+            !isOptionExplicitlySet("platform", Deno.args, passedFlags) &&
+            !configuredKeys?.has("platform")
+          ) {
             options.platform = Object.values(TrovePlatform);
           }
           checkArrayOption(

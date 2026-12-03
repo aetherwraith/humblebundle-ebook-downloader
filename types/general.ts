@@ -78,6 +78,11 @@ export interface Options extends Record<string, unknown> {
   prune?: boolean;
   externalLinks?: boolean;
   httpTimeout?: number;
+  config?: string;
+  limit?: number;
+  maxBytes?: string;
+  retries?: number;
+  checkAuth?: boolean;
 }
 
 /**

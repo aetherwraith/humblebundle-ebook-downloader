@@ -90,7 +90,7 @@ export function parseCookieInput(input: string): string {
       const l = line.trim();
       if (!l || (l.startsWith("#") && !l.startsWith("#HttpOnly_"))) continue;
       const clean = l.replace(/^#HttpOnly_/, "");
-      const parts = clean.split(/\t+/);
+      const parts = clean.split("\t");
       if (parts.length >= 7) {
         const domain = parts[0].toLowerCase();
         const expires = Number(parts[4]);
@@ -629,18 +629,19 @@ export function resolveOutputTemplate(
   }
 
   let fileName = segments.pop()!;
-  if (
-    dotExt &&
-    !fileName.toLowerCase().endsWith(dotExt.toLowerCase())
-  ) {
+  if (dotExt) {
+    const hasExt = fileName.toLowerCase().endsWith(dotExt.toLowerCase());
+    const rawBase = hasExt
+      ? fileName.slice(0, fileName.length - dotExt.length)
+      : fileName;
     const extBytes = textEncoder.encode(dotExt).length;
     const maxBaseBytes = Math.max(1, 255 - extBytes);
     const basePart =
-      sanitizeFilename(truncateUtf8Bytes(fileName, maxBaseBytes)) ||
+      sanitizeFilename(truncateUtf8Bytes(rawBase, maxBaseBytes)) ||
       "file";
     fileName = sanitizeFilename(`${basePart}${dotExt}`);
   } else {
-    fileName = sanitizeFilename(fileName) || `file${dotExt}`;
+    fileName = sanitizeFilename(fileName) || "file";
   }
   const downloadPath = resolve(downloadFolder, ...segments);
   const filePath = resolve(downloadPath, fileName);
