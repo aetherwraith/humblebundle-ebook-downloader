@@ -19,5 +19,5 @@
     "@std/fs": "jsr:@std/fs@^1.0.24",
     "@std/path": "jsr:@std/path@^1.1.6"
   },
-  "version": "4.1.0"
+  "version": "4.2.0"
 }

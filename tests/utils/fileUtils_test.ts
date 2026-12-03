@@ -710,3 +710,29 @@ Deno.test("writeExternalLinkSidecars - creates .url sidecar files for external-l
     assert(content.includes("URL=https://example.com/course"));
   });
 });
+
+Deno.test("writeOpfSidecar - falls back to embedded PDF Author when publisher is omitted", async () => {
+  await withTempDir(async (dir) => {
+    const pdfPath = join(dir, "embedded.pdf");
+    await Deno.writeTextFile(
+      pdfPath,
+      "%PDF-1.4\n1 0 obj\n<< /Author (Jane Doe) >>\nendobj\n%%EOF\n",
+    );
+    await writeOpfSidecar({
+      name: "Embedded Book",
+      bundle: "Tech Bundle",
+      gameKey: "gk_pdf",
+      machineName: "embedded_book",
+      fileName: "embedded.pdf",
+      downloadPath: dir,
+      filePath: pdfPath,
+      url: new URL("https://example.com/embedded.pdf"),
+      structName: "PDF",
+      date: new Date("2026-01-01T00:00:00Z"),
+    } as DownloadInfo);
+
+    const opf = await Deno.readTextFile(join(dir, "embedded.opf"));
+    assert(opf.includes('<dc:creator opf:role="aut">Jane Doe</dc:creator>'));
+    assert(opf.includes("<dc:publisher>Jane Doe</dc:publisher>"));
+  });
+});

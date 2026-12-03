@@ -540,12 +540,173 @@ const inFlightCovers = new Map<string, Promise<string | undefined>>();
  * Downloads the item's cover image (`download.icon`) next to the target file if not already present.
  * Deduplicates concurrent requests for the same cover sidecar path.
  */
+async function runUnzipPipe(
+  epubPath: string,
+  entryPath: string,
+): Promise<Uint8Array | undefined> {
+  try {
+    const { success, stdout } = await new Deno.Command("unzip", {
+      args: ["-p", epubPath, entryPath],
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    return success && stdout.byteLength > 0 ? stdout : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function decodeXmlEntities(str: string): string {
+  return str
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .trim();
+}
+
+interface EpubEmbeddedInfo {
+  creator?: string;
+  publisher?: string;
+  coverEntryPath?: string;
+  coverExt?: string;
+}
+
+async function readEpubEmbeddedInfo(
+  epubPath: string,
+): Promise<EpubEmbeddedInfo | undefined> {
+  if (!epubPath.toLowerCase().endsWith(".epub")) return undefined;
+  const containerBytes = await runUnzipPipe(epubPath, "META-INF/container.xml");
+  if (!containerBytes) return undefined;
+  const containerXml = new TextDecoder().decode(containerBytes);
+  const rootPathMatch = containerXml.match(/full-path=["']([^"']+)["']/i);
+  const opfEntryPath = rootPathMatch?.[1];
+  if (!opfEntryPath) return undefined;
+
+  const opfBytes = await runUnzipPipe(epubPath, opfEntryPath);
+  if (!opfBytes) return undefined;
+  const opfXml = new TextDecoder().decode(opfBytes);
+
+  const creatorMatch = opfXml.match(
+    /<dc:creator\b[^>]*>([^<]+)<\/dc:creator>/i,
+  );
+  const publisherMatch = opfXml.match(
+    /<dc:publisher\b[^>]*>([^<]+)<\/dc:publisher>/i,
+  );
+
+  let coverHref: string | undefined;
+  const metaCoverMatch = opfXml.match(
+    /<meta\b[^>]*name=["']cover["'][^>]*content=["']([^"']+)["'][^>]*\/?>/i,
+  ) ??
+    opfXml.match(
+      /<meta\b[^>]*content=["']([^"']+)["'][^>]*name=["']cover["'][^>]*\/?>/i,
+    );
+  if (metaCoverMatch?.[1]) {
+    const coverId = metaCoverMatch[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const itemById = opfXml.match(
+      new RegExp(
+        `<item\\b[^>]*id=["']${coverId}["'][^>]*href=["']([^"']+)["']`,
+        "i",
+      ),
+    ) ??
+      opfXml.match(
+        new RegExp(
+          `<item\\b[^>]*href=["']([^"']+)["'][^>]*id=["']${coverId}["']`,
+          "i",
+        ),
+      );
+    coverHref = itemById?.[1];
+  }
+  if (!coverHref) {
+    const propMatch = opfXml.match(
+      /<item\b[^>]*properties=["'][^"']*cover-image[^"']*["'][^>]*href=["']([^"']+)["']/i,
+    ) ??
+      opfXml.match(
+        /<item\b[^>]*href=["']([^"']+)["'][^>]*properties=["'][^"']*cover-image[^"']*["']/i,
+      );
+    coverHref = propMatch?.[1];
+  }
+
+  let coverEntryPath: string | undefined;
+  let coverExt: string | undefined;
+  if (coverHref) {
+    const cleanHref = decodeURIComponent(coverHref.split("#")[0].split("?")[0]);
+    const parsedExt = extname(cleanHref).toLowerCase();
+    if (COVER_EXTENSIONS.includes(parsedExt)) {
+      const slashIdx = opfEntryPath.lastIndexOf("/");
+      const opfDir = slashIdx === -1 ? "" : opfEntryPath.slice(0, slashIdx + 1);
+      coverEntryPath = `${opfDir}${cleanHref.replace(/^\.\//, "")}`;
+      coverExt = parsedExt;
+    }
+  }
+
+  return {
+    creator: creatorMatch?.[1] ? decodeXmlEntities(creatorMatch[1]) : undefined,
+    publisher: publisherMatch?.[1]
+      ? decodeXmlEntities(publisherMatch[1])
+      : undefined,
+    coverEntryPath,
+    coverExt,
+  };
+}
+
+async function readPdfEmbeddedAuthor(
+  pdfPath: string,
+): Promise<string | undefined> {
+  if (!pdfPath.toLowerCase().endsWith(".pdf")) return undefined;
+  try {
+    const f = await Deno.open(pdfPath, { read: true });
+    try {
+      const st = await f.stat();
+      const readLen = Math.min(st.size, 65536);
+      const buf = new Uint8Array(readLen);
+      let total = 0;
+      while (total < readLen) {
+        const n = await f.read(buf.subarray(total));
+        if (n === null) break;
+        total += n;
+      }
+      const head = new TextDecoder("latin1").decode(buf.subarray(0, total));
+      const m = head.match(/\/Author\s*\(([^()\\]{1,120})\)/);
+      const author = m?.[1]?.trim();
+      return author || undefined;
+    } finally {
+      f.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 export function downloadCoverArt(
   download: DownloadInfo,
   overwrite = false,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
-  if (!download.icon) return Promise.resolve(undefined);
+  if (!download.icon) {
+    if (!download.filePath.toLowerCase().endsWith(".epub")) {
+      return Promise.resolve(undefined);
+    }
+    return (async () => {
+      const epubInfo = await readEpubEmbeddedInfo(download.filePath);
+      if (!epubInfo?.coverEntryPath || !epubInfo.coverExt) return undefined;
+      const coverPath = resolve(
+        replaceFileExtension(download.filePath, epubInfo.coverExt),
+      );
+      if (!overwrite && (await fileExistsAndNonEmpty(coverPath))) {
+        return coverPath;
+      }
+      const imgBytes = await runUnzipPipe(
+        download.filePath,
+        epubInfo.coverEntryPath,
+      );
+      if (!imgBytes) return undefined;
+      await ensureDirCached(download.downloadPath);
+      await Deno.writeFile(coverPath, imgBytes);
+      return coverPath;
+    })().catch(() => undefined);
+  }
   const coverPath = getCoverSidecarPath(download);
   if (!coverPath) return Promise.resolve(undefined);
 
@@ -787,6 +948,23 @@ export async function writeOpfSidecar(
   if (!overwrite && (await fileExistsAndNonEmpty(opfPath))) return;
 
   const meta = buildSidecarMetadata(download);
+  let creator = meta.creator;
+  let publisher = meta.creator;
+  if (!download.publisher) {
+    const epubInfo = await readEpubEmbeddedInfo(download.filePath);
+    if (epubInfo?.creator) creator = escapeXml(epubInfo.creator);
+    if (epubInfo?.publisher) {
+      publisher = escapeXml(epubInfo.publisher);
+    } else if (epubInfo?.creator) {
+      publisher = escapeXml(epubInfo.creator);
+    } else {
+      const pdfAuthor = await readPdfEmbeddedAuthor(download.filePath);
+      if (pdfAuthor) {
+        creator = escapeXml(pdfAuthor);
+        publisher = escapeXml(pdfAuthor);
+      }
+    }
+  }
   const coverTag = meta.coverFileName
     ? `\n    <meta name="cover" content="${meta.coverFileName}"/>`
     : "";
@@ -798,8 +976,8 @@ export async function writeOpfSidecar(
 <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="hb_id" version="2.0">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
     <dc:title>${meta.title}</dc:title>
-    <dc:creator opf:role="aut">${meta.creator}</dc:creator>
-    <dc:publisher>${meta.creator}</dc:publisher>
+    <dc:creator opf:role="aut">${creator}</dc:creator>
+    <dc:publisher>${publisher}</dc:publisher>
     <dc:date>${meta.dateStr}</dc:date>
     <dc:format>${meta.format}</dc:format>
     <dc:identifier id="hb_id">${meta.identifier}</dc:identifier>
