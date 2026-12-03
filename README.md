@@ -200,6 +200,22 @@ The downloader stores cache and configuration files inside your
 
 ---
 
+## Roadmap
+
+- **Web / Desktop GUI (`gui` command)**:
+  - Decouple options validation ([utils/options.ts](utils/options.ts)),
+    progress/log streaming
+    ([utils/progressWrapper.ts](utils/progressWrapper.ts)), and core run
+    orchestration ([index.ts](index.ts)) from terminal-only APIs (`Deno.exit`,
+    ANSI bars).
+  - Add a lightweight local web UI (`Deno.serve` + WebSocket/SSE progress
+    stream) with interactive bundle/item browsing, cover previews, cookie
+    import, and one-click `verify`/`clean`/`dry-run` controls—preserving
+    single-binary `deno compile` support with an optional native webview wrapper
+    later.
+
+---
+
 ## Development & Testing
 
 Run tests and type checks with Deno tasks:
