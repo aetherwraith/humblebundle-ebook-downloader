@@ -111,7 +111,7 @@ deno run --allow-net --allow-read --allow-write --allow-env index.ts [command] [
 | `--playlists`                                | —     | Generate `.m3u8` playlists in folders containing downloaded audio tracks                                                                                                           | `false`                                                |
 | `--opf`                                      | —     | Generate Calibre / Komga / Kavita `.opf` metadata sidecars alongside downloads                                                                                                     | `false`                                                |
 | `--nfo`                                      | —     | Generate Kodi / Jellyfin / Plex `.nfo` metadata sidecars for audio (`<album>`) and video (`<movie>`) downloads                                                                     | `false`                                                |
-| `--covers`                                   | —     | Download cover art images (`.jpg`/`.png`) alongside items                                                                                                                          | `false`                                                |
+| `--covers`                                   | —     | Download cover art images (`.jpg`/`.png`) alongside items (or extract embedded covers from EPUB/CBZ when `icon` is omitted)                                                        | `false`                                                |
 | `--diff`                                     | —     | Print a summary of new/migrated bundles, new/changed files, and files to remove/trash before syncing                                                                               | `false`                                                |
 | `--backup-replaced`                          | —     | Move deleted files into `<downloadFolder>/.trash/` instead of permanently deleting them during cleanup                                                                             | `false`                                                |
 | `--torrent`                                  | —     | Download `.torrent` files instead of direct web downloads when available                                                                                                           | `false`                                                |
@@ -218,14 +218,21 @@ The downloader stores cache and configuration files inside your
 
 ## Development & Testing
 
-Run tests and type checks with Deno tasks:
+Run formatting, type checks, lints, tests, or compile a standalone binary with
+Deno tasks:
 
 ```shell
+# Run full CI check (fmt, check, lint, test)
+deno task ci
+
 # Run all unit tests
 deno task test
 
 # Run TypeScript type check
 deno task check
+
+# Build standalone binary
+deno task build
 ```
 
 ---
