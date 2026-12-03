@@ -332,9 +332,14 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   },
   retries: {
     type: "number",
-    alias: "retries",
     noSave: true,
     description: "Maximum retry attempts for failed downloads and API calls",
+  },
+  sort: {
+    type: "string",
+    default: "size",
+    noSave: true,
+    description: "Sort order for downloads (size, date, name)",
   },
   limit: {
     type: "number",

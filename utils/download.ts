@@ -23,6 +23,7 @@ import {
   ensureDirCached,
   extractArchive,
   getExtractedDirPath,
+  isChecksumCacheDirty,
   isExtractableArchive,
   writeJsonFile,
   writeNfoSidecar,
@@ -60,6 +61,49 @@ function recordFailedDownload(
 }
 
 const extractionQueue = newQueue(2);
+const activeExtractionPromises = new Set<Promise<void>>();
+const activeChecksumFlushPromises = new Set<Promise<void>>();
+
+export async function waitForExtractions(): Promise<void> {
+  await extractionQueue.done();
+  if (activeExtractionPromises.size > 0) {
+    await Promise.allSettled([...activeExtractionPromises]);
+  }
+}
+
+export function clearExtractionQueue(): void {
+  try {
+    extractionQueue.clear();
+  } catch {
+    // Ignore errors clearing extraction queue
+  }
+}
+
+export async function waitForChecksumFlushes(): Promise<void> {
+  if (activeChecksumFlushPromises.size > 0) {
+    await Promise.allSettled([...activeChecksumFlushPromises]);
+  }
+}
+
+async function extractAndMaybeClean(
+  filePath: string,
+  overwrite: boolean,
+  progress: MultiBarWrapper,
+  options?: Options,
+  totals?: Totals,
+): Promise<void> {
+  const extracted = await extractArchive(filePath, overwrite, progress).catch(
+    () => false,
+  );
+  if (extracted) {
+    if (totals) {
+      totals.extractedArchives = (totals.extractedArchives ?? 0) + 1;
+    }
+    if (options?.extractClean) {
+      await Deno.remove(filePath).catch(() => {});
+    }
+  }
+}
 
 /**
  * Removes any currently active `.part` files synchronously (called on SIGINT/SIGTERM).
@@ -120,126 +164,135 @@ export async function doDownload(
     : `${filePath}.${crypto.randomUUID()}.part`;
   activePartFiles.add(partPath);
 
+  let saveFile: Deno.FsFile | undefined;
   let existingPartSize = 0;
-  if (canResumePart) {
-    try {
-      const partStat = await Deno.stat(partPath);
-      if (partStat.isFile && partStat.size > 0) {
-        existingPartSize = partStat.size;
-      }
-    } catch {
-      // No existing .part file
-    }
-  }
-
-  const fetchWithRange = (url: URL, offset: number) => {
-    const headers = new Headers();
-    if (offset > 0) {
-      headers.set("Range", `bytes=${offset}-`);
-    }
-    return fetch(url, { signal, headers });
-  };
-
-  const handle416 = async (
-    resp: Response,
-    url: URL,
-  ): Promise<Response> => {
-    if (resp.status === 416 && existingPartSize > 0) {
-      await resp.body?.cancel().catch(() => {});
-      await Deno.remove(partPath).catch(() => {});
-      existingPartSize = 0;
-      return fetchWithRange(url, 0);
-    }
-    return resp;
-  };
-
-  let req = await handle416(
-    await fetchWithRange(download.url, existingPartSize),
-    download.url,
-  );
-
-  if (req.status === 429 || req.status === 503) {
-    const retryHeader = req.headers.get("retry-after");
-    const retrySec = retryHeader ? Number(retryHeader) : NaN;
-    const waitMs = !isNaN(retrySec) && retrySec > 0
-      ? Math.min(retrySec * 1000, 10_000)
-      : 2000;
-    await req.body?.cancel().catch(() => {});
-    await new Promise((r) => setTimeout(r, waitMs));
-    throw new Error(`HTTP ${req.status}: ${req.statusText}`);
-  }
-
-  if (!req.ok) {
-    if (
-      (req.status === 403 || req.status === 401 || req.status === 404) &&
-      options
-    ) {
-      await req.body?.cancel().catch(() => {});
-      progressDebug(
-        progress,
-        `URL expired for ${download.fileName}, refreshing...`,
-      );
-      download.url = download.webFilename && !download.entitlementId
-        ? await getTroveURL(
-          download.machineName,
-          download.webFilename,
-          options,
-          download.subProductId,
-          true,
-        )
-        : await refreshDownloadUrl(download, options, true);
-      req = await handle416(
-        await fetchWithRange(download.url, existingPartSize),
-        download.url,
-      );
-      if (!req.ok) {
-        await req.body?.cancel().catch(() => {});
-        throw new Error(
-          `Failed to download after refresh: HTTP ${req.status} ${req.statusText}`,
-        );
-      }
-    } else {
-      await req.body?.cancel().catch(() => {});
-      throw new Error(`HTTP ${req.status}: ${req.statusText}`);
-    }
-  }
-
-  let isPartial = req.status === 206 && existingPartSize > 0;
-  if (isPartial && download.file_size && download.file_size > 0) {
-    const cr = req.headers.get("content-range");
-    const totalMatch = cr?.match(/\/(\d+)$/);
-    if (totalMatch && Number(totalMatch[1]) !== download.file_size) {
-      await req.body?.cancel().catch(() => {});
-      await Deno.remove(partPath).catch(() => {});
-      existingPartSize = 0;
-      isPartial = false;
-      req = await fetchWithRange(download.url, 0);
-      if (!req.ok) {
-        await req.body?.cancel().catch(() => {});
-        throw new Error(`HTTP ${req.status}: ${req.statusText}`);
-      }
-    }
-  }
-  const contentLength = Number(req.headers.get("content-length")) || 0;
-  const expectedTotalSize = isPartial
-    ? (contentLength > 0 ? existingPartSize + contentLength : 0)
-    : contentLength;
-
-  if (!req.body) {
-    throw new Error("Response body is empty");
-  }
-
-  const saveFile = await Deno.open(
-    partPath,
-    isPartial
-      ? { read: true, write: true, create: true, append: true }
-      : { read: true, write: true, create: true, truncate: true },
-  );
-
-  // Only compute the hash algorithm(s) actually needed by `download` (handling swapped lengths)
-  const hashOptions = getRequiredHashOptions(download);
 
   try {
+    if (canResumePart) {
+      try {
+        const partStat = await Deno.stat(partPath);
+        if (partStat.isFile && partStat.size > 0) {
+          existingPartSize = partStat.size;
+        }
+      } catch {
+        // No existing .part file
+      }
+    }
+
+    const fetchWithRange = (url: URL, offset: number) => {
+      const headers = new Headers();
+      if (offset > 0) {
+        headers.set("Range", `bytes=${offset}-`);
+      }
+      return fetch(url, { signal, headers });
+    };
+
+    const handle416 = async (
+      resp: Response,
+      url: URL,
+    ): Promise<Response> => {
+      if (resp.status === 416 && existingPartSize > 0) {
+        await resp.body?.cancel().catch(() => {});
+        await Deno.remove(partPath).catch(() => {});
+        existingPartSize = 0;
+        return fetchWithRange(url, 0);
+      }
+      return resp;
+    };
+
+    const handleRateLimitOrRefresh = async (
+      resp: Response,
+      offset: number,
+    ): Promise<Response> => {
+      if (resp.status === 429 || resp.status === 503) {
+        const retryHeader = resp.headers.get("retry-after");
+        const retrySec = retryHeader ? Number(retryHeader) : NaN;
+        const waitMs = !isNaN(retrySec) && retrySec > 0
+          ? Math.min(retrySec * 1000, 10_000)
+          : 2000;
+        await resp.body?.cancel().catch(() => {});
+        await new Promise((r) => setTimeout(r, waitMs));
+        throw new Error(`HTTP ${resp.status}: ${resp.statusText}`);
+      }
+      if (!resp.ok) {
+        if (
+          (resp.status === 403 || resp.status === 401 || resp.status === 404) &&
+          options
+        ) {
+          await resp.body?.cancel().catch(() => {});
+          progressDebug(
+            progress,
+            `URL expired for ${download.fileName}, refreshing...`,
+          );
+          download.url = download.webFilename && !download.entitlementId
+            ? await getTroveURL(
+              download.machineName,
+              download.webFilename,
+              options,
+              download.subProductId,
+              true,
+            )
+            : await refreshDownloadUrl(download, options, true);
+          const refreshed = await handle416(
+            await fetchWithRange(download.url, offset),
+            download.url,
+          );
+          if (!refreshed.ok) {
+            await refreshed.body?.cancel().catch(() => {});
+            throw new Error(
+              `Failed to download after refresh: HTTP ${refreshed.status} ${refreshed.statusText}`,
+            );
+          }
+          return refreshed;
+        }
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`HTTP ${resp.status}: ${resp.statusText}`);
+      }
+      return resp;
+    };
+
+    let req = await handleRateLimitOrRefresh(
+      await handle416(
+        await fetchWithRange(download.url, existingPartSize),
+        download.url,
+      ),
+      existingPartSize,
+    );
+
+    let isPartial = req.status === 206 && existingPartSize > 0;
+    if (isPartial && download.file_size && download.file_size > 0) {
+      const cr = req.headers.get("content-range");
+      const totalMatch = cr?.match(/\/(\d+)$/);
+      if (totalMatch && Number(totalMatch[1]) !== download.file_size) {
+        await req.body?.cancel().catch(() => {});
+        await Deno.remove(partPath).catch(() => {});
+        existingPartSize = 0;
+        isPartial = false;
+        req = await handleRateLimitOrRefresh(
+          await fetchWithRange(download.url, 0),
+          0,
+        );
+      }
+    }
+    const contentLength = Number(req.headers.get("content-length")) || 0;
+    const expectedTotalSize = isPartial
+      ? (contentLength > 0 ? existingPartSize + contentLength : 0)
+      : contentLength;
+
+    if (!req.body) {
+      throw new Error("Response body is empty");
+    }
+
+    saveFile = await Deno.open(
+      partPath,
+      isPartial
+        ? { read: true, write: true, create: true, append: true }
+        : { read: true, write: true, create: true, truncate: true },
+    );
+
+    // Only compute the hash algorithm(s) actually needed by `download` (handling swapped lengths)
+    const hashOptions = getRequiredHashOptions(download);
+
     const fileStream = saveFile.writable;
     const downloadStream = req.body.pipeThrough(
       new StreamProgress(
@@ -303,7 +356,6 @@ export async function doDownload(
       }
       if (options?.strictChecksums) {
         await Deno.remove(partPath).catch(() => {});
-        activePartFiles.delete(partPath);
         throw new Error(
           `Strict checksum mismatch for ${download.fileName} (calculated sha1=${
             hash.sha1 ?? "none"
@@ -323,7 +375,6 @@ export async function doDownload(
     }
 
     await Deno.rename(partPath, filePath);
-    activePartFiles.delete(partPath);
     if (options?.preserveMtime && !isNaN(download.date.getTime())) {
       await Deno.utime(filePath, download.date, download.date).catch(() => {});
       hash.verifiedMtime = download.date.getTime();
@@ -333,25 +384,27 @@ export async function doDownload(
     checksums[cacheKey] = hash;
     await applyPostDownloadSidecars(download, true, options, signal);
     if (options?.extract) {
-      const extracted = await extractionQueue.add(() =>
-        extractArchive(filePath, true, progress)
+      const extPromise = extractionQueue.add(() =>
+        extractAndMaybeClean(filePath, true, progress, options, totals)
       );
-      if (extracted && options?.extractClean) {
-        await Deno.remove(filePath).catch(() => {});
-      }
+      activeExtractionPromises.add(extPromise);
+      extPromise.finally(() => activeExtractionPromises.delete(extPromise));
     }
   } catch (err) {
-    try {
-      saveFile.close();
-    } catch {
-      // Already closed by writable stream
+    if (saveFile) {
+      try {
+        saveFile.close();
+      } catch {
+        // Already closed by writable stream
+      }
     }
     // Remove non-resumable unique temp files; keep resumePartPath if partial bytes were written so retry can resume
     if (partPath !== resumePartPath) {
       await Deno.remove(partPath).catch(() => {});
     }
-    activePartFiles.delete(partPath);
     throw err;
+  } finally {
+    activePartFiles.delete(partPath);
   }
 }
 
@@ -392,17 +445,23 @@ export function createChecksumFlusher(
       options?.downloadFolder &&
       !options.dryRun &&
       pendingCacheUpdates >= batchSize &&
-      !flushInFlight
+      !flushInFlight &&
+      isChecksumCacheDirty(checksums)
     ) {
       pendingCacheUpdates = 0;
       flushInFlight = true;
-      try {
-        await writeJsonFile(options.downloadFolder, cacheFileName, checksums);
-      } catch {
-        // Ignore transient checkpoint errors
-      } finally {
-        flushInFlight = false;
-      }
+      const flushPromise = writeJsonFile(
+        options.downloadFolder,
+        cacheFileName,
+        checksums,
+      )
+        .catch(() => {})
+        .finally(() => {
+          flushInFlight = false;
+          activeChecksumFlushPromises.delete(flushPromise);
+        });
+      activeChecksumFlushPromises.add(flushPromise);
+      await flushPromise;
     }
   };
 }
@@ -605,6 +664,7 @@ export function downloadItems(
           queuedDownloadsCount > 0 &&
           queuedDownloadBytes + itemSize > maxTotalBytes;
         if (overLimit || overBytes) {
+          totals.skippedDownloads = (totals.skippedDownloads ?? 0) + 1;
           progressDebug(
             progress,
             `Skipping ${download.fileName}: download budget reached (--limit/--max-bytes)`,
@@ -640,18 +700,19 @@ export function downloadItems(
         if (!options?.dryRun) {
           await applyPostDownloadSidecars(download, false, options, signal);
           if (options?.extract) {
-            queues.downloads.add(() =>
-              extractionQueue.add(async () => {
-                if (signal?.aborted) return;
-                const extracted = await extractArchive(
-                  download.filePath,
-                  false,
-                  progress,
-                ).catch(() => false);
-                if (extracted && options?.extractClean) {
-                  await Deno.remove(download.filePath).catch(() => {});
-                }
-              })
+            const extPromise = extractionQueue.add(async () => {
+              if (signal?.aborted) return;
+              await extractAndMaybeClean(
+                download.filePath,
+                false,
+                progress,
+                options,
+                totals,
+              );
+            });
+            activeExtractionPromises.add(extPromise);
+            extPromise.finally(() =>
+              activeExtractionPromises.delete(extPromise)
             );
           }
         }
@@ -770,13 +831,21 @@ export function verifyItems(
         options?.downloadFolder,
       );
       const existing = getChecksumEntry(checksums, cacheKey, download.fileName);
-      checksums[cacheKey] = {
-        ...existing,
-        ...diskHash,
-        verifiedSize: stat.size,
-        ...(stat.mtime ? { verifiedMtime: stat.mtime.getTime() } : {}),
-      };
-      await maybeFlushChecksums();
+      const nextMtime = stat.mtime?.getTime();
+      const unchanged = existing &&
+        existing.sha1 === (diskHash.sha1 ?? existing.sha1) &&
+        existing.md5 === (diskHash.md5 ?? existing.md5) &&
+        existing.verifiedSize === stat.size &&
+        (nextMtime === undefined || existing.verifiedMtime === nextMtime);
+      if (!unchanged) {
+        checksums[cacheKey] = {
+          ...existing,
+          ...diskHash,
+          verifiedSize: stat.size,
+          ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
+        };
+        await maybeFlushChecksums();
+      }
 
       if (hasExpectedHash && !isHashVerified(download, diskHash)) {
         totals.hashErrors = (totals.hashErrors ?? 0) + 1;

@@ -1,7 +1,7 @@
 import { includesValue } from "@std/collections/includes-value";
 import { cyan, green, red, yellow } from "@std/fmt/colors";
 import { exists } from "@std/fs/exists";
-import { resolve } from "@std/path";
+import { basename, dirname, resolve } from "@std/path";
 import { parseCookieInput, parseDateOption, parseSize } from "./generic.ts";
 import {
   argAlias,
@@ -72,6 +72,7 @@ const READ_ONLY_COMMANDS = new Set<string>([
   COMMANDS.unclaimed,
   COMMANDS.export,
   COMMANDS.verify,
+  COMMANDS.repair,
   COMMANDS.checksums,
   COMMANDS.cleanupTrash,
 ]);
@@ -98,7 +99,12 @@ export function applyConfigAndEnv(
   for (const [rawKey, value] of Object.entries(configObj)) {
     const key = rawKey.includes("-") ? kebabToCamelCase(rawKey) : rawKey;
     if (value !== undefined && !isOptionExplicitlySet(key, args, passedFlags)) {
-      options[key] = value;
+      const schema = OPTION_SCHEMA[key];
+      if (schema?.type === "string[]" && typeof value === "string") {
+        options[key] = value.split(",").map((s) => s.trim()).filter(Boolean);
+      } else {
+        options[key] = value;
+      }
       configuredKeys.add(key);
     }
   }
@@ -176,7 +182,10 @@ export async function checkOptions(options: Options): Promise<void> {
     if (!(await exists(explicitConfigPath))) {
       optionError(`Config file not found: "${explicitConfigPath}"`);
     }
-    rcConfig = await readJsonFile<Partial<Options>>(".", explicitConfigPath);
+    rcConfig = await readJsonFile<Partial<Options>>(
+      dirname(resolve(explicitConfigPath)),
+      basename(explicitConfigPath),
+    );
   } else if (await exists(".humblerc.json")) {
     rcConfig = await readJsonFile<Partial<Options>>(".", ".humblerc.json");
   } else {
@@ -249,10 +258,12 @@ export async function checkOptions(options: Options): Promise<void> {
     }
   }
 
-  const savedOptions = await readJsonFile<Partial<Options>>(
-    options.downloadFolder,
-    optionsFileName,
-  );
+  const savedOptions: Partial<Options> = options.downloadFolder
+    ? await readJsonFile<Partial<Options>>(
+      options.downloadFolder,
+      optionsFileName,
+    )
+    : {};
   const optionsToSave = initializeOptionsToSave();
   processOptions(
     options,
@@ -283,6 +294,8 @@ export async function checkOptions(options: Options): Promise<void> {
     (k) => !isOptionValueEqual(savedOptions[k], optionsToSave[k]),
   );
   if (
+    options.downloadFolder &&
+    !options.checkAuth &&
     hasSavedDiff &&
     !options.dryRun &&
     !READ_ONLY_COMMANDS.has(options.command ?? "")
@@ -304,6 +317,14 @@ export function validateInitialOptions(options: Options): void {
     ? COMMANDS.videos
     : rawCommandArg === "ebook"
     ? COMMANDS.ebooks
+    : rawCommandArg === "audios"
+    ? COMMANDS.audio
+    : rawCommandArg === "bundle"
+    ? COMMANDS.bundles
+    : rawCommandArg === "troves"
+    ? COMMANDS.trove
+    : rawCommandArg === "stat"
+    ? COMMANDS.stats
     : rawCommandArg === "cleanvideo" || rawCommandArg === "cleanupvideo"
     ? COMMANDS.cleanupVideos
     : rawCommandArg;
@@ -331,6 +352,7 @@ export function validateInitialOptions(options: Options): void {
     }
   }
   const canRunWithoutToken = Boolean(options.showConfig) ||
+    Boolean(options.checkAuth) ||
     commandArg === COMMANDS.checksums ||
     commandArg === COMMANDS.cleanupTrash ||
     (hasCachedCatalog &&
@@ -414,6 +436,16 @@ function processOptions(
   }
   if (options.maxBytes && parseSize(options.maxBytes) === undefined) {
     optionError(`Invalid --max-bytes value: "${options.maxBytes}"`);
+  }
+  if (
+    options.sort !== undefined &&
+    options.sort !== "size" &&
+    options.sort !== "date" &&
+    options.sort !== "name"
+  ) {
+    optionError(
+      `Invalid --sort value: "${options.sort}" (expected size, date, or name)`,
+    );
   }
 
   if (options.minSize && parseSize(options.minSize) === undefined) {
@@ -672,6 +704,7 @@ export function generateShellCompletion(
       ]),
     ].join(" "),
     videoQuality: SUPPORTED_VIDEO_QUALITIES.join(" "),
+    sort: "size date name",
   };
   const fnName = `_${sanitizeProgramVar(programName)}`;
 
@@ -722,7 +755,7 @@ export function generateShellCompletion(
         ? `:value:(${valWords})`
         : key === "downloadFolder"
         ? ":folder:_files -/"
-        : key === "logFile"
+        : key === "logFile" || key === "config" || key === "authToken"
         ? ":file:_files"
         : "";
       if (short) {
@@ -781,8 +814,12 @@ ${fnName}() {
       COMPREPLY=( $(compgen -d -- "\${cur}") )
       return 0
       ;;
-    --log-file)
+    --log-file|-c|--config|-t|--auth-token)
       COMPREPLY=( $(compgen -f -- "\${cur}") )
+      return 0
+      ;;
+    --sort)
+      COMPREPLY=( $(compgen -W "size date name" -- "\${cur}") )
       return 0
       ;;
   esac

@@ -23,18 +23,17 @@ export class BandwidthLimiter {
   }
 
   async consume(bytes: number, signal?: AbortSignal): Promise<void> {
-    if (this.bytesPerSecond <= 0 || bytes <= 0 || signal?.aborted) return;
+    if (this.bytesPerSecond <= 0 || bytes <= 0) return;
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    }
     const now = Date.now();
     const durationMs = (bytes / this.bytesPerSecond) * 1000;
-    const maxLeadMs = 5_000;
-    const startAt = Math.min(
-      Math.max(now, this.nextAvailableMs),
-      now + maxLeadMs,
-    );
+    const startAt = Math.max(now, this.nextAvailableMs);
     this.nextAvailableMs = startAt + durationMs;
     const waitMs = startAt - now;
     if (waitMs > 5) {
-      await new Promise<void>((resolve) => {
+      await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
           signal?.removeEventListener("abort", onAbort);
           resolve();
@@ -42,7 +41,7 @@ export class BandwidthLimiter {
         const onAbort = () => {
           clearTimeout(timer);
           this.nextAvailableMs = Date.now();
-          resolve();
+          reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
         };
         signal?.addEventListener("abort", onAbort, { once: true });
       });
@@ -66,7 +65,13 @@ export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
     limiter?: BandwidthLimiter,
     signal?: AbortSignal,
   ) {
-    let progressBar: SingleBarWrapper;
+    let progressBar: SingleBarWrapper | undefined;
+    const cleanupBar = () => {
+      if (progressBar) {
+        progress.remove(progressBar);
+        progressBar = undefined;
+      }
+    };
 
     super({
       start() {
@@ -79,14 +84,22 @@ export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
         chunk: Uint8Array,
         controller: TransformStreamDefaultController<Uint8Array>,
       ) {
-        if (limiter) {
-          await limiter.consume(chunk.byteLength, signal);
+        try {
+          if (limiter) {
+            await limiter.consume(chunk.byteLength, signal);
+          }
+          progressBar?.increment(chunk.byteLength);
+          controller.enqueue(chunk);
+        } catch (err) {
+          cleanupBar();
+          throw err;
         }
-        progressBar.increment(chunk.byteLength);
-        controller.enqueue(chunk);
       },
       flush() {
-        progress.remove(progressBar);
+        cleanupBar();
+      },
+      cancel() {
+        cleanupBar();
       },
     });
   }

@@ -601,7 +601,7 @@ export function resolveOutputTemplate(
           "file";
         break;
       case "filename":
-        val = sanitizeFilename(vars.filename);
+        val = sanitizeFilename(vars.filename) || `file${dotExt}`;
         break;
     }
     cache[key] = val;
@@ -703,10 +703,43 @@ export function compileItemFilters(
 
 const DOWNLOAD_NAME_COLLATOR = new Intl.Collator();
 
+export function formatHumanFilename(
+  baseTitle: string,
+  ext: string,
+  suffix = "",
+  fallback = "file",
+): string {
+  const safeSuffix = suffix ? sanitizeFilename(suffix) : "";
+  const safeBase = sanitizeFilename(baseTitle) || fallback;
+  const suffixAndExt = `${safeSuffix}${ext}`;
+  const tailBytes = textEncoder.encode(suffixAndExt).length;
+  const maxBaseBytes = Math.max(1, 255 - tailBytes);
+  const truncatedBase =
+    sanitizeFilename(truncateUtf8Bytes(safeBase, maxBaseBytes)) || fallback;
+  return sanitizeFilename(`${truncatedBase}${suffixAndExt}`) ||
+    `${fallback}${ext}`;
+}
+
 /**
- * Sorts resolved DownloadInfo items descending by file_size, breaking ties alphabetically by name.
+ * Sorts resolved DownloadInfo items descending by file_size (default), newest-first date,
+ * or alphabetically by name.
  */
-export function sortDownloads(downloads: DownloadInfo[]): DownloadInfo[] {
+export function sortDownloads(
+  downloads: DownloadInfo[],
+  sortBy: "size" | "date" | "name" = "size",
+): DownloadInfo[] {
+  if (sortBy === "date") {
+    return downloads.sort((a, b) =>
+      (b.date.getTime() || 0) - (a.date.getTime() || 0) ||
+      DOWNLOAD_NAME_COLLATOR.compare(a.name, b.name)
+    );
+  }
+  if (sortBy === "name") {
+    return downloads.sort((a, b) =>
+      DOWNLOAD_NAME_COLLATOR.compare(a.name, b.name) ||
+      (b.file_size || 0) - (a.file_size || 0)
+    );
+  }
   return downloads.sort((a, b) =>
     (b.file_size || 0) - (a.file_size || 0) ||
     DOWNLOAD_NAME_COLLATOR.compare(a.name, b.name)

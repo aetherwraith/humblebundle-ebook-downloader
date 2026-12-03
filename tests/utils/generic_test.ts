@@ -4,6 +4,7 @@ import {
   detectAudioFormat,
   detectVideoQuality,
   expandFormatPreferences,
+  formatHumanFilename,
   getExtension,
   matchesFilter,
   normalizeBundleKey,
@@ -225,4 +226,8 @@ Deno.test("detectVideoQuality, parseCookieInput & resolveOutputTemplate - edge c
   });
   assertEquals(longTpl.fileName.endsWith(".epub"), true);
   assertEquals(new TextEncoder().encode(longTpl.fileName).length <= 255, true);
+
+  const longHuman = formatHumanFilename("x".repeat(260), ".epub", " (HD)");
+  assertEquals(longHuman.endsWith(" (HD).epub"), true);
+  assertEquals(new TextEncoder().encode(longHuman).length <= 255, true);
 });

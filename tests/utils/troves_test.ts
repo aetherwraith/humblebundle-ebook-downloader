@@ -280,4 +280,16 @@ Deno.test("filterTroves - includes multi-struct variants and respects --torrent"
     "multi_64.zip.torrent",
     "multi_32.zip",
   ]);
+
+  const humanResult = filterTroves(
+    troves,
+    { ...options, torrent: false, humanFileNames: true },
+    totals,
+    progress,
+  );
+  assertEquals(humanResult.length, 2);
+  assertEquals(humanResult.map((r) => r.fileName), [
+    "Multi Game (64-bit).zip",
+    "Multi Game (32-bit).zip",
+  ]);
 });

@@ -18,10 +18,13 @@ import {
 } from "./utils/constants.ts";
 import {
   cleanupActivePartFilesSync,
+  clearExtractionQueue,
   createChecksumFlusher,
   downloadItems,
   getActivePartFiles,
   verifyItems,
+  waitForChecksumFlushes,
+  waitForExtractions,
 } from "./utils/download.ts";
 import {
   clean,
@@ -42,6 +45,7 @@ import {
   writeJsonFile,
   writeJsonFileSync,
 } from "./utils/fileUtils.ts";
+import { sortDownloads } from "./utils/generic.ts";
 import { checkOptions, generateShellCompletion } from "./utils/options.ts";
 import {
   filterAudio,
@@ -144,7 +148,9 @@ async function main(): Promise<void> {
   }
 
   if (options.checkAuth) {
-    const status = await checkAuthStatus(options);
+    const status = options.authToken
+      ? await checkAuthStatus(options)
+      : { authenticated: false, reason: "No authentication token found" };
     if (options.json) {
       console.log(JSON.stringify(status, null, 2));
     } else {
@@ -213,6 +219,7 @@ async function main(): Promise<void> {
         // Ignore errors when clearing queues during shutdown
       }
     }
+    clearExtractionQueue();
 
     cleanupActivePartFilesSync();
     if (canSaveChecksumCache && isChecksumCacheDirty(checksums)) {
@@ -261,12 +268,12 @@ async function main(): Promise<void> {
         file.name,
         options.downloadFolder,
       );
-      seenCacheKeys.add(cacheKey);
       queues.fileCheck.add(async () => {
         try {
           if (signal.aborted) return;
           const existing = checksums[cacheKey] ?? checksums[file.name];
           const st = await Deno.stat(file.path);
+          seenCacheKeys.add(cacheKey);
           if (
             !options.update &&
             existing?.sha1 &&
@@ -477,6 +484,9 @@ async function main(): Promise<void> {
         command === COMMANDS.repair,
       );
     } else if (!behavior.cleanupOnly) {
+      if (options.sort && options.sort !== "size") {
+        sortDownloads(filteredBundles, options.sort);
+      }
       downloadItems(
         filteredBundles,
         progress,
@@ -494,6 +504,8 @@ async function main(): Promise<void> {
   await queues.orderInfo.done();
   await queues.fileCheck.done();
   await queues.downloads.done();
+  await waitForExtractions();
+  await waitForChecksumFlushes();
 
   if (!behavior.printsJsonDirectly) {
     progress.stop();
@@ -548,6 +560,7 @@ async function main(): Promise<void> {
   }
 
   if (canSaveChecksumCache) {
+    await waitForChecksumFlushes();
     if (isChecksumCacheDirty(checksums)) {
       await writeJsonFile(options.downloadFolder, cacheFileName, checksums);
     }

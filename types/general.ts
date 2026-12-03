@@ -22,6 +22,8 @@ export interface Totals {
   removedChecksums: number;
   downloads: number;
   doneDownloads: number;
+  skippedDownloads?: number;
+  extractedArchives?: number;
   failedDownloads?: FailedDownload[];
 }
 
@@ -83,6 +85,7 @@ export interface Options extends Record<string, unknown> {
   maxBytes?: string;
   retries?: number;
   checkAuth?: boolean;
+  sort?: "size" | "date" | "name";
 }
 
 /**

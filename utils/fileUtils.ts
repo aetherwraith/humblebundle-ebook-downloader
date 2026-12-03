@@ -232,10 +232,14 @@ export async function loadChecksumCache(
   options: Options,
   progress?: MultiBarWrapper,
 ): Promise<Record<string, Checksums>> {
-  const rawCache: Record<string, Checksums> = await readJsonFile(
+  const loaded: unknown = await readJsonFile(
     options.downloadFolder,
     cacheFileName,
   );
+  const rawCache: Record<string, Checksums> = loaded &&
+      typeof loaded === "object" && !Array.isArray(loaded)
+    ? (loaded as Record<string, Checksums>)
+    : {};
   const checksumCache = wrapChecksumCache(rawCache);
 
   const msg = `${
@@ -270,11 +274,10 @@ export function walkExistingFiles(
     ? [/\.json$/i, /\.log$/i, /\.tmp$/i, TRASH_DIR_RE]
     : [/\.json$/i, /\.log$/i, /\.part$/i, /\.tmp$/i, TRASH_DIR_RE];
   if (skipDirPaths && skipDirPaths.size > 0) {
-    for (const dir of skipDirPaths) {
-      skip.push(new RegExp(`^${escapeRegex(dir)}(?:[\\\\/]|$)`, "i"));
-    }
+    const alts = [...skipDirPaths].map(escapeRegex).join("|");
+    skip.push(new RegExp(`^(?:${alts})(?:[\\\\/]|$)`, "i"));
   }
-  return walk(options.downloadFolder, {
+  return walk(resolve(options.downloadFolder), {
     includeDirs: false,
     includeSymlinks: false,
     skip,
@@ -712,11 +715,17 @@ export async function generateAudioPlaylists(
     );
     const playlistPath = getPlaylistPathForFolder(folder);
     const lines = ["#EXTM3U"];
+    let includedTracks = 0;
     for (const track of items) {
+      if (!dryRun && !(await fileExistsAndNonEmpty(track.filePath))) {
+        continue;
+      }
       const displayTitle = stripFileExtension(track.fileName);
       lines.push(`#EXTINF:-1,${track.name} - ${displayTitle}`);
       lines.push(track.fileName);
+      includedTracks++;
     }
+    if (includedTracks === 0) continue;
     createdPlaylists.push(playlistPath);
     if (!dryRun) {
       const content = `${lines.join("\n")}\n`;
@@ -1714,6 +1723,16 @@ export function printRunSummary(totals: Totals, jsonOutput = false): void {
   if (totals.linkedFiles) {
     console.log(
       `Duplicates Linked:   ${green(totals.linkedFiles.toString())}`,
+    );
+  }
+  if (totals.extractedArchives) {
+    console.log(
+      `Archives Extracted:  ${green(totals.extractedArchives.toString())}`,
+    );
+  }
+  if (totals.skippedDownloads) {
+    console.log(
+      `Skipped (Budget):    ${yellow(totals.skippedDownloads.toString())}`,
     );
   }
   if (totals.hashErrors > 0) {

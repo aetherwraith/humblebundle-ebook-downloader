@@ -255,7 +255,7 @@ export async function fetchWithRetry(
         const waitMs = parseRetryAfterMs(response.headers.get("retry-after")) ??
           (retryOptions.minTimeout ?? 10) * Math.pow(2, attempt - 1);
         await response.body?.cancel().catch(() => {});
-        await delay(waitMs);
+        await delay(waitMs, { signal: init?.signal ?? undefined });
         continue;
       }
       return response;
@@ -268,7 +268,7 @@ export async function fetchWithRetry(
         throw err;
       }
       const waitMs = (retryOptions.minTimeout ?? 10) * Math.pow(2, attempt - 1);
-      await delay(waitMs);
+      await delay(waitMs, { signal: init?.signal ?? undefined });
     }
   }
   throw lastError ?? new Error(`Failed to fetch ${url}`);
@@ -728,8 +728,17 @@ export async function checkAuthStatus(
         reason: `HTTP ${resp.status} ${resp.statusText}`,
       };
     }
-    const json = await resp.json().catch(() => ({}));
-    if (json?.status === "anonymous" || json?.authenticated === false) {
+    const json = await resp.json().catch(() => null);
+    if (!json || typeof json !== "object") {
+      return {
+        authenticated: false,
+        reason: "Non-JSON response from session-status endpoint",
+      };
+    }
+    const isAuthenticated = json.status === "authenticated" ||
+      json.authenticated === true ||
+      typeof json.email === "string";
+    if (!isAuthenticated || json.status === "anonymous") {
       return {
         authenticated: false,
         reason: "Session is anonymous or expired",
@@ -737,7 +746,7 @@ export async function checkAuthStatus(
     }
     return {
       authenticated: true,
-      email: typeof json?.email === "string" ? json.email : undefined,
+      email: typeof json.email === "string" ? json.email : undefined,
     };
   } catch (err) {
     return {
@@ -1131,10 +1140,10 @@ function lookupSignedUrlInMap(
   const direct = tryDownloadGroup(signedUrls[subproductMachineName]);
   if (direct) return direct;
 
-  // 2. Fallback scan across returned subproducts in the batch
-  for (const dlGroup of Object.values(signedUrls)) {
-    const found = tryDownloadGroup(dlGroup);
-    if (found) return found;
+  // 2. Fallback scan only when the response contains a single subproduct (e.g. single-item sign)
+  const entries = Object.values(signedUrls);
+  if (entries.length === 1) {
+    return tryDownloadGroup(entries[0]);
   }
   return undefined;
 }
@@ -1431,6 +1440,13 @@ function enrichMigratedBundlesFromLegacy(
   legacyCandidates: Bundle[],
 ): void {
   if (liveBundles.length === 0 || legacyCandidates.length === 0) return;
+
+  const needsEnrichment = liveBundles.some((b) =>
+    !b.created ||
+    b.created === "1970-01-01T00:00:00.000Z" ||
+    b.subproducts.some((sp) => !sp.icon || !sp.url || !sp.payee?.human_name)
+  );
+  if (!needsEnrichment) return;
 
   const legacySubByMachine = new Map<string, SubProduct>();
   const legacyBundleByTitle = new Map<string, Bundle>();

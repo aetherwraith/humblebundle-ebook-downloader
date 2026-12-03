@@ -3,6 +3,7 @@ import { basename, resolve } from "@std/path";
 import { MultiBarWrapper } from "./progressWrapper.ts";
 import {
   compileItemFilters,
+  formatHumanFilename,
   resolveOutputTemplate,
   sanitizeFilename,
   sortDownloads,
@@ -67,7 +68,11 @@ export function filterTroves(
       );
       for (const [, download] of matchingEntries) {
         if (!download?.url?.web) continue;
-        if (!filters.matchesSize(download.file_size)) continue;
+        if (
+          !filters.matchesSize(
+            download.file_size > 0 ? download.file_size : undefined,
+          )
+        ) continue;
 
         const rawTimestamp = download.uploaded_at || download.timestamp ||
           trove["date-added"];
@@ -90,10 +95,21 @@ export function filterTroves(
         if (useTorrent && !rawBaseName.toLowerCase().endsWith(".torrent")) {
           rawBaseName = `${rawBaseName}.torrent`;
         }
-        const ext = useTorrent
-          ? ".torrent"
-          : resolveUrlExtension(rawBaseName, download.name);
+        let ext: string;
+        if (useTorrent) {
+          const webUrl = new URL(
+            download.url.web,
+            "https://www.humblebundle.com/",
+          );
+          const webBase = decodeURIComponent(basename(webUrl.pathname));
+          ext = `${resolveUrlExtension(webBase, download.name)}.torrent`;
+        } else {
+          ext = resolveUrlExtension(rawBaseName, download.name);
+        }
 
+        const humanSuffix = matchingEntries.length > 1 && download.name
+          ? ` (${download.name})`
+          : "";
         let fileName: string;
         let downloadPath: string;
         let filePath: string;
@@ -115,7 +131,12 @@ export function filterTroves(
               gamekey: trove.machine_name,
               platform,
               filename: options.humanFileNames
-                ? `${sanitizedTroveName || "trove_item"}${ext}`
+                ? formatHumanFilename(
+                  trove["human-name"],
+                  ext,
+                  humanSuffix,
+                  "trove_item",
+                )
                 : rawBaseName,
             },
           );
@@ -124,7 +145,12 @@ export function filterTroves(
           filePath = resolved.filePath;
         } else {
           fileName = options.humanFileNames
-            ? sanitizeFilename(`${sanitizedTroveName || "trove_item"}${ext}`)
+            ? formatHumanFilename(
+              trove["human-name"],
+              ext,
+              humanSuffix,
+              "trove_item",
+            )
             : sanitizeFilename(rawBaseName);
           downloadPath = resolve(resolvedDownloadFolder, sanitizedTroveName);
           filePath = resolve(downloadPath, fileName);
@@ -150,7 +176,7 @@ export function filterTroves(
           webFilename: rawTargetUrl,
           sha1: download.sha1,
           md5: download.md5,
-          structName: fileName,
+          structName: download.name ?? fileName,
           date: itemDate,
           file_size: download.file_size,
         });
@@ -158,5 +184,5 @@ export function filterTroves(
     }
   }
   totals.filteredDownloads = downloads.length;
-  return sortDownloads(downloads);
+  return sortDownloads(downloads, options.sort);
 }

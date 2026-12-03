@@ -339,7 +339,7 @@ async function getOrComputeChecksum(
   );
   totals.checksums++;
   checksums[cacheKey] = {
-    ...cached,
+    ...(sizeMatchesCache ? cached : undefined),
     ...hash,
     verifiedSize: fileSize,
     ...(fileMtime !== undefined ? { verifiedMtime: fileMtime } : {}),
@@ -504,6 +504,7 @@ async function transferSidecars(
     SIDECAR_EXTENSIONS.map(async (ext) => {
       const oldSidecar = `${candidateStem}${ext}`;
       const newSidecar = `${targetStem}${ext}`;
+      if (oldSidecar.toLowerCase() === newSidecar.toLowerCase()) return;
       if (mode === "relocate") {
         await Deno.rename(oldSidecar, newSidecar).catch(() => {});
       } else {
@@ -678,6 +679,23 @@ export function tryHardlinkExistingFile(
  * Prunes entries from `checksums` whose corresponding files no longer exist on disk.
  * When `seenCacheKeys` is provided (e.g. from `walkExistingFiles`), avoids extra `Deno.stat` calls.
  */
+const EXTRACTABLE_ARCHIVE_RE = /\.(zip|tar\.gz|tgz|tar\.bz2|tar\.xz)$/i;
+
+async function hasExtractedDirOnDisk(
+  resolvedFolder: string,
+  cacheKey: string,
+): Promise<boolean> {
+  if (!EXTRACTABLE_ARCHIVE_RE.test(cacheKey)) return false;
+  try {
+    const st = await Deno.stat(
+      resolve(resolvedFolder, cacheKey.replace(EXTRACTABLE_ARCHIVE_RE, "")),
+    );
+    return st.isDirectory;
+  } catch {
+    return false;
+  }
+}
+
 export async function pruneMissingChecksums(
   checksums: Record<string, Checksums>,
   downloadFolder: string,
@@ -692,6 +710,7 @@ export async function pruneMissingChecksums(
   if (seenCacheKeys) {
     for (const k of keys) {
       if (!seenCacheKeys.has(k)) {
+        if (await hasExtractedDirOnDisk(resolvedFolder, k)) continue;
         pruned++;
         if (dryRun) {
           progress?.log(`[Dry Run] Would prune stale checksum entry: ${k}`);
@@ -710,10 +729,11 @@ export async function pruneMissingChecksums(
       batch.map(async (k) => {
         try {
           const st = await Deno.stat(resolve(resolvedFolder, k));
-          return st.isFile;
+          if (st.isFile) return true;
         } catch {
-          return false;
+          // Check if extracted directory exists (from --extract-clean)
         }
+        return await hasExtractedDirOnDisk(resolvedFolder, k);
       }),
     );
     for (let j = 0; j < batch.length; j++) {
@@ -912,6 +932,12 @@ export async function validateFileStructure(
       if (head[0] !== 0x1f || head[1] !== 0x8b) {
         return { valid: false, reason: "Missing gzip magic header" };
       }
+      if (
+        deepArchiveCheck &&
+        (lower.endsWith(".tar.gz") || lower.endsWith(".tgz"))
+      ) {
+        return await testArchiveIntegrity("tar", ["-tzf", filePath]);
+      }
       return { valid: true };
     }
 
@@ -920,6 +946,9 @@ export async function validateFileStructure(
       const head = await readChunk(0, 3);
       if (head[0] !== 0x42 || head[1] !== 0x5a || head[2] !== 0x68) {
         return { valid: false, reason: "Missing BZh header" };
+      }
+      if (deepArchiveCheck && lower.endsWith(".tar.bz2")) {
+        return await testArchiveIntegrity("tar", ["-tjf", filePath]);
       }
       return { valid: true };
     }
@@ -940,6 +969,9 @@ export async function validateFileStructure(
       const tail = await readChunk(size - 2, 2);
       if (tail[0] !== 0x59 || tail[1] !== 0x5a) {
         return { valid: false, reason: "Missing XZ YZ stream footer" };
+      }
+      if (deepArchiveCheck && lower.endsWith(".tar.xz")) {
+        return await testArchiveIntegrity("tar", ["-tJf", filePath]);
       }
       return { valid: true };
     }

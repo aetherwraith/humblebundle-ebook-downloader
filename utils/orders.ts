@@ -7,6 +7,7 @@ import {
   detectAudioFormat,
   detectVideoQuality,
   expandFormatPreferences,
+  formatHumanFilename,
   getVideoQualityScore,
   normalizeAudioFormat,
   normalizeFormat,
@@ -453,10 +454,12 @@ function createDownloadInfo(
       const suffix = disambiguateHumanExt
         ? ` (${deriveSiblingQualifier(struct, rawBaseName)})`
         : "";
-      const safeTitle = sanitizeFilename(subProduct.human_name) ||
-        "Unknown Product";
-      fileName = sanitizeFilename(`${safeTitle}${suffix}${resolvedExt}`) ||
-        `file${resolvedExt}`;
+      fileName = formatHumanFilename(
+        subProduct.human_name,
+        resolvedExt,
+        suffix,
+        "Unknown Product",
+      );
     } else {
       fileName = sanitizeFilename(rawBaseName);
     }
@@ -530,7 +533,7 @@ export function filterBundles(
   for (const bundle of bundles) {
     if (!filters.matchesBundleKey(bundle.gamekey ?? "")) continue;
     const bundleDate = new Date(bundle.created);
-    const sanitizedBundleName = options.bundleFolders
+    const sanitizedBundleName = !options.outputTemplate && options.bundleFolders
       ? sanitizeFilename(bundle.product.human_name)
       : "";
     for (const subProduct of bundle.subproducts) {
@@ -543,9 +546,10 @@ export function filterBundles(
       ) {
         continue;
       }
-      const sanitizedProductName = options.productFolders
-        ? sanitizeFilename(subProduct.human_name)
-        : "";
+      const sanitizedProductName =
+        !options.outputTemplate && options.productFolders
+          ? sanitizeFilename(subProduct.human_name)
+          : "";
       const activeDownloads = subProduct.downloads
         .filter((d) => platformRank.has(d.platform))
         .sort((a, b) =>
@@ -850,8 +854,9 @@ function filterMediaByPriority(
   for (const bundle of bundles) {
     let bundleHasMatch = false;
     const bundleMatchesKey = filters.matchesBundleKey(bundle.gamekey ?? "");
+    if (!bundleMatchesKey) continue;
     const bundleDate = new Date(bundle.created);
-    const sanitizedBundleName = options.bundleFolders
+    const sanitizedBundleName = !options.outputTemplate && options.bundleFolders
       ? sanitizeFilename(bundle.product.human_name)
       : "";
 
@@ -860,11 +865,6 @@ function filterMediaByPriority(
         config.isMatchingDownload,
       );
       if (matchingDownloads.length === 0) continue;
-      if (!bundleHasMatch) {
-        bundleHasMatch = true;
-        matchingBundleCount++;
-      }
-      if (!bundleMatchesKey) continue;
       if (
         !filters.matchesText(
           bundle.product.human_name,
@@ -874,9 +874,14 @@ function filterMediaByPriority(
       ) {
         continue;
       }
-      const sanitizedProductName = options.productFolders
-        ? sanitizeFilename(subProduct.human_name)
-        : "";
+      if (!bundleHasMatch) {
+        bundleHasMatch = true;
+        matchingBundleCount++;
+      }
+      const sanitizedProductName =
+        !options.outputTemplate && options.productFolders
+          ? sanitizeFilename(subProduct.human_name)
+          : "";
 
       for (const download of matchingDownloads) {
         const selectedStructs = config.selectStructs(
@@ -944,6 +949,9 @@ function filterMediaByPriority(
         if (options.dedup && keptItems.length > 0) {
           if (sameBundleSubproduct && existing) {
             existing.items.push(...keptItems);
+            if (rank < existing.rank) existing.rank = rank;
+            if (maxDate > existing.date) existing.date = maxDate;
+            if (score > existing.score) existing.score = score;
           } else {
             byMachineName.set(machineKey, {
               gameKey: bundle.gamekey,
