@@ -13,6 +13,7 @@ import {
   normalizeFormat,
   normalizeVideoQuality,
   resolveOutputTemplate,
+  safeDecodeURIComponent,
   sanitizeFilename,
   sortDownloads,
   stripFileExtension,
@@ -287,22 +288,24 @@ function isMatchingEbookStruct(
   format: string,
 ): struct is DownloadStruct & { name: string; url: { web: string } } {
   if (!struct.name || !struct.url?.web) return false;
-  if (normalizeFormat(struct.name) !== format) return false;
 
   // When Humble Bundle labels a download generically as "Download", verify its URL extension
   if (struct.name.trim().toLowerCase() === "download") {
     try {
       const url = new URL(struct.url.web, "https://www.humblebundle.com/");
-      const ext = extname(decodeURIComponent(basename(url.pathname)))
+      const ext = extname(safeDecodeURIComponent(basename(url.pathname)))
         .toLowerCase();
       if (ext && !EBOOK_EXTENSIONS.has(ext)) {
         return false;
+      }
+      if (ext && EBOOK_EXTENSIONS.has(ext)) {
+        return ext.slice(1) === format;
       }
     } catch {
       return false;
     }
   }
-  return true;
+  return normalizeFormat(struct.name) === format;
 }
 
 /**
@@ -359,7 +362,7 @@ function getTargetExtension(
   if (!struct.url) return "";
   const webUrl = new URL(struct.url.web, "https://www.humblebundle.com/");
   const baseExt = resolveUrlExtension(
-    decodeURIComponent(basename(webUrl.pathname)),
+    safeDecodeURIComponent(basename(webUrl.pathname)),
     struct.name,
   );
   return (useTorrent ? `${baseExt}.torrent` : baseExt).toLowerCase();
@@ -396,6 +399,7 @@ function createDownloadInfo(
   sanitizedProductName?: string,
   downloadKey?: string,
   disambiguateHumanExt = false,
+  downloadPlatform?: string,
 ): DownloadInfo {
   if (!struct.url) {
     throw new Error(
@@ -405,13 +409,13 @@ function createDownloadInfo(
   const useTorrent = Boolean(options.torrent && struct.url.bittorrent);
   const rawTargetUrl = useTorrent ? struct.url.bittorrent! : struct.url.web;
   const url = new URL(rawTargetUrl, "https://www.humblebundle.com/");
-  const rawBaseName = decodeURIComponent(basename(url.pathname));
+  const rawBaseName = safeDecodeURIComponent(basename(url.pathname));
   let resolvedExt: string;
   if (useTorrent) {
     const webUrl = new URL(struct.url.web, "https://www.humblebundle.com/");
     resolvedExt = `${
       resolveUrlExtension(
-        decodeURIComponent(basename(webUrl.pathname)),
+        safeDecodeURIComponent(basename(webUrl.pathname)),
         struct.name,
       )
     }.torrent`;
@@ -443,7 +447,17 @@ function createDownloadInfo(
         day: isoDate.slice(8, 10),
         date: isoDate,
         gamekey: bundle.gamekey,
-        filename: rawBaseName,
+        platform: downloadPlatform,
+        filename: options.humanFileNames
+          ? formatHumanFilename(
+            subProduct.human_name,
+            resolvedExt,
+            disambiguateHumanExt
+              ? ` (${deriveSiblingQualifier(struct, rawBaseName)})`
+              : "",
+            "Unknown Product",
+          )
+          : rawBaseName,
       },
     );
     fileName = resolved.fileName;
@@ -650,6 +664,7 @@ export function filterBundles(
             sanitizedProductName,
             download.machine_name,
             disambiguate,
+            download.platform,
           );
 
           // Check for duplicates using Maps
@@ -705,7 +720,7 @@ export function filterBundles(
   }
 
   totals.filteredDownloads = downloads.length;
-  return sortDownloads(downloads);
+  return sortDownloads(downloads, options.sort);
 }
 
 /**
@@ -776,11 +791,12 @@ function buildSelectedDownloadInfos(
   sanitizedBundleName: string,
   sanitizedProductName: string,
   totals: Totals,
-): { items: DownloadInfo[]; maxDate: Date } {
+): { items: DownloadInfo[]; keptStructs: DownloadStruct[]; maxDate: Date } {
   const sharedExts = options.humanFileNames
     ? getSharedExtSet(selectedStructs, Boolean(options.torrent))
     : undefined;
   const items: DownloadInfo[] = [];
+  const keptStructs: DownloadStruct[] = [];
   let maxDate = bundleDate;
 
   for (const struct of selectedStructs) {
@@ -803,6 +819,7 @@ function buildSelectedDownloadInfos(
     }
 
     totals.preFilteredDownloads++;
+    keptStructs.push(struct);
     items.push(
       createDownloadInfo(
         bundle,
@@ -814,11 +831,12 @@ function buildSelectedDownloadInfos(
         sanitizedProductName,
         download.machine_name,
         disambiguate,
+        download.platform,
       ),
     );
   }
 
-  return { items, maxDate };
+  return { items, keptStructs, maxDate };
 }
 
 interface MediaFilterConfig {
@@ -890,7 +908,7 @@ function filterMediaByPriority(
         );
         if (selectedStructs.length === 0) continue;
 
-        const { items, maxDate } = buildSelectedDownloadInfos(
+        const { items, keptStructs, maxDate } = buildSelectedDownloadInfos(
           bundle,
           subProduct,
           download,
@@ -904,16 +922,18 @@ function filterMediaByPriority(
         );
         if (items.length === 0) continue;
 
-        const { rank, score } = config.rankAndScore(selectedStructs);
+        const { rank, score } = config.rankAndScore(keptStructs);
         const machineKey = subProduct.machine_name.toLowerCase();
         const existing = options.dedup
           ? byMachineName.get(machineKey)
           : undefined;
-        const sameBundleSubproduct = Boolean(
-          existing && existing.gameKey === bundle.gamekey,
+        const sameBundleSameRank = Boolean(
+          existing &&
+            existing.gameKey === bundle.gamekey &&
+            rank === existing.rank,
         );
         const shouldUse = !existing ||
-          sameBundleSubproduct ||
+          sameBundleSameRank ||
           rank < existing.rank ||
           (rank === existing.rank && maxDate > existing.date) ||
           (rank === existing.rank &&
@@ -922,7 +942,7 @@ function filterMediaByPriority(
 
         if (!shouldUse) continue;
 
-        if (existing && !sameBundleSubproduct) {
+        if (existing && !sameBundleSameRank) {
           for (const oldItem of existing.items) {
             activeDownloads.delete(oldItem);
             byFilePath.delete(oldItem.filePath.toLowerCase());
@@ -947,9 +967,8 @@ function filterMediaByPriority(
         }
 
         if (options.dedup && keptItems.length > 0) {
-          if (sameBundleSubproduct && existing) {
+          if (sameBundleSameRank && existing) {
             existing.items.push(...keptItems);
-            if (rank < existing.rank) existing.rank = rank;
             if (maxDate > existing.date) existing.date = maxDate;
             if (score > existing.score) existing.score = score;
           } else {
@@ -973,7 +992,7 @@ function filterMediaByPriority(
   );
   const downloads = Array.from(activeDownloads);
   totals.filteredDownloads = downloads.length;
-  return sortDownloads(downloads);
+  return sortDownloads(downloads, options.sort);
 }
 
 /**

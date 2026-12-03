@@ -1135,3 +1135,93 @@ Deno.test("filterAudio & filterVideos - prioritizes audio codecs, comedy special
     ],
   );
 });
+
+Deno.test("filterBundles & filterEbooks - respects --sort, {platform} template, and Download-labeled EPUB", () => {
+  const bundles: Bundle[] = [
+    {
+      gamekey: "gk_sort",
+      created: "2026-01-01T00:00:00Z",
+      product: { human_name: "Sort Bundle", machine_name: "sort_bundle" },
+      subproducts: [
+        {
+          human_name: "Zebra Book",
+          machine_name: "zebra",
+          url: "",
+          downloads: [
+            {
+              platform: Platform.Ebook,
+              machine_name: "zebra_dl",
+              download_struct: [
+                {
+                  name: "Download",
+                  file_size: 100,
+                  url: { web: "https://dl.humble.com/zebra.epub" },
+                },
+              ],
+            } as unknown as Bundle["subproducts"][0]["downloads"][0],
+          ],
+        } as unknown as Bundle["subproducts"][0],
+        {
+          human_name: "Alpha Book",
+          machine_name: "alpha",
+          url: "",
+          downloads: [
+            {
+              platform: Platform.Ebook,
+              machine_name: "alpha_dl",
+              download_struct: [
+                {
+                  name: "EPUB",
+                  file_size: 500,
+                  url: { web: "https://dl.humble.com/alpha.epub" },
+                },
+              ],
+            } as unknown as Bundle["subproducts"][0]["downloads"][0],
+          ],
+        } as unknown as Bundle["subproducts"][0],
+      ],
+    } as unknown as Bundle,
+  ];
+  const totals: Totals = {
+    bundles: 0,
+    checksums: 0,
+    checksumsLoaded: 0,
+    hashErrors: 0,
+    preFilteredDownloads: 0,
+    filteredDownloads: 0,
+    removedFiles: 0,
+    removedChecksums: 0,
+    downloads: 0,
+    doneDownloads: 0,
+  };
+
+  const byName = filterBundles(
+    bundles,
+    {
+      downloadFolder: "/tmp",
+      platform: ["ebook"],
+      format: ["epub"],
+      sort: "name",
+      humanFileNames: true,
+      outputTemplate: "{platform}/{filename}",
+    } as Options,
+    totals,
+    mockProgress,
+  );
+  assertEquals(byName.map((d) => d.fileName), [
+    "Alpha Book.epub",
+    "Zebra Book.epub",
+  ]);
+  assertEquals(byName[0].downloadPath.endsWith("/ebook"), true);
+
+  const epubOnly = filterEbooks(
+    bundles,
+    {
+      downloadFolder: "/tmp",
+      format: ["epub"],
+    } as Options,
+    totals,
+    mockProgress,
+  );
+  assertEquals(epubOnly.length, 2);
+});

@@ -10,8 +10,9 @@ import {
   tryRelocateExistingFile,
   validateFileStructure,
 } from "../../utils/checksums.ts";
-import { DownloadInfo, Totals } from "../../types/general.ts";
+import { DownloadInfo, Options, Queues, Totals } from "../../types/general.ts";
 import { Checksums } from "../../types/bundle.ts";
+import { verifyItems } from "../../utils/download.ts";
 import { MultiBarWrapper } from "../../utils/progressWrapper.ts";
 
 Deno.test("computeFileHash - both sha1 and md5", async () => {
@@ -558,6 +559,77 @@ Deno.test("checkSignatureMatch - returns true when API omits both sha1 and md5",
     );
     assertEquals(ok, true);
     assertEquals(totals.hashErrors, 0);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("verifyItems - initializes checksums[cacheKey] on legacy key hash mismatch", async () => {
+  const tempDir = await Deno.makeTempDir();
+  try {
+    const bundleDir = `${tempDir}/Bundle`;
+    await Deno.mkdir(bundleDir, { recursive: true });
+    const filePath = `${bundleDir}/legacy.epub`;
+    await Deno.writeTextFile(filePath, "Hello World");
+    const st = await Deno.stat(filePath);
+    const cacheKey = getChecksumCacheKey(filePath, "legacy.epub", tempDir);
+    const checksums: Record<string, Checksums> = {
+      "legacy.epub": {
+        sha1: "0a4d55a8d778e5022fab701977c5d840bbc486d0",
+        md5: "b10a8db164e0754105b7a99be72e3fe5",
+        verifiedSize: st.size,
+        verifiedMtime: st.mtime?.getTime(),
+      },
+    };
+    const totals: Totals = {
+      bundles: 0,
+      checksums: 0,
+      checksumsLoaded: 0,
+      hashErrors: 0,
+      preFilteredDownloads: 0,
+      filteredDownloads: 0,
+      removedFiles: 0,
+      removedChecksums: 0,
+      downloads: 0,
+      doneDownloads: 0,
+    };
+    const queue = {
+      pending: [] as Promise<void>[],
+      add(fn: () => Promise<void>) {
+        this.pending.push(fn());
+      },
+    };
+    verifyItems(
+      [
+        {
+          name: "Legacy Book",
+          bundle: "Bundle",
+          gameKey: "gk",
+          machineName: "m",
+          fileName: "legacy.epub",
+          downloadPath: bundleDir,
+          filePath,
+          url: new URL("https://example.com/legacy.epub"),
+          structName: "EPUB",
+          sha1: "ffffffffffffffffffffffffffffffffffffffff",
+          date: new Date(),
+        } as DownloadInfo,
+      ],
+      new MultiBarWrapper({ quietTerminal: true }),
+      checksums,
+      {
+        fileCheck: queue,
+        downloads: queue,
+        orderInfo: queue,
+      } as unknown as Queues,
+      totals,
+      undefined,
+      { downloadFolder: tempDir } as Options,
+      false,
+    );
+    await Promise.all(queue.pending);
+    assertEquals(totals.hashErrors, 1);
+    assertEquals(checksums[cacheKey]?.hashErrors, 1);
   } finally {
     await Deno.remove(tempDir, { recursive: true }).catch(() => {});
   }

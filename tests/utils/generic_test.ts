@@ -15,6 +15,7 @@ import {
   parseSize,
   replaceFileExtension,
   resolveOutputTemplate,
+  safeDecodeURIComponent,
   sanitizeFilename,
   stripAnsi,
   stripFileExtension,
@@ -230,4 +231,14 @@ Deno.test("detectVideoQuality, parseCookieInput & resolveOutputTemplate - edge c
   const longHuman = formatHumanFilename("x".repeat(260), ".epub", " (HD)");
   assertEquals(longHuman.endsWith(" (HD).epub"), true);
   assertEquals(new TextEncoder().encode(longHuman).length <= 255, true);
+
+  const expiredNetscape = [
+    "# Netscape HTTP Cookie File",
+    ".humblebundle.com\tTRUE\t/\tTRUE\t1000\t_simpleauth_sess\texpired",
+  ].join("\n");
+  assertEquals(parseCookieInput(expiredNetscape), "");
+  assertEquals(
+    safeDecodeURIComponent("100%real%20book.epub"),
+    "100%real%20book.epub",
+  );
 });

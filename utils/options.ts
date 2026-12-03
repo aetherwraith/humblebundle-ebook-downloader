@@ -437,15 +437,17 @@ function processOptions(
   if (options.maxBytes && parseSize(options.maxBytes) === undefined) {
     optionError(`Invalid --max-bytes value: "${options.maxBytes}"`);
   }
-  if (
-    options.sort !== undefined &&
-    options.sort !== "size" &&
-    options.sort !== "date" &&
-    options.sort !== "name"
-  ) {
-    optionError(
-      `Invalid --sort value: "${options.sort}" (expected size, date, or name)`,
-    );
+  if (options.sort !== undefined) {
+    options.sort = options.sort.toLowerCase() as Options["sort"];
+    if (
+      options.sort !== "size" &&
+      options.sort !== "date" &&
+      options.sort !== "name"
+    ) {
+      optionError(
+        `Invalid --sort value: "${options.sort}" (expected size, date, or name)`,
+      );
+    }
   }
 
   if (options.minSize && parseSize(options.minSize) === undefined) {
@@ -483,19 +485,25 @@ function processOptions(
         );
         break;
       case "platform":
+        options[key] = ((options[key] as string[] | undefined) ?? []).map((p) =>
+          p.toLowerCase()
+        );
         if (
           options.command === COMMANDS.trove ||
           options.command === COMMANDS.cleanupTrove
         ) {
+          const trovePlatforms = Object.values(TrovePlatform) as string[];
+          const hasOnlyValidTrovePlatforms = (options[key] as string[])
+            .every((p) => trovePlatforms.includes(p));
           if (
             !isOptionExplicitlySet("platform", Deno.args, passedFlags) &&
-            !configuredKeys?.has("platform")
+            (!configuredKeys?.has("platform") || !hasOnlyValidTrovePlatforms)
           ) {
             options.platform = Object.values(TrovePlatform);
           }
           checkArrayOption(
             options[key] as string[],
-            Object.values(TrovePlatform),
+            trovePlatforms,
           );
           // Do not overwrite Trove platforms with saved bundle platforms (e.g. ["ebook"])
           continue;
