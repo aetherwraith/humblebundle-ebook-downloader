@@ -11,6 +11,7 @@ import {
   normalizeBundleKey,
   parseBundleKeys,
   parseCookieInput,
+  safeDecodeURIComponent,
 } from "./generic.ts";
 
 import { DownloadInfo, Options, Queues, Totals } from "../types/general.ts";
@@ -473,16 +474,34 @@ async function resolveNextActionId(
   return lookupPromise;
 }
 
-async function invalidateActionCachesOn409(options: Options): Promise<void> {
-  nextActionIdCache.clear();
-  chunkTextCache.clear();
-  knownChunkPathsByRoute.clear();
-  actionIdsLoadPromise = Promise.resolve();
-  if (options.downloadFolder && !options.dryRun) {
-    await writeJsonFile(options.downloadFolder, "actionIds.json", {}).catch(
-      () => {},
-    );
-  }
+function normalizeApiPlatform(raw?: string): Platform {
+  const lower = raw?.toLowerCase();
+  if (lower === "win") return Platform.Windows;
+  if (lower === "osx") return Platform.MAC;
+  return (lower ?? Platform.Other) as Platform;
+}
+
+let inFlight409Invalidation: Promise<void> | undefined;
+
+function invalidateActionCachesOn409(options: Options): Promise<void> {
+  if (inFlight409Invalidation) return inFlight409Invalidation;
+  inFlight409Invalidation = (async () => {
+    try {
+      nextActionIdCache.clear();
+      chunkTextCache.clear();
+      knownChunkPathsByRoute.clear();
+      inFlightActionIdLookups.clear();
+      actionIdsLoadPromise = Promise.resolve();
+      if (options.downloadFolder && !options.dryRun) {
+        await writeJsonFile(options.downloadFolder, "actionIds.json", {}).catch(
+          () => {},
+        );
+      }
+    } finally {
+      inFlight409Invalidation = undefined;
+    }
+  })();
+  return inFlight409Invalidation;
 }
 
 /**
@@ -837,7 +856,7 @@ export function convertLibraryItemToBundle(
         download_struct: mappedStructs,
         options_dict: null,
         download_identifier: dl.downloadIdentifier ?? null,
-        platform: (dl.platform?.toLowerCase() ?? Platform.Other) as Platform,
+        platform: normalizeApiPlatform(dl.platform),
         download_version_number: dl.downloadVersionNumber ?? null,
       });
     }
@@ -992,19 +1011,72 @@ interface SignedUrlActionResult {
 }
 
 // Micro-batch queue for signing multiple bundle entitlements in a single Server Action call
-interface PendingEntitlementBatch {
-  gameKey: string;
+interface SignedBatchCallbacks {
+  resolve: (val: CachedSignedMap) => void;
+  reject: (err: unknown) => void;
+}
+
+interface PendingSignedBatch {
   options: Options;
-  items: Map<
-    string,
-    {
-      resolve: (val: CachedSignedMap) => void;
-      reject: (err: unknown) => void;
-    }[]
-  >;
+  items: Map<string, SignedBatchCallbacks[]>;
   timer: ReturnType<typeof setTimeout>;
 }
-const pendingEntitlementBatches = new Map<string, PendingEntitlementBatch>();
+
+const pendingEntitlementBatches = new Map<string, PendingSignedBatch>();
+
+function flushSignedBatch(
+  batch: PendingSignedBatch,
+  cache: Map<string, Promise<CachedSignedMap>>,
+  actionName: string,
+  pagePath: string,
+  formatError: (res?: SignedUrlActionResult) => string,
+): void {
+  const ids = [...batch.items.keys()];
+  invokeNextServerAction<SignedUrlActionResult>(
+    actionName,
+    pagePath,
+    [ids],
+    batch.options,
+  )
+    .then((res) => {
+      if (!res?.ok || !res.data?.signedUrls) {
+        throw new Error(formatError(res));
+      }
+      const expiresAtMs = res.data.expiresAt
+        ? Date.parse(res.data.expiresAt)
+        : Date.now() + 3600_000;
+      const sharedMap: CachedSignedMap = {
+        signedUrls: res.data.signedUrls,
+        expiresAtMs: isNaN(expiresAtMs) ? Date.now() + 3600_000 : expiresAtMs,
+      };
+      for (const callbacks of batch.items.values()) {
+        for (const cb of callbacks) cb.resolve(sharedMap);
+      }
+    })
+    .catch((err) => {
+      for (const id of ids) cache.delete(id);
+      for (const callbacks of batch.items.values()) {
+        for (const cb of callbacks) cb.reject(err);
+      }
+    });
+}
+
+function enqueueSignedBatchItem(
+  batch: PendingSignedBatch,
+  id: string,
+  resolve: (val: CachedSignedMap) => void,
+  reject: (err: unknown) => void,
+  onFlush: () => void,
+): void {
+  const list = batch.items.get(id) ?? [];
+  list.push({ resolve, reject });
+  batch.items.set(id, list);
+
+  if (batch.items.size >= 25) {
+    clearTimeout(batch.timer);
+    onFlush();
+  }
+}
 
 function getOrRefreshCachedSignedMap(
   cache: Map<string, Promise<CachedSignedMap>>,
@@ -1047,64 +1119,38 @@ function fetchEntitlementSignedMap(
     () =>
       new Promise<CachedSignedMap>(
         (resolvePromise, rejectPromise) => {
-          let batch = pendingEntitlementBatches.get(gameKey);
-          const flushBatch = (b: PendingEntitlementBatch) => {
+          const flush = (b: PendingSignedBatch) => {
             pendingEntitlementBatches.delete(gameKey);
-            const ids = [...b.items.keys()];
-            const pagePath = encodeLibraryKeyPath(b.gameKey);
-            invokeNextServerAction<SignedUrlActionResult>(
+            flushSignedBatch(
+              b,
+              entitlementSignedUrlsCache,
               "getSignedUrlsForEntitlements",
-              pagePath,
-              [ids],
-              b.options,
-            )
-              .then((res) => {
-                if (!res?.ok || !res.data?.signedUrls) {
-                  throw new Error(
-                    `Unable to sign bundle download URLs (${
-                      res?.code ?? "unknown error"
-                    })`,
-                  );
-                }
-                const expiresAtMs = res.data.expiresAt
-                  ? Date.parse(res.data.expiresAt)
-                  : Date.now() + 3600_000;
-                const sharedMap: CachedSignedMap = {
-                  signedUrls: res.data.signedUrls,
-                  expiresAtMs: isNaN(expiresAtMs)
-                    ? Date.now() + 3600_000
-                    : expiresAtMs,
-                };
-                for (const callbacks of b.items.values()) {
-                  for (const cb of callbacks) cb.resolve(sharedMap);
-                }
-              })
-              .catch((err) => {
-                for (const id of ids) entitlementSignedUrlsCache.delete(id);
-                for (const callbacks of b.items.values()) {
-                  for (const cb of callbacks) cb.reject(err);
-                }
-              });
+              encodeLibraryKeyPath(gameKey),
+              (res) =>
+                `Unable to sign bundle download URLs (${
+                  res?.code ?? "unknown error"
+                })`,
+            );
           };
 
+          let batch = pendingEntitlementBatches.get(gameKey);
           if (!batch) {
-            batch = {
-              gameKey,
+            const newBatch: PendingSignedBatch = {
               options,
               items: new Map(),
-              timer: setTimeout(() => flushBatch(batch!), 15),
+              timer: setTimeout(() => flush(newBatch), 15),
             };
-            pendingEntitlementBatches.set(gameKey, batch);
+            pendingEntitlementBatches.set(gameKey, newBatch);
+            batch = newBatch;
           }
 
-          const list = batch.items.get(entitlementId) ?? [];
-          list.push({ resolve: resolvePromise, reject: rejectPromise });
-          batch.items.set(entitlementId, list);
-
-          if (batch.items.size >= 25) {
-            clearTimeout(batch.timer);
-            flushBatch(batch);
-          }
+          enqueueSignedBatchItem(
+            batch,
+            entitlementId,
+            resolvePromise,
+            rejectPromise,
+            () => flush(batch!),
+          );
         },
       ),
   );
@@ -1140,7 +1186,19 @@ function lookupSignedUrlInMap(
   const direct = tryDownloadGroup(signedUrls[subproductMachineName]);
   if (direct) return direct;
 
-  // 2. Fallback scan only when the response contains a single subproduct (e.g. single-item sign)
+  // 2. If downloadKey is known, check across all subproduct entries in the batch
+  if (downloadKey) {
+    for (const dlGroup of Object.values(signedUrls)) {
+      const files = dlGroup?.[downloadKey];
+      if (files) {
+        for (const c of candidates) {
+          if (files[c]) return files[c];
+        }
+      }
+    }
+  }
+
+  // 3. Fallback scan only when the response contains a single subproduct (e.g. single-item sign)
   const entries = Object.values(signedUrls);
   if (entries.length === 1) {
     return tryDownloadGroup(entries[0]);
@@ -1228,7 +1286,7 @@ export async function refreshDownloadUrl(
       let expectedWebBase = download.fileName;
       if (download.webFilename) {
         try {
-          expectedWebBase = decodeURIComponent(
+          expectedWebBase = safeDecodeURIComponent(
             basename(new URL(download.webFilename, BASE_URL).pathname),
           );
         } catch {
@@ -1244,7 +1302,7 @@ export async function refreshDownloadUrl(
             : struct.url.web;
           if (!/^https?:\/\//i.test(targetUrlStr)) continue;
           const parsedUrl = new URL(targetUrlStr);
-          const urlBase = decodeURIComponent(basename(parsedUrl.pathname));
+          const urlBase = safeDecodeURIComponent(basename(parsedUrl.pathname));
           if (urlBase === expectedWebBase || urlBase === download.fileName) {
             return parsedUrl;
           }
@@ -1582,22 +1640,26 @@ export async function getAllBundles(
     ? []
     : existingDiskBundles.filter((b) => isMigratedPlatformKey(b.gamekey));
 
+  const targetBundleKeys = parseBundleKeys(options.bundleKey);
   const cmd = options.command?.toLowerCase() ?? COMMANDS.ebooks;
+  const offlineBundles = targetBundleKeys
+    ? existingDiskBundles.filter((b) =>
+      b.gamekey && targetBundleKeys.has(b.gamekey.toLowerCase())
+    )
+    : existingDiskBundles;
   if (
     !options.update &&
     !options.forceUpdate &&
-    existingDiskBundles.length > 0 &&
+    offlineBundles.length > 0 &&
     (!options.authToken || OFFLINE_CACHEABLE_COMMANDS.has(cmd))
   ) {
-    totals.bundles = existingDiskBundles.length;
+    totals.bundles = offlineBundles.length;
     progressDebug(
       progress,
-      `Using ${existingDiskBundles.length} cached bundles from bundles.json`,
+      `Using ${offlineBundles.length} cached bundles from bundles.json`,
     );
-    return sortBundlesByCreatedDesc(existingDiskBundles);
+    return sortBundlesByCreatedDesc(offlineBundles);
   }
-
-  const targetBundleKeys = parseBundleKeys(options.bundleKey);
   const rawRequestedKeys = (options.bundleKey ?? [])
     .flatMap((entry) => entry.split(","))
     .map((part) => {
@@ -1870,8 +1932,9 @@ export function convertVaultItemsToTroves(
       let dateAddedSec = 0;
 
       for (const dl of ent.downloads ?? []) {
-        const platform = dl.platform?.toLowerCase();
-        if (!platform) continue;
+        const rawPlatform = dl.platform?.toLowerCase();
+        if (!rawPlatform) continue;
+        const platform = normalizeApiPlatform(rawPlatform);
         const structs = (dl.downloadStruct ?? []).filter((s) => s?.url?.web);
         for (const st of structs) {
           const tsIso = st.uploadedAt ?? dl.updatedAt ?? dl.createdAt;
@@ -1978,17 +2041,7 @@ export async function getAllTroves(options: Options): Promise<Trove[]> {
  * @param forceRefresh Bypass cached signed URLs
  * @returns URL object pointing to signed CDN download
  */
-const pendingVaultBatches: {
-  options: Options;
-  items: Map<
-    string,
-    {
-      resolve: (val: CachedSignedMap) => void;
-      reject: (err: unknown) => void;
-    }[]
-  >;
-  timer: ReturnType<typeof setTimeout>;
-}[] = [];
+const pendingVaultBatches: PendingSignedBatch[] = [];
 
 function fetchVaultSignedMapBatched(
   subProductId: string,
@@ -2002,66 +2055,41 @@ function fetchVaultSignedMapBatched(
     () =>
       new Promise<CachedSignedMap>(
         (resolvePromise, rejectPromise) => {
-          let batch = pendingVaultBatches.find((b) => b.items.size < 25);
-          const flushBatch = (b: (typeof pendingVaultBatches)[number]) => {
+          const flush = (b: PendingSignedBatch) => {
             const idx = pendingVaultBatches.indexOf(b);
             if (idx !== -1) pendingVaultBatches.splice(idx, 1);
-            const ids = [...b.items.keys()];
-            invokeNextServerAction<SignedUrlActionResult>(
+            flushSignedBatch(
+              b,
+              vaultSignedUrlsCache,
               "getVaultSignedUrls",
               LIBRARY_PATH,
-              [ids],
-              b.options,
-            )
-              .then((res) => {
-                if (!res?.ok || !res.data?.signedUrls) {
-                  throw new Error(
-                    res?.code === "denied"
-                      ? `Humble Vault access denied (${res.code})`
-                      : `Failed to sign Vault URL (${
-                        res?.code ?? "unknown error"
-                      })`,
-                  );
-                }
-                const expiresAtMs = res.data.expiresAt
-                  ? Date.parse(res.data.expiresAt)
-                  : Date.now() + 3600_000;
-                const sharedMap: CachedSignedMap = {
-                  signedUrls: res.data.signedUrls,
-                  expiresAtMs: isNaN(expiresAtMs)
-                    ? Date.now() + 3600_000
-                    : expiresAtMs,
-                };
-                for (const callbacks of b.items.values()) {
-                  for (const cb of callbacks) cb.resolve(sharedMap);
-                }
-              })
-              .catch((err) => {
-                for (const id of ids) vaultSignedUrlsCache.delete(id);
-                for (const callbacks of b.items.values()) {
-                  for (const cb of callbacks) cb.reject(err);
-                }
-              });
+              (res) =>
+                res?.code === "denied"
+                  ? `Humble Vault access denied (${res.code})`
+                  : `Failed to sign Vault URL (${
+                    res?.code ?? "unknown error"
+                  })`,
+            );
           };
 
+          let batch = pendingVaultBatches.find((b) => b.items.size < 25);
           if (!batch) {
-            const newBatch: (typeof pendingVaultBatches)[number] = {
+            const newBatch: PendingSignedBatch = {
               options,
               items: new Map(),
-              timer: setTimeout(() => flushBatch(newBatch), 15),
+              timer: setTimeout(() => flush(newBatch), 15),
             };
             pendingVaultBatches.push(newBatch);
             batch = newBatch;
           }
 
-          const list = batch.items.get(subProductId) ?? [];
-          list.push({ resolve: resolvePromise, reject: rejectPromise });
-          batch.items.set(subProductId, list);
-
-          if (batch.items.size >= 25) {
-            clearTimeout(batch.timer);
-            flushBatch(batch);
-          }
+          enqueueSignedBatchItem(
+            batch,
+            subProductId,
+            resolvePromise,
+            rejectPromise,
+            () => flush(batch!),
+          );
         },
       ),
   );

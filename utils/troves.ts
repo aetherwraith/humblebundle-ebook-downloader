@@ -5,6 +5,7 @@ import {
   compileItemFilters,
   formatHumanFilename,
   resolveOutputTemplate,
+  safeDecodeURIComponent,
   sanitizeFilename,
   sortDownloads,
 } from "./generic.ts";
@@ -62,9 +63,16 @@ export function filterTroves(
     const subProductId = trove.subProductId ??
       trove.machine_name.replace(TROVE_SUFFIX_RE, "");
 
+    const activePlatformCount = platforms.filter((p) =>
+      Object.entries(trove.downloads).some(([k, d]) =>
+        Boolean(d?.url?.web) && (k === p || k.startsWith(`${p}_`))
+      )
+    ).length;
+
     for (const platform of platforms) {
       const matchingEntries = Object.entries(trove.downloads).filter(
-        ([k]) => k === platform || k.startsWith(`${platform}_`),
+        ([k]) =>
+          k === platform || k.startsWith(`${platform}_`),
       );
       for (const [, download] of matchingEntries) {
         if (!download?.url?.web) continue;
@@ -91,7 +99,9 @@ export function filterTroves(
           rawTargetUrl,
           "https://www.humblebundle.com/",
         );
-        let rawBaseName = decodeURIComponent(basename(placeholderUrl.pathname));
+        let rawBaseName = safeDecodeURIComponent(
+          basename(placeholderUrl.pathname),
+        );
         if (useTorrent && !rawBaseName.toLowerCase().endsWith(".torrent")) {
           rawBaseName = `${rawBaseName}.torrent`;
         }
@@ -101,15 +111,19 @@ export function filterTroves(
             download.url.web,
             "https://www.humblebundle.com/",
           );
-          const webBase = decodeURIComponent(basename(webUrl.pathname));
+          const webBase = safeDecodeURIComponent(basename(webUrl.pathname));
           ext = `${resolveUrlExtension(webBase, download.name)}.torrent`;
         } else {
           ext = resolveUrlExtension(rawBaseName, download.name);
         }
 
-        const humanSuffix = matchingEntries.length > 1 && download.name
-          ? ` (${download.name})`
-          : "";
+        const humanSuffix = activePlatformCount > 1
+          ? (matchingEntries.length > 1 && download.name
+            ? ` (${platform} - ${download.name})`
+            : ` (${platform})`)
+          : (matchingEntries.length > 1 && download.name
+            ? ` (${download.name})`
+            : "");
         let fileName: string;
         let downloadPath: string;
         let filePath: string;

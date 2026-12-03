@@ -110,6 +110,7 @@ export function parseCookieInput(input: string): string {
     if (pairs.length > 0) {
       return pairs.join("; ");
     }
+    return "";
   }
 
   // 2. Raw Cookie header or semicolon/newline-separated `key=value` pairs
@@ -299,6 +300,14 @@ const AUDIO_FORMAT_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/[_-](?:rex|rmx|rx2)(?:[_.-]|$)|\.(?:rex|rmx|rx2)$/i, "rex"],
 ];
 
+export function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function extractLastPathSegment(urlPath: string): string {
   const qIdx = urlPath.indexOf("?");
   const hIdx = urlPath.indexOf("#");
@@ -308,11 +317,7 @@ function extractLastPathSegment(urlPath: string): string {
   const cleanPath = urlPath.slice(0, end);
   const slashIdx = cleanPath.lastIndexOf("/");
   const rawSeg = slashIdx === -1 ? cleanPath : cleanPath.slice(slashIdx + 1);
-  try {
-    return decodeURIComponent(rawSeg);
-  } catch {
-    return rawSeg;
-  }
+  return safeDecodeURIComponent(rawSeg);
 }
 
 export function detectAudioFormat(

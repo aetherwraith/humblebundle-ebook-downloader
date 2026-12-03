@@ -260,10 +260,20 @@ export async function doDownload(
     );
 
     let isPartial = req.status === 206 && existingPartSize > 0;
-    if (isPartial && download.file_size && download.file_size > 0) {
+    if (isPartial) {
       const cr = req.headers.get("content-range");
-      const totalMatch = cr?.match(/\/(\d+)$/);
-      if (totalMatch && Number(totalMatch[1]) !== download.file_size) {
+      const rangeMatch = cr?.match(/^bytes\s+(\d+)-\d+\/(\d+|\*)$/i);
+      const startMismatch = Boolean(
+        rangeMatch && Number(rangeMatch[1]) !== existingPartSize,
+      );
+      const totalMismatch = Boolean(
+        download.file_size &&
+          download.file_size > 0 &&
+          rangeMatch &&
+          rangeMatch[2] !== "*" &&
+          Number(rangeMatch[2]) !== download.file_size,
+      );
+      if (!cr || !rangeMatch || startMismatch || totalMismatch) {
         await req.body?.cancel().catch(() => {});
         await Deno.remove(partPath).catch(() => {});
         existingPartSize = 0;
@@ -849,7 +859,14 @@ export function verifyItems(
 
       if (hasExpectedHash && !isHashVerified(download, diskHash)) {
         totals.hashErrors = (totals.hashErrors ?? 0) + 1;
-        checksums[cacheKey].hashErrors = (existing?.hashErrors ?? 0) + 1;
+        checksums[cacheKey] = {
+          ...(checksums[cacheKey] ?? existing),
+          ...diskHash,
+          verifiedSize: stat.size,
+          ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
+          hashErrors: (existing?.hashErrors ?? 0) + 1,
+        };
+        await maybeFlushChecksums();
         progressDebug(
           progress,
           `Hash mismatch for ${download.fileName}: disk sha1=${

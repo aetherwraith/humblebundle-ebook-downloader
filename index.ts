@@ -235,7 +235,9 @@ async function main(): Promise<void> {
   };
 
   Deno.addSignalListener("SIGINT", shutdown);
-  Deno.addSignalListener("SIGTERM", shutdown);
+  if (Deno.build.os !== "windows") {
+    Deno.addSignalListener("SIGTERM", shutdown);
+  }
 
   let filteredBundles: DownloadInfo[] = [];
   let allBundles: Bundle[] = [];
@@ -274,6 +276,9 @@ async function main(): Promise<void> {
           const existing = checksums[cacheKey] ?? checksums[file.name];
           const st = await Deno.stat(file.path);
           seenCacheKeys.add(cacheKey);
+          if (cacheKey !== file.name) {
+            seenCacheKeys.add(file.name);
+          }
           if (
             !options.update &&
             existing?.sha1 &&
@@ -560,12 +565,11 @@ async function main(): Promise<void> {
   }
 
   if (canSaveChecksumCache) {
-    await waitForChecksumFlushes();
     if (isChecksumCacheDirty(checksums)) {
       await writeJsonFile(options.downloadFolder, cacheFileName, checksums);
     }
 
-    if (command !== COMMANDS.verify && command !== COMMANDS.repair) {
+    if (!behavior.readOnly && !options.dryRun) {
       // Clean up empty folders
       await deleteEmptyFolders(options.downloadFolder);
     }

@@ -145,10 +145,18 @@ export async function checksum(
   const filePath = resolve(file);
   const size = knownSize ?? (await Deno.stat(filePath)).size;
   const fileStream = await Deno.open(filePath, { read: true });
-  const pipedStreams = fileStream.readable.pipeThrough(
-    new StreamProgress(size, file, progress, "Hashing", yellow),
-  );
-  return computeFileHash(pipedStreams, hashOptions);
+  try {
+    const pipedStreams = fileStream.readable.pipeThrough(
+      new StreamProgress(size, file, progress, "Hashing", yellow),
+    );
+    return await computeFileHash(pipedStreams, hashOptions);
+  } finally {
+    try {
+      fileStream.close();
+    } catch {
+      // Already closed when stream completes
+    }
+  }
 }
 
 /**
@@ -570,7 +578,20 @@ async function applyExistingCandidate(
 
     await Deno.mkdir(resolve(download.downloadPath), { recursive: true });
     if (mode === "relocate") {
-      await Deno.rename(candidatePath, targetPath);
+      try {
+        await Deno.rename(candidatePath, targetPath);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          err instanceof Deno.errors.NotSupported ||
+          /cross-device|EXDEV/i.test(msg)
+        ) {
+          await Deno.copyFile(candidatePath, targetPath);
+          await Deno.remove(candidatePath);
+        } else {
+          throw err;
+        }
+      }
     } else {
       try {
         await Deno.link(candidatePath, targetPath);
@@ -707,22 +728,30 @@ export async function pruneMissingChecksums(
   const keys = Object.keys(checksums);
   let pruned = 0;
 
+  const BATCH_SIZE = 32;
   if (seenCacheKeys) {
-    for (const k of keys) {
-      if (!seenCacheKeys.has(k)) {
-        if (await hasExtractedDirOnDisk(resolvedFolder, k)) continue;
-        pruned++;
-        if (dryRun) {
-          progress?.log(`[Dry Run] Would prune stale checksum entry: ${k}`);
-        } else {
-          delete checksums[k];
+    const unseenKeys = keys.filter((k) => !seenCacheKeys.has(k));
+    for (let i = 0; i < unseenKeys.length; i += BATCH_SIZE) {
+      const batch = unseenKeys.slice(i, i + BATCH_SIZE);
+      const hasExtractedList = await Promise.all(
+        batch.map((k) => hasExtractedDirOnDisk(resolvedFolder, k)),
+      );
+      for (let j = 0; j < batch.length; j++) {
+        if (!hasExtractedList[j]) {
+          pruned++;
+          if (dryRun) {
+            progress?.log(
+              `[Dry Run] Would prune stale checksum entry: ${batch[j]}`,
+            );
+          } else {
+            delete checksums[batch[j]];
+          }
         }
       }
     }
     return pruned;
   }
 
-  const BATCH_SIZE = 32;
   for (let i = 0; i < keys.length; i += BATCH_SIZE) {
     const batch = keys.slice(i, i + BATCH_SIZE);
     const existsList = await Promise.all(
@@ -901,7 +930,25 @@ export async function validateFileStructure(
         }
       }
       if (deepArchiveCheck && !isEmptyArchive) {
-        return await testArchiveIntegrity("unzip", ["-tq", filePath]);
+        const zipResult = await testArchiveIntegrity("unzip", [
+          "-tq",
+          filePath,
+        ]);
+        if (!zipResult.valid) return zipResult;
+        if (lower.endsWith(".epub")) {
+          const containerResult = await testArchiveIntegrity("unzip", [
+            "-l",
+            filePath,
+            "META-INF/container.xml",
+          ]);
+          if (!containerResult.valid) {
+            return {
+              valid: false,
+              reason: "EPUB missing META-INF/container.xml",
+            };
+          }
+        }
+        return { valid: true };
       }
       return { valid: true };
     }

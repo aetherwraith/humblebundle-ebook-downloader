@@ -23,6 +23,7 @@ import {
 } from "../../utils/fileUtils.ts";
 import { DownloadInfo, Options, Totals } from "../../types/general.ts";
 import { Bundle, Checksums } from "../../types/bundle.ts";
+import { MultiBarWrapper } from "../../utils/progressWrapper.ts";
 
 async function withTempDir(fn: (dir: string) => Promise<void>) {
   const dir = await Deno.makeTempDir();
@@ -734,5 +735,90 @@ Deno.test("writeOpfSidecar - falls back to embedded PDF Author when publisher is
     const opf = await Deno.readTextFile(join(dir, "embedded.opf"));
     assert(opf.includes('<dc:creator opf:role="aut">Jane Doe</dc:creator>'));
     assert(opf.includes("<dc:publisher>Jane Doe</dc:publisher>"));
+  });
+});
+
+Deno.test("writeOpfSidecar - reads PDF /Author from tail >64 KiB even when publisher is set", async () => {
+  await withTempDir(async (dir) => {
+    const pdfPath = join(dir, "tail_author.pdf");
+    const padding = " ".repeat(70_000);
+    await Deno.writeTextFile(
+      pdfPath,
+      `%PDF-1.4\n${padding}\n2 0 obj\n<< /Author (Tail \\(Author\\)) >>\nendobj\n%%EOF\n`,
+    );
+    await writeOpfSidecar({
+      name: "Tail Book",
+      bundle: "Tech Bundle",
+      publisher: "Packt Publishing",
+      gameKey: "gk_pdf_tail",
+      machineName: "tail_book",
+      fileName: "tail_author.pdf",
+      downloadPath: dir,
+      filePath: pdfPath,
+      url: new URL("https://example.com/tail_author.pdf"),
+      structName: "PDF",
+      date: new Date("2026-01-01T00:00:00Z"),
+    } as DownloadInfo);
+
+    const opf = await Deno.readTextFile(join(dir, "tail_author.opf"));
+    assert(
+      opf.includes('<dc:creator opf:role="aut">Tail (Author)</dc:creator>'),
+    );
+    assert(opf.includes("<dc:publisher>Packt Publishing</dc:publisher>"));
+  });
+});
+
+Deno.test("clean - preserves catalog.csv and .m3u8 playlists when --playlists is false", async () => {
+  await withTempDir(async (dir) => {
+    const bundleDir = join(dir, "Audio Bundle");
+    await Deno.mkdir(bundleDir, { recursive: true });
+    const mp3Path = join(bundleDir, "track.mp3");
+    const m3u8Path = join(bundleDir, "Audio Bundle.m3u8");
+    const catalogPath = join(dir, "catalog.csv");
+    await Deno.writeTextFile(mp3Path, "mp3");
+    await Deno.writeTextFile(m3u8Path, "#EXTM3U\ntrack.mp3\n");
+    await Deno.writeTextFile(catalogPath, "title\n");
+
+    const totals: Totals = {
+      bundles: 0,
+      checksums: 0,
+      checksumsLoaded: 0,
+      hashErrors: 0,
+      preFilteredDownloads: 0,
+      filteredDownloads: 0,
+      removedFiles: 0,
+      removedChecksums: 0,
+      downloads: 0,
+      doneDownloads: 0,
+    };
+    await clean(
+      [
+        {
+          name: "Track",
+          bundle: "Audio Bundle",
+          gameKey: "gk_audio",
+          machineName: "track",
+          fileName: "track.mp3",
+          downloadPath: bundleDir,
+          filePath: mp3Path,
+          url: new URL("https://example.com/track.mp3"),
+          structName: "MP3",
+          date: new Date(),
+        } as DownloadInfo,
+      ],
+      {},
+      {
+        downloadFolder: dir,
+        clean: true,
+        playlists: false,
+        dryRun: false,
+      } as unknown as Options,
+      totals,
+      new MultiBarWrapper({ quietTerminal: true }),
+    );
+
+    assertEquals(await exists(catalogPath), true);
+    assertEquals(await exists(m3u8Path), true);
+    assertEquals(totals.removedFiles, 0);
   });
 });

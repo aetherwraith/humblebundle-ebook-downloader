@@ -293,3 +293,65 @@ Deno.test("filterTroves - includes multi-struct variants and respects --torrent"
     "Multi Game (32-bit).zip",
   ]);
 });
+
+Deno.test("filterTroves - disambiguates multi-platform humanFileNames", () => {
+  const troves: Trove[] = [
+    {
+      "human-name": "Cross Platform Game",
+      machine_name: "cross_platform_trove",
+      "date-added": 1700000000,
+      downloads: {
+        windows: {
+          name: "ZIP",
+          machine_name: "cp_win",
+          file_size: 1000,
+          url: { web: "https://example.com/cp_win.zip", bittorrent: "" },
+          uploaded_at: 1700000000,
+          timestamp: 1700000000,
+          small: 0,
+          size: "1 KB",
+        },
+        linux: {
+          name: "ZIP",
+          machine_name: "cp_linux",
+          file_size: 1100,
+          url: { web: "https://example.com/cp_linux.zip", bittorrent: "" },
+          uploaded_at: 1700000000,
+          timestamp: 1700000000,
+          small: 0,
+          size: "1.1 KB",
+        },
+      },
+    } as unknown as Trove,
+  ];
+  const progress = { log: () => {} } as unknown as MultiBarWrapper;
+  const totals: Totals = {
+    bundles: 0,
+    checksums: 0,
+    checksumsLoaded: 0,
+    hashErrors: 0,
+    preFilteredDownloads: 0,
+    filteredDownloads: 0,
+    removedFiles: 0,
+    removedChecksums: 0,
+    downloads: 0,
+    doneDownloads: 0,
+  };
+  const res = filterTroves(
+    troves,
+    {
+      downloadFolder: "/tmp",
+      platform: ["windows", "linux"],
+      humanFileNames: true,
+    } as Options,
+    totals,
+    progress,
+  );
+  assertEquals(
+    res.map((r) => r.fileName).sort(),
+    [
+      "Cross Platform Game (linux).zip",
+      "Cross Platform Game (windows).zip",
+    ],
+  );
+});

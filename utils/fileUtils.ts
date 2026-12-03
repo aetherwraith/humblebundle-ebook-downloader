@@ -2,11 +2,13 @@ import { cyan, green, red, yellow } from "@std/fmt/colors";
 import { format } from "@std/fmt/bytes";
 import { walk } from "@std/fs/walk";
 import { basename, dirname, extname, relative, resolve } from "@std/path";
+import { normalize as posixNormalize } from "@std/path/posix/normalize";
 import { COVER_EXTENSIONS, getChecksumCacheKey } from "./checksums.ts";
 import { cacheFileName, logFileName } from "./constants.ts";
 import {
   compileItemFilters,
   replaceFileExtension,
+  safeDecodeURIComponent,
   sanitizeFilename,
   stripFileExtension,
 } from "./generic.ts";
@@ -292,6 +294,9 @@ function buildAllowedCleanPaths(
   const allowedPaths = new Set<string>();
   const extractedDirs = new Set<string>();
   allowedPaths.add(resolve(options.downloadFolder, logFileName).toLowerCase());
+  allowedPaths.add(
+    resolve(options.downloadFolder, "catalog.csv").toLowerCase(),
+  );
   if (options.logFile) {
     allowedPaths.add(resolve(options.logFile).toLowerCase());
   }
@@ -315,7 +320,7 @@ function buildAllowedCleanPaths(
         resolve(replaceFileExtension(d.filePath, ext)).toLowerCase(),
       );
     }
-    if (options.playlists && isAudioFile(d.fileName)) {
+    if (isAudioFile(d.fileName)) {
       allowedPaths.add(
         getPlaylistPathForFolder(d.downloadPath).toLowerCase(),
       );
@@ -557,7 +562,16 @@ async function runUnzipPipe(
 }
 
 function decodeXmlEntities(str: string): string {
-  return str
+  const unwrapped = str.trim().replace(/^<!\[CDATA\[([\s\S]*?)\]\]>$/, "$1");
+  return unwrapped
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = parseInt(dec, 10);
+      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _;
+    })
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -573,82 +587,132 @@ interface EpubEmbeddedInfo {
   coverExt?: string;
 }
 
-async function readEpubEmbeddedInfo(
+const epubInfoCache = new Map<string, Promise<EpubEmbeddedInfo | undefined>>();
+
+function readEpubEmbeddedInfo(
   epubPath: string,
 ): Promise<EpubEmbeddedInfo | undefined> {
-  if (!epubPath.toLowerCase().endsWith(".epub")) return undefined;
-  const containerBytes = await runUnzipPipe(epubPath, "META-INF/container.xml");
-  if (!containerBytes) return undefined;
-  const containerXml = new TextDecoder().decode(containerBytes);
-  const rootPathMatch = containerXml.match(/full-path=["']([^"']+)["']/i);
-  const opfEntryPath = rootPathMatch?.[1];
-  if (!opfEntryPath) return undefined;
+  if (!epubPath.toLowerCase().endsWith(".epub")) {
+    return Promise.resolve(undefined);
+  }
+  const cacheKey = resolve(epubPath).toLowerCase();
+  const cached = epubInfoCache.get(cacheKey);
+  if (cached) return cached;
 
-  const opfBytes = await runUnzipPipe(epubPath, opfEntryPath);
-  if (!opfBytes) return undefined;
-  const opfXml = new TextDecoder().decode(opfBytes);
-
-  const creatorMatch = opfXml.match(
-    /<dc:creator\b[^>]*>([^<]+)<\/dc:creator>/i,
-  );
-  const publisherMatch = opfXml.match(
-    /<dc:publisher\b[^>]*>([^<]+)<\/dc:publisher>/i,
-  );
-
-  let coverHref: string | undefined;
-  const metaCoverMatch = opfXml.match(
-    /<meta\b[^>]*name=["']cover["'][^>]*content=["']([^"']+)["'][^>]*\/?>/i,
-  ) ??
-    opfXml.match(
-      /<meta\b[^>]*content=["']([^"']+)["'][^>]*name=["']cover["'][^>]*\/?>/i,
+  const promise = (async (): Promise<EpubEmbeddedInfo | undefined> => {
+    const containerBytes = await runUnzipPipe(
+      epubPath,
+      "META-INF/container.xml",
     );
-  if (metaCoverMatch?.[1]) {
-    const coverId = metaCoverMatch[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const itemById = opfXml.match(
-      new RegExp(
-        `<item\\b[^>]*id=["']${coverId}["'][^>]*href=["']([^"']+)["']`,
-        "i",
-      ),
+    if (!containerBytes) return undefined;
+    const containerXml = new TextDecoder().decode(containerBytes);
+    const rootPathMatch = containerXml.match(/full-path=["']([^"']+)["']/i);
+    const opfEntryPath = rootPathMatch?.[1];
+    if (!opfEntryPath) return undefined;
+
+    const opfBytes = await runUnzipPipe(epubPath, opfEntryPath);
+    if (!opfBytes) return undefined;
+    const opfXml = new TextDecoder().decode(opfBytes);
+
+    const creatorMatch = opfXml.match(
+      /<dc:creator\b[^>]*>([\s\S]*?)<\/dc:creator>/i,
+    );
+    const publisherMatch = opfXml.match(
+      /<dc:publisher\b[^>]*>([\s\S]*?)<\/dc:publisher>/i,
+    );
+
+    let coverHref: string | undefined;
+    const metaCoverMatch = opfXml.match(
+      /<meta\b[^>]*name=["']cover["'][^>]*content=["']([^"']+)["'][^>]*\/?>/i,
     ) ??
       opfXml.match(
+        /<meta\b[^>]*content=["']([^"']+)["'][^>]*name=["']cover["'][^>]*\/?>/i,
+      );
+    if (metaCoverMatch?.[1]) {
+      const coverId = metaCoverMatch[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const itemById = opfXml.match(
         new RegExp(
-          `<item\\b[^>]*href=["']([^"']+)["'][^>]*id=["']${coverId}["']`,
+          `<item\\b[^>]*id=["']${coverId}["'][^>]*href=["']([^"']+)["']`,
           "i",
         ),
-      );
-    coverHref = itemById?.[1];
-  }
-  if (!coverHref) {
-    const propMatch = opfXml.match(
-      /<item\b[^>]*properties=["'][^"']*cover-image[^"']*["'][^>]*href=["']([^"']+)["']/i,
-    ) ??
-      opfXml.match(
-        /<item\b[^>]*href=["']([^"']+)["'][^>]*properties=["'][^"']*cover-image[^"']*["']/i,
-      );
-    coverHref = propMatch?.[1];
-  }
+      ) ??
+        opfXml.match(
+          new RegExp(
+            `<item\\b[^>]*href=["']([^"']+)["'][^>]*id=["']${coverId}["']`,
+            "i",
+          ),
+        );
+      coverHref = itemById?.[1];
+    }
+    if (!coverHref) {
+      const propMatch = opfXml.match(
+        /<item\b[^>]*properties=["'][^"']*cover-image[^"']*["'][^>]*href=["']([^"']+)["']/i,
+      ) ??
+        opfXml.match(
+          /<item\b[^>]*href=["']([^"']+)["'][^>]*properties=["'][^"']*cover-image[^"']*["']/i,
+        );
+      coverHref = propMatch?.[1];
+    }
 
-  let coverEntryPath: string | undefined;
-  let coverExt: string | undefined;
-  if (coverHref) {
-    const cleanHref = decodeURIComponent(coverHref.split("#")[0].split("?")[0]);
-    const parsedExt = extname(cleanHref).toLowerCase();
-    if (COVER_EXTENSIONS.includes(parsedExt)) {
-      const slashIdx = opfEntryPath.lastIndexOf("/");
-      const opfDir = slashIdx === -1 ? "" : opfEntryPath.slice(0, slashIdx + 1);
-      coverEntryPath = `${opfDir}${cleanHref.replace(/^\.\//, "")}`;
-      coverExt = parsedExt;
+    let coverEntryPath: string | undefined;
+    let coverExt: string | undefined;
+    if (coverHref) {
+      const cleanHref = safeDecodeURIComponent(
+        coverHref.split("#")[0].split("?")[0],
+      );
+      const parsedExt = extname(cleanHref).toLowerCase();
+      if (COVER_EXTENSIONS.includes(parsedExt)) {
+        const slashIdx = opfEntryPath.lastIndexOf("/");
+        const opfDir = slashIdx === -1
+          ? ""
+          : opfEntryPath.slice(0, slashIdx + 1);
+        const normalized = posixNormalize(`${opfDir}${cleanHref}`).replace(
+          /^\/+/,
+          "",
+        );
+        if (!normalized.startsWith("../")) {
+          coverEntryPath = normalized;
+          coverExt = parsedExt;
+        }
+      }
+    }
+
+    return {
+      creator: creatorMatch?.[1]
+        ? decodeXmlEntities(creatorMatch[1])
+        : undefined,
+      publisher: publisherMatch?.[1]
+        ? decodeXmlEntities(publisherMatch[1])
+        : undefined,
+      coverEntryPath,
+      coverExt,
+    };
+  })();
+
+  epubInfoCache.set(cacheKey, promise);
+  return promise;
+}
+
+function unescapePdfString(raw: string): string {
+  if (raw.startsWith("\xfe\xff")) {
+    // UTF-16BE encoded PDF text string
+    const bytes = new Uint8Array(Math.max(0, raw.length - 2));
+    for (let i = 2; i < raw.length; i++) {
+      bytes[i - 2] = raw.charCodeAt(i) & 0xff;
+    }
+    try {
+      return new TextDecoder("utf-16be").decode(bytes).replace(/\0/g, "")
+        .trim();
+    } catch {
+      // Fall back to ASCII/Latin1 unescaping below
     }
   }
-
-  return {
-    creator: creatorMatch?.[1] ? decodeXmlEntities(creatorMatch[1]) : undefined,
-    publisher: publisherMatch?.[1]
-      ? decodeXmlEntities(publisherMatch[1])
-      : undefined,
-    coverEntryPath,
-    coverExt,
-  };
+  return raw
+    .replace(/\\([()\\])/g, "$1")
+    .replace(/\\n/g, "\n")
+    .replace(/\\r/g, "\r")
+    .replace(/\\t/g, "\t")
+    .trim();
 }
 
 async function readPdfEmbeddedAuthor(
@@ -659,21 +723,58 @@ async function readPdfEmbeddedAuthor(
     const f = await Deno.open(pdfPath, { read: true });
     try {
       const st = await f.stat();
-      const readLen = Math.min(st.size, 65536);
-      const buf = new Uint8Array(readLen);
-      let total = 0;
-      while (total < readLen) {
-        const n = await f.read(buf.subarray(total));
-        if (n === null) break;
-        total += n;
+      const readSlice = async (offset: number, length: number) => {
+        await f.seek(offset, Deno.SeekMode.Start);
+        const buf = new Uint8Array(length);
+        let total = 0;
+        while (total < length) {
+          const n = await f.read(buf.subarray(total));
+          if (n === null) break;
+          total += n;
+        }
+        return new TextDecoder("latin1").decode(buf.subarray(0, total));
+      };
+
+      const chunkSize = Math.min(st.size, 65536);
+      const chunks = [await readSlice(0, chunkSize)];
+      if (st.size > 65536) {
+        chunks.push(await readSlice(Math.max(0, st.size - 65536), 65536));
       }
-      const head = new TextDecoder("latin1").decode(buf.subarray(0, total));
-      const m = head.match(/\/Author\s*\(([^()\\]{1,120})\)/);
-      const author = m?.[1]?.trim();
-      return author || undefined;
+
+      for (const text of chunks) {
+        const m = text.match(/\/Author\s*\(((?:\\.|[^()\\]){1,240})\)/);
+        if (m?.[1]) {
+          const author = unescapePdfString(m[1]);
+          if (author) return author;
+        }
+      }
+      return undefined;
     } finally {
       f.close();
     }
+  } catch {
+    return undefined;
+  }
+}
+
+async function listArchiveFirstCoverEntry(
+  cbzPath: string,
+): Promise<{ entryPath: string; ext: string } | undefined> {
+  try {
+    const { success, stdout } = await new Deno.Command("unzip", {
+      args: ["-Z1", cbzPath],
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!success) return undefined;
+    const entries = new TextDecoder().decode(stdout)
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.endsWith("/") && !l.startsWith("__MACOSX/"))
+      .filter((l) => COVER_EXTENSIONS.includes(extname(l).toLowerCase()))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    if (entries.length === 0) return undefined;
+    return { entryPath: entries[0], ext: extname(entries[0]).toLowerCase() };
   } catch {
     return undefined;
   }
@@ -685,27 +786,57 @@ export function downloadCoverArt(
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   if (!download.icon) {
-    if (!download.filePath.toLowerCase().endsWith(".epub")) {
+    const lowerPath = download.filePath.toLowerCase();
+    const isEpub = lowerPath.endsWith(".epub");
+    const isCbz = lowerPath.endsWith(".cbz");
+    if (!isEpub && !isCbz) {
       return Promise.resolve(undefined);
     }
-    return (async () => {
-      const epubInfo = await readEpubEmbeddedInfo(download.filePath);
-      if (!epubInfo?.coverEntryPath || !epubInfo.coverExt) return undefined;
+    const dedupKey = `embedded:${lowerPath}`;
+    const existing = inFlightCovers.get(dedupKey);
+    if (existing) return existing;
+
+    const task = (async (): Promise<string | undefined> => {
+      if (signal?.aborted) return undefined;
+      let entryPath: string | undefined;
+      let coverExt: string | undefined;
+      if (isEpub) {
+        const epubInfo = await readEpubEmbeddedInfo(download.filePath);
+        entryPath = epubInfo?.coverEntryPath;
+        coverExt = epubInfo?.coverExt;
+      } else {
+        const cbzCover = await listArchiveFirstCoverEntry(download.filePath);
+        entryPath = cbzCover?.entryPath;
+        coverExt = cbzCover?.ext;
+      }
+      if (!entryPath || !coverExt) return undefined;
+
       const coverPath = resolve(
-        replaceFileExtension(download.filePath, epubInfo.coverExt),
+        replaceFileExtension(download.filePath, coverExt),
       );
       if (!overwrite && (await fileExistsAndNonEmpty(coverPath))) {
         return coverPath;
       }
-      const imgBytes = await runUnzipPipe(
-        download.filePath,
-        epubInfo.coverEntryPath,
-      );
-      if (!imgBytes) return undefined;
+      const imgBytes = await runUnzipPipe(download.filePath, entryPath);
+      if (!imgBytes || signal?.aborted) return undefined;
       await ensureDirCached(download.downloadPath);
-      await Deno.writeFile(coverPath, imgBytes);
-      return coverPath;
-    })().catch(() => undefined);
+      const tmpPath = `${coverPath}.tmp`;
+      try {
+        await Deno.writeFile(tmpPath, imgBytes);
+        await Deno.rename(tmpPath, coverPath);
+        return coverPath;
+      } catch (err) {
+        await Deno.remove(tmpPath).catch(() => {});
+        throw err;
+      }
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        inFlightCovers.delete(dedupKey);
+      });
+
+    inFlightCovers.set(dedupKey, task);
+    return task;
   }
   const coverPath = getCoverSidecarPath(download);
   if (!coverPath) return Promise.resolve(undefined);
@@ -724,6 +855,7 @@ export function downloadCoverArt(
       }
     }
 
+    const tmpPath = `${coverPath}.tmp`;
     try {
       const resp = await fetch(download.icon!, { signal });
       if (!resp.ok || !resp.body) {
@@ -731,15 +863,16 @@ export function downloadCoverArt(
         return undefined;
       }
       await ensureDirCached(download.downloadPath);
-      const outFile = await Deno.open(coverPath, {
+      const outFile = await Deno.open(tmpPath, {
         write: true,
         create: true,
         truncate: true,
       });
       await resp.body.pipeTo(outFile.writable);
+      await Deno.rename(tmpPath, coverPath);
       return coverPath;
     } catch {
-      await Deno.remove(coverPath).catch(() => {});
+      await Deno.remove(tmpPath).catch(() => {});
       return undefined;
     } finally {
       inFlightCovers.delete(key);
@@ -950,23 +1083,42 @@ export async function writeOpfSidecar(
   const meta = buildSidecarMetadata(download);
   let creator = meta.creator;
   let publisher = meta.creator;
+  let coverFileName = meta.coverFileName;
+
+  const epubInfo = await readEpubEmbeddedInfo(download.filePath);
+  if (epubInfo?.creator) {
+    creator = escapeXml(epubInfo.creator);
+  } else if (download.filePath.toLowerCase().endsWith(".pdf")) {
+    const pdfAuthor = await readPdfEmbeddedAuthor(download.filePath);
+    if (pdfAuthor) {
+      creator = escapeXml(pdfAuthor);
+    }
+  }
+
   if (!download.publisher) {
-    const epubInfo = await readEpubEmbeddedInfo(download.filePath);
-    if (epubInfo?.creator) creator = escapeXml(epubInfo.creator);
     if (epubInfo?.publisher) {
       publisher = escapeXml(epubInfo.publisher);
-    } else if (epubInfo?.creator) {
-      publisher = escapeXml(epubInfo.creator);
-    } else {
-      const pdfAuthor = await readPdfEmbeddedAuthor(download.filePath);
-      if (pdfAuthor) {
-        creator = escapeXml(pdfAuthor);
-        publisher = escapeXml(pdfAuthor);
+    } else if (creator !== meta.creator) {
+      publisher = creator;
+    }
+  }
+
+  if (!coverFileName && epubInfo?.coverExt) {
+    coverFileName = escapeXml(
+      basename(replaceFileExtension(download.filePath, epubInfo.coverExt)),
+    );
+  } else if (!coverFileName) {
+    for (const ext of COVER_EXTENSIONS) {
+      const candidate = resolve(replaceFileExtension(download.filePath, ext));
+      if (await fileExistsAndNonEmpty(candidate)) {
+        coverFileName = escapeXml(basename(candidate));
+        break;
       }
     }
   }
-  const coverTag = meta.coverFileName
-    ? `\n    <meta name="cover" content="${meta.coverFileName}"/>`
+
+  const coverTag = coverFileName
+    ? `\n    <meta name="cover" content="${coverFileName}"/>`
     : "";
   const seriesIndexTag = meta.seriesIndex
     ? `\n    <meta name="calibre:series_index" content="${meta.seriesIndex}"/>`
@@ -1101,7 +1253,7 @@ export async function pruneTrash(
         includeDirs: false,
         includeSymlinks: false,
         exts: [".part"],
-        skip: [/[\\/]\.trash([\\/]|$)/],
+        skip: [/[\\/]\.trash([\\/]|$)/i],
       })
     ) {
       let shouldDelete = cutoffMs === undefined;
@@ -1274,6 +1426,38 @@ async function statFilesInBatches<T>(
  * Prints a formatted summary of library statistics (bundles, formats, total sizes,
  * and local disk verification status) for the `stats` / `list` command.
  */
+async function checkItemsExistOnDisk(
+  items: DownloadInfo[],
+): Promise<(DownloadInfo | null)[]> {
+  const fileResults = await statFilesInBatches(items, (i) => i.filePath);
+  const missingExtractables: number[] = [];
+  for (let i = 0; i < items.length; i++) {
+    if (!fileResults[i] && isExtractableArchive(items[i].filePath)) {
+      missingExtractables.push(i);
+    }
+  }
+  if (missingExtractables.length === 0) return fileResults;
+
+  const BATCH_SIZE = 32;
+  for (let start = 0; start < missingExtractables.length; start += BATCH_SIZE) {
+    const slice = missingExtractables.slice(start, start + BATCH_SIZE);
+    const dirChecks = await Promise.all(
+      slice.map(async (idx) => {
+        try {
+          const st = await Deno.stat(getExtractedDirPath(items[idx].filePath));
+          return st.isDirectory;
+        } catch {
+          return false;
+        }
+      }),
+    );
+    for (let j = 0; j < slice.length; j++) {
+      if (dirChecks[j]) fileResults[slice[j]] = items[slice[j]];
+    }
+  }
+  return fileResults;
+}
+
 export async function printLibraryStats(
   filteredBundles: DownloadInfo[],
   _checksums: Record<string, Checksums>,
@@ -1287,10 +1471,7 @@ export async function printLibraryStats(
   const byFormat = new Map<string, { count: number; bytes: number }>();
   const byPublisher = new Map<string, { count: number; bytes: number }>();
 
-  const foundItems = await statFilesInBatches(
-    filteredBundles,
-    (i) => i.filePath,
-  );
+  const foundItems = await checkItemsExistOnDisk(filteredBundles);
   for (let idx = 0; idx < filteredBundles.length; idx++) {
     const item = filteredBundles[idx];
     const size = item.file_size ?? 0;
@@ -1430,10 +1611,7 @@ export async function printBundlesList(
     { total: number; downloaded: number; bytes: number }
   >();
 
-  const foundItems = await statFilesInBatches(
-    filteredBundles,
-    (i) => i.filePath,
-  );
+  const foundItems = await checkItemsExistOnDisk(filteredBundles);
   for (let idx = 0; idx < filteredBundles.length; idx++) {
     const item = filteredBundles[idx];
     const entry = byGameKey.get(item.gameKey) ?? {
