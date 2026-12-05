@@ -1225,3 +1225,63 @@ Deno.test("filterBundles & filterEbooks - respects --sort, {platform} template, 
   );
   assertEquals(epubOnly.length, 2);
 });
+
+Deno.test("filterEbooks - dedup picks single struct when duplicate same-format structs exist (no (CBZ)/(PDF) suffix)", () => {
+  const bundles: Bundle[] = [
+    {
+      gamekey: "gk_dup_fmt",
+      created: "2026-01-01T00:00:00Z",
+      product: { human_name: "Comic Bundle", machine_name: "comic_bundle" },
+      subproducts: [
+        {
+          human_name: "The Mocking Dead",
+          machine_name: "mockingdead",
+          url: "",
+          downloads: [
+            {
+              platform: Platform.Ebook,
+              machine_name: "mockingdead_ebook",
+              download_struct: [
+                {
+                  name: ".cbz",
+                  file_size: 101213488,
+                  url: { web: "https://dl.humble.com/mockingdead_1403.cbz" },
+                },
+                {
+                  name: "CBZ",
+                  file_size: 99275291,
+                  url: { web: "https://dl.humble.com/mockingdead.cbz" },
+                },
+              ],
+            } as unknown as Bundle["subproducts"][0]["downloads"][0],
+          ],
+        } as unknown as Bundle["subproducts"][0],
+      ],
+    } as unknown as Bundle,
+  ];
+  const totals: Totals = {
+    bundles: 0,
+    checksums: 0,
+    checksumsLoaded: 0,
+    hashErrors: 0,
+    preFilteredDownloads: 0,
+    filteredDownloads: 0,
+    removedFiles: 0,
+    removedChecksums: 0,
+    downloads: 0,
+    doneDownloads: 0,
+  };
+  const res = filterEbooks(
+    bundles,
+    {
+      downloadFolder: "/tmp",
+      dedup: true,
+      humanFileNames: true,
+      format: ["cb?", "epub", "pdf"],
+    } as Options,
+    totals,
+    mockProgress,
+  );
+  assertEquals(res.length, 1);
+  assertEquals(res[0].fileName, "The Mocking Dead.cbz");
+});
