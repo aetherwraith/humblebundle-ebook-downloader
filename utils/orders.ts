@@ -355,7 +355,8 @@ function deriveSiblingQualifier(
   const name = (struct.name ?? "").trim();
   if (
     name &&
-    !/^(zip|mp4|mkv|avi|mov|mp3|flac|wav|ogg|aac|download|other)$/i.test(name)
+    !/^(zip|mp4|mkv|avi|mov|mp3|flac|wav|ogg|aac|download|other|\.?pdf|\.?epub|\.?cbz|\.?cbr|\.?cb7|\.?cbt|\.?cba|\.?mobi|\.?azw3)$/i
+      .test(name)
   ) {
     return name;
   }
@@ -768,19 +769,24 @@ export function filterEbooks(
     mediaLabel: "ebooks",
     isMatchingDownload: (d) => d.platform === Platform.Ebook,
     selectStructs: (structs, dedup) => {
+      if (dedup) {
+        let bestStruct: DownloadStruct | undefined;
+        let minRank = Infinity;
+        for (const s of structs) {
+          const rank = getStructRank(s);
+          if (rank < minRank) {
+            minRank = rank;
+            bestStruct = s;
+          }
+        }
+        return bestStruct ? [bestStruct] : [];
+      }
       const matched: { struct: DownloadStruct; rank: number }[] = [];
-      let minRank = Infinity;
       for (const s of structs) {
         const rank = getStructRank(s);
-        if (rank !== Infinity) {
-          matched.push({ struct: s, rank });
-          if (rank < minRank) minRank = rank;
-        }
+        if (rank !== Infinity) matched.push({ struct: s, rank });
       }
       if (matched.length === 0) return [];
-      if (dedup) {
-        return matched.filter((m) => m.rank === minRank).map((m) => m.struct);
-      }
       matched.sort((a, b) => a.rank - b.rank);
       return matched.map((m) => m.struct);
     },
