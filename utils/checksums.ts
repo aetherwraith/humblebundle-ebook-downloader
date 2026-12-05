@@ -2,6 +2,7 @@ import { crypto } from "@std/crypto";
 import { encodeHex } from "@std/encoding/hex";
 import { yellow } from "@std/fmt/colors";
 import { relative, resolve } from "@std/path";
+import { getExtractedDirPath, isExtractableArchive } from "./fileUtils.ts";
 import { stripFileExtension } from "./generic.ts";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
 import { StreamProgress } from "./streamProgress.ts";
@@ -519,7 +520,10 @@ async function transferSidecars(
         try {
           await Deno.link(oldSidecar, newSidecar);
         } catch (err) {
-          if (!(err instanceof Deno.errors.NotFound)) {
+          if (
+            !(err instanceof Deno.errors.NotFound) &&
+            !(err instanceof Deno.errors.AlreadyExists)
+          ) {
             await Deno.copyFile(oldSidecar, newSidecar).catch(() => {});
           }
         }
@@ -527,6 +531,8 @@ async function transferSidecars(
     }),
   );
 }
+
+const dryRunRelocatedByCache = new WeakMap<object, Set<string>>();
 
 async function applyExistingCandidate(
   mode: "relocate" | "hardlink",
@@ -563,6 +569,13 @@ async function applyExistingCandidate(
   try {
     if (dryRun) {
       if (mode === "relocate") {
+        let seen = dryRunRelocatedByCache.get(checksums);
+        if (!seen) {
+          seen = new Set<string>();
+          dryRunRelocatedByCache.set(checksums, seen);
+        }
+        if (seen.has(claimKey)) return false;
+        seen.add(claimKey);
         progress.log(
           `[Dry Run] Would relocate existing file: ${key} -> ${download.filePath}`,
         );
@@ -700,16 +713,14 @@ export function tryHardlinkExistingFile(
  * Prunes entries from `checksums` whose corresponding files no longer exist on disk.
  * When `seenCacheKeys` is provided (e.g. from `walkExistingFiles`), avoids extra `Deno.stat` calls.
  */
-const EXTRACTABLE_ARCHIVE_RE = /\.(zip|tar\.gz|tgz|tar\.bz2|tar\.xz)$/i;
-
 async function hasExtractedDirOnDisk(
   resolvedFolder: string,
   cacheKey: string,
 ): Promise<boolean> {
-  if (!EXTRACTABLE_ARCHIVE_RE.test(cacheKey)) return false;
+  if (!isExtractableArchive(cacheKey)) return false;
   try {
     const st = await Deno.stat(
-      resolve(resolvedFolder, cacheKey.replace(EXTRACTABLE_ARCHIVE_RE, "")),
+      getExtractedDirPath(resolve(resolvedFolder, cacheKey)),
     );
     return st.isDirectory;
   } catch {

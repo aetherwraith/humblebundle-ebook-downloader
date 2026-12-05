@@ -6,6 +6,7 @@ import {
   expandFormatPreferences,
   formatHumanFilename,
   getExtension,
+  getVideoQualityScore,
   matchesFilter,
   normalizeBundleKey,
   normalizeFormat,
@@ -240,5 +241,15 @@ Deno.test("detectVideoQuality, parseCookieInput & resolveOutputTemplate - edge c
   assertEquals(
     safeDecodeURIComponent("100%real%20book.epub"),
     "100%real%20book.epub",
+  );
+  assertEquals(sanitizeFilename("con "), "");
+  assertEquals(sanitizeFilename(".. "), "");
+  assertEquals(detectAudioFormat("Binding of Isaac", "isaac.zip"), undefined);
+  assertEquals(detectAudioFormat("Album", "Magnum_Opus_MP3.zip"), "mp3");
+  assertEquals(normalizeBundleKey("humblebundle.com/downloads?key=ABC"), "ABC");
+  assertEquals(
+    getVideoQualityScore(undefined, "1080p", "vid_1080.mp4") >
+      getVideoQualityScore(500_000_000, "720p", "vid_720.mp4"),
+    true,
   );
 });

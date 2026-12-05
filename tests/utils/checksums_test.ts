@@ -629,6 +629,11 @@ Deno.test("verifyItems - initializes checksums[cacheKey] on legacy key hash mism
     );
     await Promise.all(queue.pending);
     assertEquals(totals.hashErrors, 1);
+    assertEquals(totals.verifyBreakdown, {
+      missing: 0,
+      checksum: 1,
+      corrupt: 0,
+    });
     assertEquals(checksums[cacheKey]?.hashErrors, 1);
   } finally {
     await Deno.remove(tempDir, { recursive: true }).catch(() => {});

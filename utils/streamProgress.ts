@@ -40,7 +40,6 @@ export class BandwidthLimiter {
         }, waitMs);
         const onAbort = () => {
           clearTimeout(timer);
-          this.nextAvailableMs = Date.now();
           reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
         };
         signal?.addEventListener("abort", onAbort, { once: true });

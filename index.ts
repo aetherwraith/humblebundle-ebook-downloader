@@ -45,8 +45,11 @@ import {
   writeJsonFile,
   writeJsonFileSync,
 } from "./utils/fileUtils.ts";
-import { sortDownloads } from "./utils/generic.ts";
-import { checkOptions, generateShellCompletion } from "./utils/options.ts";
+import {
+  checkOptions,
+  generateShellCompletion,
+  handleUnknownCliArg,
+} from "./utils/options.ts";
 import {
   filterAudio,
   filterBundles,
@@ -114,7 +117,10 @@ const COMMAND_BEHAVIOR: Record<string, CommandBehavior> = {
 
 async function main(): Promise<void> {
   // Parse and check options
-  const options: Options = parseArgs(Deno.args, parseOptions);
+  const options: Options = parseArgs(Deno.args, {
+    ...parseOptions,
+    unknown: handleUnknownCliArg,
+  });
   await checkOptions(options);
 
   const command = options.command ?? COMMANDS.ebooks;
@@ -205,7 +211,7 @@ async function main(): Promise<void> {
   const signal = abortController.signal;
   let shuttingDown = false;
 
-  const shutdown = () => {
+  const shutdown = async () => {
     if (shuttingDown) {
       Deno.exit(130);
     }
@@ -220,6 +226,12 @@ async function main(): Promise<void> {
       }
     }
     clearExtractionQueue();
+
+    // Give aborted in-flight workers a brief window to close open file handles (important on Windows)
+    await Promise.race([
+      queues.downloads.done().catch(() => {}),
+      new Promise<void>((r) => setTimeout(r, 250)),
+    ]);
 
     cleanupActivePartFilesSync();
     if (canSaveChecksumCache && isChecksumCacheDirty(checksums)) {
@@ -284,7 +296,10 @@ async function main(): Promise<void> {
             existing?.sha1 &&
             existing?.md5 &&
             (existing.verifiedSize === undefined ||
-              existing.verifiedSize === st.size)
+              existing.verifiedSize === st.size) &&
+            (existing.verifiedMtime === undefined ||
+              !st.mtime ||
+              existing.verifiedMtime === st.mtime.getTime())
           ) {
             if (
               (cacheKey !== file.name && !checksums[cacheKey]) ||
@@ -489,9 +504,6 @@ async function main(): Promise<void> {
         command === COMMANDS.repair,
       );
     } else if (!behavior.cleanupOnly) {
-      if (options.sort && options.sort !== "size") {
-        sortDownloads(filteredBundles, options.sort);
-      }
       downloadItems(
         filteredBundles,
         progress,
@@ -584,7 +596,9 @@ async function main(): Promise<void> {
   }
 
   const alreadyPrintedJson = Boolean(
-    options.json && behavior.printsJsonDirectly,
+    options.json &&
+      (behavior.printsJsonDirectly ||
+        (command === COMMANDS.trove && options.diff)),
   );
 
   if (!alreadyPrintedJson) {

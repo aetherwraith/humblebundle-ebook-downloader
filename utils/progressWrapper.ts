@@ -92,6 +92,9 @@ export class MultiBarWrapper {
     }
   }
 
+  private stopped = false;
+  private logFlushCount = 0;
+
   /**
    * Flushes any buffered log entries synchronously to `logFilePath`.
    */
@@ -106,9 +109,13 @@ export class MultiBarWrapper {
     }
     const payload = this.logBuffer.join("");
     this.logBuffer = [];
+    this.logFlushCount++;
     try {
       if (!this.logDirEnsured) {
         Deno.mkdirSync(dirname(this.logFilePath), { recursive: true });
+        this.logDirEnsured = true;
+      }
+      if (this.logFlushCount === 1 || this.logFlushCount % 100 === 0) {
         try {
           const st = Deno.statSync(this.logFilePath);
           if (st.isFile && st.size > 5 * 1024 * 1024) {
@@ -117,7 +124,6 @@ export class MultiBarWrapper {
         } catch {
           // Log file does not exist yet
         }
-        this.logDirEnsured = true;
       }
       Deno.writeTextFileSync(this.logFilePath, payload, {
         append: true,
@@ -200,11 +206,15 @@ export class MultiBarWrapper {
   }
 
   stop() {
+    if (this.stopped) return;
     if (this.renderTimeout) {
       clearTimeout(this.renderTimeout);
       this.renderTimeout = undefined;
     }
 
+    // Ensure one final render to show 100% before marking stopped
+    this.doRender();
+    this.stopped = true;
     this.flushLogs();
 
     // Restore console methods
@@ -212,9 +222,6 @@ export class MultiBarWrapper {
     console.warn = this.originalConsole.warn;
     console.error = this.originalConsole.error;
     console.info = this.originalConsole.info;
-
-    // Ensure one final render to show 100%
-    this.doRender();
   }
 
   private clearBars() {
@@ -229,6 +236,7 @@ export class MultiBarWrapper {
   }
 
   render(force = false) {
+    if (this.stopped) return;
     const now = Date.now();
     const elapsed = now - this.lastRender;
     if (!force && elapsed < 100) {
@@ -251,7 +259,7 @@ export class MultiBarWrapper {
   }
 
   private doRender() {
-    if (this.quietTerminal || !this.isTerminal) {
+    if (this.stopped || this.quietTerminal || !this.isTerminal) {
       return;
     }
 
@@ -411,7 +419,6 @@ export class SingleBarWrapper {
     let stats = "";
     if (type === "bytes") {
       const formattedCompleted = formatFileSize(this.value.toString(), {}, "");
-      const formattedTotal = formatFileSize(this.total.toString(), {}, "");
       const speed = elapsedSeconds > 0
         ? `${
           formatFileSize(
@@ -421,7 +428,12 @@ export class SingleBarWrapper {
           )
         }/s`
         : "0 B/s";
-      stats = `${formattedCompleted}/${formattedTotal} (${speed})`;
+      if (this.total > 0) {
+        const formattedTotal = formatFileSize(this.total.toString(), {}, "");
+        stats = `${formattedCompleted}/${formattedTotal} (${speed})`;
+      } else {
+        stats = `${formattedCompleted} (${speed})`;
+      }
     } else {
       stats = `${this.value}/${this.total}`;
     }

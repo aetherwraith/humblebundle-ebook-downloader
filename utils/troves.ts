@@ -63,14 +63,15 @@ export function filterTroves(
     const subProductId = trove.subProductId ??
       trove.machine_name.replace(TROVE_SUFFIX_RE, "");
 
+    const downloadEntries = Object.entries(trove.downloads);
     const activePlatformCount = platforms.filter((p) =>
-      Object.entries(trove.downloads).some(([k, d]) =>
+      downloadEntries.some(([k, d]) =>
         Boolean(d?.url?.web) && (k === p || k.startsWith(`${p}_`))
       )
     ).length;
 
     for (const platform of platforms) {
-      const matchingEntries = Object.entries(trove.downloads).filter(
+      const matchingEntries = downloadEntries.filter(
         ([k]) =>
           k === platform || k.startsWith(`${platform}_`),
       );

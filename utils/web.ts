@@ -69,7 +69,7 @@ export function encodeRfc3986Path(relUrl: string): string {
  */
 export function extractFlightBytesFromHtml(html: string): Uint8Array {
   const chunks: string[] = [];
-  const re = /self\.__next_f\.push\(\[1,("(?:\\.|[^"\\])*")\]\)/g;
+  const re = /self\.__next_f\.push\(\[\s*1\s*,\s*("(?:\\.|[^"\\])*")\s*\]\)/g;
   for (const m of html.matchAll(re)) {
     try {
       chunks.push(JSON.parse(m[1]));
@@ -214,7 +214,9 @@ export function setDefaultHttpTimeoutSeconds(seconds?: number): void {
   defaultHttpTimeoutMs = seconds <= 0 ? 0 : Math.round(seconds * 1000);
 }
 
-function parseRetryAfterMs(headerVal: string | null): number | undefined {
+export function parseRetryAfterMs(
+  headerVal: string | null,
+): number | undefined {
   if (!headerVal) return undefined;
   const sec = Number(headerVal);
   if (!isNaN(sec) && sec > 0) {
@@ -388,11 +390,13 @@ async function resolveNextActionId(
       `createServerReference\\)\\("([a-f0-9]+)"[^)]*?"${escapedName}"\\)`,
     );
 
+    const startGen = actionCacheGeneration;
     const scanChunks = async (
       paths: string[],
     ): Promise<string | undefined> => {
       const BATCH_SIZE = 6;
       for (let i = 0; i < paths.length; i += BATCH_SIZE) {
+        if (actionCacheGeneration !== startGen) return undefined;
         const batch = paths.slice(i, i + BATCH_SIZE);
         const texts = await Promise.all(
           batch.map((chPath) => {
@@ -406,6 +410,7 @@ async function resolveNextActionId(
             return p;
           }),
         );
+        if (actionCacheGeneration !== startGen) return undefined;
 
         let discoveredNew = false;
         for (const js of texts) {
@@ -482,9 +487,11 @@ function normalizeApiPlatform(raw?: string): Platform {
 }
 
 let inFlight409Invalidation: Promise<void> | undefined;
+let actionCacheGeneration = 0;
 
 function invalidateActionCachesOn409(options: Options): Promise<void> {
   if (inFlight409Invalidation) return inFlight409Invalidation;
+  actionCacheGeneration++;
   inFlight409Invalidation = (async () => {
     try {
       nextActionIdCache.clear();
@@ -504,21 +511,19 @@ function invalidateActionCachesOn409(options: Options): Promise<void> {
   return inFlight409Invalidation;
 }
 
-/**
- * Invokes a Next.js Server Action on `pagePath`, automatically handling deployment skew (`HTTP 409`)
- * by re-discovering the fresh action ID once if needed.
- */
-async function invokeNextServerAction<T = unknown>(
+async function executeServerActionRsc(
   actionName: string,
   pagePath: string,
-  args: unknown[],
+  buildRequest: () => { body: BodyInit; contentType?: string },
   options: Options,
-): Promise<T> {
+  errorLabel: string,
+): Promise<Map<string, unknown>> {
   for (let attempt = 0; attempt < 2; attempt++) {
     const actionId = await resolveNextActionId(actionName, pagePath, options);
+    const { body, contentType } = buildRequest();
     const headers = getRequestHeaders(options);
     headers.set("Accept", "text/x-component");
-    headers.set("Content-Type", "text/plain;charset=UTF-8");
+    if (contentType) headers.set("Content-Type", contentType);
     headers.set("Next-Action", actionId);
     headers.set("Origin", BASE_URL);
     headers.set("Referer", `${BASE_URL}${pagePath}`);
@@ -526,7 +531,7 @@ async function invokeNextServerAction<T = unknown>(
     const resp = await fetchWithRetry(`${BASE_URL}${pagePath}`, {
       method: "POST",
       headers,
-      body: JSON.stringify(args),
+      body,
     });
 
     if (resp.status === 409 && attempt === 0) {
@@ -538,24 +543,46 @@ async function invokeNextServerAction<T = unknown>(
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(
-        `Server Action ${actionName} failed: HTTP ${resp.status} ${resp.statusText}`,
+        `${errorLabel} failed: HTTP ${resp.status} ${resp.statusText}`,
       );
     }
 
     const bytes = new Uint8Array(await resp.arrayBuffer());
-    const rows = parseRscStream(bytes);
-    if (rows.has("1")) {
-      return resolveFlightRefs(rows.get("1"), rows) as T;
-    }
-    for (const [id, val] of rows) {
-      if (id !== "0" && val && typeof val === "object") {
-        return resolveFlightRefs(val, rows) as T;
-      }
-    }
-    throw new Error(`Empty response from Server Action ${actionName}`);
+    return parseRscStream(bytes);
   }
 
-  throw new Error(`Server Action ${actionName} failed after retry`);
+  throw new Error(`${errorLabel} failed after retry`);
+}
+
+/**
+ * Invokes a Next.js Server Action on `pagePath`, automatically handling deployment skew (`HTTP 409`)
+ * by re-discovering the fresh action ID once if needed.
+ */
+async function invokeNextServerAction<T = unknown>(
+  actionName: string,
+  pagePath: string,
+  args: unknown[],
+  options: Options,
+): Promise<T> {
+  const rows = await executeServerActionRsc(
+    actionName,
+    pagePath,
+    () => ({
+      body: JSON.stringify(args),
+      contentType: "text/plain;charset=UTF-8",
+    }),
+    options,
+    `Server Action ${actionName}`,
+  );
+  if (rows.has("1")) {
+    return resolveFlightRefs(rows.get("1"), rows) as T;
+  }
+  for (const [id, val] of rows) {
+    if (id !== "0" && val && typeof val === "object") {
+      return resolveFlightRefs(val, rows) as T;
+    }
+  }
+  throw new Error(`Empty response from Server Action ${actionName}`);
 }
 
 interface RawDownloadStruct {
@@ -722,6 +749,8 @@ async function fetchUserLibraryProps(
         "Humble Bundle session is anonymous or expired. Please log in at https://www.humblebundle.com/home/library and export fresh cookies to cookie.txt.",
       );
     }
+  } else {
+    await statusResp?.body?.cancel().catch(() => {});
   }
 
   throw new Error(
@@ -1334,73 +1363,46 @@ async function fetchFilteredLibraryPage(
   page: number,
   options: Options,
 ): Promise<FilterUserLibraryResponse> {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const actionId = await resolveNextActionId(
-      "filterUserLibrary",
-      LIBRARY_PATH,
-      options,
-    );
-    const fd = new FormData();
-    fd.append("_1_requestId", String(page));
-    fd.append("_1_query", "");
-    fd.append("_1_sort", "mostRecent");
-    fd.append("_1_cursor", String(FILTER_LIBRARY_PAGE_LIMIT * page));
-    fd.append("_1_page", String(page));
-    fd.append("_1_limit", String(FILTER_LIBRARY_PAGE_LIMIT));
-    fd.append("_1_hideRevealed", "false");
-    fd.append("_1_hideExpired", "false");
-    fd.append("_1_dateExpires", "");
-    // Field "0" MUST be appended after `_1_*` fields so streaming busboy decoding populates `$K1` first
-    fd.append(
-      "0",
-      JSON.stringify([
-        {
-          results: [],
-          pagination: { page: 1, totalPages: 1, totalDocs: 0 },
-          success: true,
-        },
-        "$K1",
-      ]),
-    );
-
-    const headers = getRequestHeaders(options);
-    headers.set("Accept", "text/x-component");
-    headers.set("Next-Action", actionId);
-    headers.set("Origin", BASE_URL);
-    headers.set("Referer", `${BASE_URL}${LIBRARY_PATH}`);
-
-    const resp = await fetchWithRetry(`${BASE_URL}${LIBRARY_PATH}`, {
-      method: "POST",
-      headers,
-      body: fd,
-    });
-
-    if (resp.status === 409 && attempt === 0) {
-      await resp.body?.cancel().catch(() => {});
-      await invalidateActionCachesOn409(options);
-      continue;
-    }
-
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(
-        `filterUserLibrary failed on page ${page}: HTTP ${resp.status} ${resp.statusText}`,
+  const rows = await executeServerActionRsc(
+    "filterUserLibrary",
+    LIBRARY_PATH,
+    () => {
+      const fd = new FormData();
+      fd.append("_1_requestId", String(page));
+      fd.append("_1_query", "");
+      fd.append("_1_sort", "mostRecent");
+      fd.append("_1_cursor", String(FILTER_LIBRARY_PAGE_LIMIT * page));
+      fd.append("_1_page", String(page));
+      fd.append("_1_limit", String(FILTER_LIBRARY_PAGE_LIMIT));
+      fd.append("_1_hideRevealed", "false");
+      fd.append("_1_hideExpired", "false");
+      fd.append("_1_dateExpires", "");
+      // Field "0" MUST be appended after `_1_*` fields so streaming busboy decoding populates `$K1` first
+      fd.append(
+        "0",
+        JSON.stringify([
+          {
+            results: [],
+            pagination: { page: 1, totalPages: 1, totalDocs: 0 },
+            success: true,
+          },
+          "$K1",
+        ]),
       );
-    }
-
-    const bytes = new Uint8Array(await resp.arrayBuffer());
-    const rows = parseRscStream(bytes);
-    for (const id of ["1", "0", "2"]) {
-      if (rows.has(id)) {
-        const val = resolveFlightRefs(rows.get(id), rows) as
-          | FilterUserLibraryResponse
-          | undefined;
-        if (val && typeof val === "object" && "pagination" in val) {
-          return val;
-        }
+      return { body: fd };
+    },
+    options,
+    `filterUserLibrary on page ${page}`,
+  );
+  for (const id of ["1", "0", "2"]) {
+    if (rows.has(id)) {
+      const val = resolveFlightRefs(rows.get(id), rows) as
+        | FilterUserLibraryResponse
+        | undefined;
+      if (val && typeof val === "object" && "pagination" in val) {
+        return val;
       }
     }
-    return { results: [], pagination: { page, totalPages: 1, totalDocs: 0 } };
   }
   return { results: [], pagination: { page, totalPages: 1, totalDocs: 0 } };
 }
@@ -1892,7 +1894,7 @@ export async function getAllBundles(
         }
       }
       for (const b of liveBundles) mergedMap.set(b.gamekey.toLowerCase(), b);
-      for (const b of legacyPool) mergedMap.set(b.gamekey.toLowerCase(), b);
+      for (const b of filteredLegacy) mergedMap.set(b.gamekey.toLowerCase(), b);
       if (bundlesFlushPromise) await bundlesFlushPromise;
       await writeJsonFile(
         options.downloadFolder,

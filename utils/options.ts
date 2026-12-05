@@ -1,4 +1,3 @@
-import { includesValue } from "@std/collections/includes-value";
 import { cyan, green, red, yellow } from "@std/fmt/colors";
 import { exists } from "@std/fs/exists";
 import { basename, dirname, resolve } from "@std/path";
@@ -48,21 +47,109 @@ function sanitizeProgramVar(programName: string): string {
   return programName.replace(NON_ALNUM_RE, "_");
 }
 
+const VALUE_TAKING_FLAGS: ReadonlySet<string> = (() => {
+  const set = new Set<string>();
+  for (const [key, schema] of Object.entries(OPTION_SCHEMA)) {
+    if (schema.type === "boolean") continue;
+    set.add(`--${key}`);
+    set.add(`--${toKebabCase(key)}`);
+    for (const a of getAliasList(key)) {
+      set.add(a.length === 1 ? `-${a}` : `--${a}`);
+    }
+  }
+  return set;
+})();
+
 function buildExplicitFlagSet(args: string[]): Set<string> {
   const set = new Set<string>();
-  for (const arg of args) {
-    if (!arg.startsWith("-")) continue;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") break;
+    if (!arg.startsWith("-") || arg === "-") continue;
     const eqIdx = arg.indexOf("=");
     const flag = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
-    set.add(flag);
-    // Split bundled short flags such as `-nu` -> `-n`, `-u`
-    if (!flag.startsWith("--") && flag.length > 2) {
-      for (const ch of flag.slice(1)) {
-        set.add(`-${ch}`);
+
+    if (flag.startsWith("--")) {
+      set.add(flag);
+      if (eqIdx === -1 && VALUE_TAKING_FLAGS.has(flag)) {
+        i++;
+      }
+    } else if (flag.length === 2) {
+      set.add(flag);
+      if (eqIdx === -1 && VALUE_TAKING_FLAGS.has(flag)) {
+        i++;
+      }
+    } else {
+      const firstShort = `-${flag[1]}`;
+      if (VALUE_TAKING_FLAGS.has(firstShort)) {
+        // Attached short flag value such as `-d/tmp/out` or `-fepub`
+        set.add(firstShort);
+      } else {
+        // Split bundled short boolean flags such as `-nu` -> `-n`, `-u`
+        for (const ch of flag.slice(1)) {
+          set.add(`-${ch}`);
+        }
       }
     }
   }
   return set;
+}
+
+const KNOWN_CLI_FLAGS: string[] = (() => {
+  const flags: string[] = [];
+  for (const [key, schema] of Object.entries(OPTION_SCHEMA)) {
+    flags.push(`--${toKebabCase(key)}`);
+    if (schema.type === "boolean") {
+      flags.push(`--no-${toKebabCase(key)}`);
+    }
+    for (const a of getAliasList(key)) {
+      flags.push(a.length === 1 ? `-${a}` : `--${a}`);
+    }
+  }
+  return flags;
+})();
+
+function levenshtein(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  const dp = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const tmp = dp[j];
+      dp[j] = a[i - 1] === b[j - 1]
+        ? prev
+        : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[n];
+}
+
+export function findClosestCliFlag(arg: string): string | undefined {
+  const flag = arg.split("=")[0];
+  let best: string | undefined;
+  let bestDist = Infinity;
+  for (const candidate of KNOWN_CLI_FLAGS) {
+    if (flag.startsWith("--") !== candidate.startsWith("--")) continue;
+    const d = levenshtein(flag, candidate);
+    if (d < bestDist) {
+      bestDist = d;
+      best = candidate;
+    }
+  }
+  return bestDist <= 3 ? best : undefined;
+}
+
+export function handleUnknownCliArg(arg: string): boolean {
+  if (!arg.startsWith("-") || arg === "-" || arg === "--") {
+    return true;
+  }
+  const suggestion = findClosestCliFlag(arg);
+  const hint = suggestion ? ` Did you mean "${suggestion}"?` : "";
+  optionError(`Unknown option: ${arg}.${hint}`);
+  return false;
 }
 
 const READ_ONLY_COMMANDS = new Set<string>([
@@ -98,8 +185,15 @@ export function applyConfigAndEnv(
   // 1. Apply .humblerc.json values if not explicitly set on CLI
   for (const [rawKey, value] of Object.entries(configObj)) {
     const key = rawKey.includes("-") ? kebabToCamelCase(rawKey) : rawKey;
+    const schema = OPTION_SCHEMA[key];
+    if (!schema && !options.json) {
+      console.warn(
+        yellow(
+          `Warning: Unrecognized config key "${rawKey}" in .humblerc.json`,
+        ),
+      );
+    }
     if (value !== undefined && !isOptionExplicitlySet(key, args, passedFlags)) {
-      const schema = OPTION_SCHEMA[key];
       if (schema?.type === "string[]" && typeof value === "string") {
         options[key] = value.split(",").map((s) => s.trim()).filter(Boolean);
       } else {
@@ -132,9 +226,15 @@ export function applyConfigAndEnv(
       configuredKeys.add(optKey);
     } else if (schema.type === "number") {
       const num = Number(rawVal);
-      if (!isNaN(num) && num >= 0) {
+      if (Number.isFinite(num) && num >= 0) {
         options[optKey] = num;
         configuredKeys.add(optKey);
+      } else if (!options.json) {
+        console.warn(
+          yellow(
+            `Warning: Ignoring invalid numeric env var ${envKey}="${rawVal}"`,
+          ),
+        );
       }
     }
   }
@@ -371,10 +471,14 @@ export function validateInitialOptions(options: Options): void {
   if (
     argsList.length > 1 ||
     !commandArg ||
-    !includesValue(COMMANDS, commandArg)
+    !(Object.values(COMMANDS) as string[]).includes(commandArg)
   ) {
     optionError(INVALID_COMMAND_ERROR);
-  } else if (!options.downloadFolder && !options.checkAuth) {
+  } else if (
+    !options.downloadFolder &&
+    !options.checkAuth &&
+    !options.showConfig
+  ) {
     optionError(MISSING_DOWNLOAD_FOLDER_ERROR);
   } else if (!canRunWithoutToken && !options.authToken) {
     optionError(MISSING_AUTH_TOKEN_ERROR);
@@ -407,30 +511,42 @@ function processOptions(
 ): void {
   const passedFlags = buildExplicitFlagSet(Deno.args);
 
-  if (isNaN(options.parallel) || options.parallel <= 0) {
+  if (
+    typeof options.parallel !== "number" ||
+    !Number.isFinite(options.parallel) ||
+    options.parallel <= 0
+  ) {
     optionError(`Invalid --parallel value: "${options.parallel}"`);
   }
   if (
     options.trashMaxAge !== undefined &&
-    (isNaN(options.trashMaxAge) || options.trashMaxAge < 0)
+    (typeof options.trashMaxAge !== "number" ||
+      !Number.isFinite(options.trashMaxAge) ||
+      options.trashMaxAge < 0)
   ) {
     optionError(`Invalid --trash-max-age value: "${options.trashMaxAge}"`);
   }
   if (
     options.httpTimeout !== undefined &&
-    (isNaN(options.httpTimeout) || options.httpTimeout < 0)
+    (typeof options.httpTimeout !== "number" ||
+      !Number.isFinite(options.httpTimeout) ||
+      options.httpTimeout < 0)
   ) {
     optionError(`Invalid --http-timeout value: "${options.httpTimeout}"`);
   }
   if (
     options.retries !== undefined &&
-    (isNaN(options.retries) || options.retries < 1)
+    (typeof options.retries !== "number" ||
+      !Number.isFinite(options.retries) ||
+      options.retries < 1)
   ) {
     optionError(`Invalid --retries value: "${options.retries}"`);
   }
   if (
     options.limit !== undefined &&
-    (isNaN(options.limit) || options.limit <= 0)
+    (typeof options.limit !== "number" ||
+      !Number.isFinite(options.limit) ||
+      options.limit <= 0)
   ) {
     optionError(`Invalid --limit value: "${options.limit}"`);
   }
@@ -584,11 +700,38 @@ function handleOptionDifferences(
     const isConfigured = Boolean(configuredKeys?.has(key));
     if (!isExplicitCli && !isConfigured) {
       // If not explicitly passed on CLI or via env/.humblerc.json, use the previously saved option
-      options[key] = savedOptions[key];
-      optionsToSave[key] = savedOptions[key];
+      const restored = savedOptions[key];
+      if (
+        (key === "format" ||
+          key === "audioFormat" ||
+          key === "videoQuality" ||
+          key === "platform") &&
+        Array.isArray(restored)
+      ) {
+        const normalized = restored.map((v) => String(v).toLowerCase());
+        options[key] = normalized;
+        optionsToSave[key] = normalized;
+      } else if (key === "sort" && typeof restored === "string") {
+        const normSort = restored.toLowerCase();
+        if (normSort === "size" || normSort === "date" || normSort === "name") {
+          options[key] = normSort;
+          optionsToSave[key] = normSort;
+        }
+      } else if (
+        key === "parallel" &&
+        (typeof restored !== "number" ||
+          !Number.isFinite(restored) ||
+          restored <= 0)
+      ) {
+        // Ignore corrupt saved parallel value
+      } else {
+        options[key] = restored;
+        optionsToSave[key] = restored;
+      }
     } else if (
       isExplicitCli &&
       !options.yes &&
+      !options.dryRun &&
       !options.json &&
       Deno.stdin.isTerminal()
     ) {

@@ -97,3 +97,15 @@ Deno.test("SingleBarWrapper - renderString accounts for ANSI escape sequences wh
   assertEquals(stripAnsi(coloredOut).length, plainOut.length);
   multiBar.stop();
 });
+
+Deno.test("SingleBarWrapper - omits /0 B when total bytes is unknown (0)", () => {
+  const multiBar = new MultiBarWrapper({});
+  const bar = new SingleBarWrapper(multiBar, 0, 1024, {
+    file: "stream.epub",
+    type: "bytes",
+  });
+  const out = stripAnsi(bar.renderString(80));
+  assertEquals(out.includes("/0 B"), false);
+  assert(out.includes("1.02 kB"));
+  multiBar.stop();
+});

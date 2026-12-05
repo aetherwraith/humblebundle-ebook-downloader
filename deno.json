@@ -12,7 +12,6 @@
     "@std/assert": "jsr:@std/assert@^1.0.19",
     "@std/async": "jsr:@std/async@^1.5.1",
     "@std/cli": "jsr:@std/cli@^1.0.32",
-    "@std/collections": "jsr:@std/collections@^1.4.0",
     "@std/crypto": "jsr:@std/crypto@^1.1.0",
     "@std/encoding": "jsr:@std/encoding@^1.0.11",
     "@std/fmt": "jsr:@std/fmt@^1.0.10",

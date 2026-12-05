@@ -17,12 +17,9 @@ const EXT_STRIP_RE = /\.[^./\\]+$/;
 
 export function stripFileExtension(filePath: string): string {
   const lower = filePath.toLowerCase();
-  const working = lower.endsWith(".torrent")
-    ? filePath.slice(0, -".torrent".length)
-    : filePath;
-  const workingLower = lower.endsWith(".torrent")
-    ? lower.slice(0, -".torrent".length)
-    : lower;
+  const isTorrent = lower.endsWith(".torrent");
+  const working = isTorrent ? filePath.slice(0, -".torrent".length) : filePath;
+  const workingLower = isTorrent ? lower.slice(0, -".torrent".length) : lower;
   for (const compound of COMPOUND_EXTENSIONS) {
     if (workingLower.endsWith(compound)) {
       return working.slice(0, -compound.length);
@@ -58,6 +55,8 @@ export function normalizeBundleKey(raw: string): string {
           ? trimmed
           : trimmed.startsWith("/")
           ? `https://www.humblebundle.com${trimmed}`
+          : /^([a-z0-9-]+\.)*humblebundle\.com\//i.test(trimmed)
+          ? `https://${trimmed}`
           : `https://www.humblebundle.com/?${trimmed}`,
       );
       const keyParam = parsed.searchParams.get("key");
@@ -197,6 +196,7 @@ export function sanitizeFilename(input: string, replacement = ""): string {
   const sanitized = input
     .replace(ILLEGAL_RE, replacement)
     .replace(CONTROL_RE, replacement)
+    .replace(WINDOWS_TRAILING_RE, replacement)
     .replace(RESERVED_RE, replacement)
     .replace(WINDOWS_RESERVED_RE, replacement)
     .replace(WINDOWS_TRAILING_RE, replacement);
@@ -290,13 +290,13 @@ const AUDIO_FORMAT_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/\baiff?\b|[_-]aiff?(?:[_.-]|\b|$)|\.aiff?$/i, "aiff"],
   [/\bm4b\b|[_-]m4b(?:[_.-]|\b|$)|\.m4b$/i, "m4b"],
   [/\bm4a\b|[_-]m4a(?:[_.-]|\b|$)|\.m4a$/i, "m4a"],
-  [/\baac\d*\b|[a-z0-9_-]aac\d*(?:[_.-]|\b|$)|\.aac$/i, "aac"],
-  [/\bopus\b|[_-]opus(?:[_.-]|\b|$)|\.opus$/i, "opus"],
-  [/\bogg\b|[_-]ogg(?:[_.-]|\b|$)|\.ogg$/i, "ogg"],
+  [/\baac\d*\b|[_.-]aac\d*(?:[_.-]|\b|$)|\.aac$/i, "aac"],
   [
     /\bmp3\d*\b|[a-z0-9_-]mp3\d*(?:[_.-]|\b|$)|\b320cbr\b|[_-]320cbr(?:[_.-]|\b|$)|\.mp3$/i,
     "mp3",
   ],
+  [/\bopus\b|[_-]opus(?:[_.-]|\b|$)|\.opus$/i, "opus"],
+  [/\bogg\b|[_-]ogg(?:[_.-]|\b|$)|\.ogg$/i, "ogg"],
   [/[_-](?:rex|rmx|rx2)(?:[_.-]|$)|\.(?:rex|rmx|rx2)$/i, "rex"],
 ];
 
@@ -308,7 +308,7 @@ export function safeDecodeURIComponent(value: string): string {
   }
 }
 
-function extractLastPathSegment(urlPath: string): string {
+export function extractLastPathSegment(urlPath: string): string {
   const qIdx = urlPath.indexOf("?");
   const hIdx = urlPath.indexOf("#");
   let end = urlPath.length;
@@ -410,9 +410,10 @@ export function getVideoQualityScore(
   structName?: string,
   urlPath?: string,
 ): number {
-  if (fileSize && fileSize > 0) return fileSize;
-  const detected = detectVideoQuality(`${structName ?? ""} ${urlPath ?? ""}`);
-  return detected ? (QUALITY_RANK[detected] ?? 0) : 0;
+  const fileBase = urlPath ? extractLastPathSegment(urlPath) : "";
+  const detected = detectVideoQuality(`${structName ?? ""} ${fileBase}`);
+  const rank = detected ? (QUALITY_RANK[detected] ?? 0) : 0;
+  return rank * 1e12 + (fileSize && fileSize > 0 ? fileSize : 0);
 }
 
 /**
