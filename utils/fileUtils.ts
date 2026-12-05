@@ -3,7 +3,11 @@ import { format } from "@std/fmt/bytes";
 import { walk } from "@std/fs/walk";
 import { basename, dirname, extname, relative, resolve } from "@std/path";
 import { normalize as posixNormalize } from "@std/path/posix/normalize";
-import { COVER_EXTENSIONS, getChecksumCacheKey } from "./checksums.ts";
+import {
+  COVER_EXTENSIONS,
+  getChecksumCacheKey,
+  isHashVerified,
+} from "./checksums.ts";
 import { cacheFileName, logFileName } from "./constants.ts";
 import {
   compileItemFilters,
@@ -13,6 +17,7 @@ import {
   stripFileExtension,
 } from "./generic.ts";
 import { MultiBarWrapper, progressLog } from "./progressWrapper.ts";
+import { fetchWithRetry } from "./web.ts";
 
 import { DownloadInfo, Options, Totals } from "../types/general.ts";
 import { Bundle, Checksums } from "../types/bundle.ts";
@@ -267,7 +272,7 @@ function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export function walkExistingFiles(
+export async function* walkExistingFiles(
   options: Options,
   includePartFiles = false,
   skipDirPaths?: ReadonlySet<string>,
@@ -275,15 +280,36 @@ export function walkExistingFiles(
   const skip: RegExp[] = includePartFiles
     ? [/\.json$/i, /\.log$/i, /\.tmp$/i, TRASH_DIR_RE]
     : [/\.json$/i, /\.log$/i, /\.part$/i, /\.tmp$/i, TRASH_DIR_RE];
-  if (skipDirPaths && skipDirPaths.size > 0) {
+  const useRegexSkip = Boolean(
+    skipDirPaths && skipDirPaths.size > 0 && skipDirPaths.size <= 50,
+  );
+  if (useRegexSkip && skipDirPaths) {
     const alts = [...skipDirPaths].map(escapeRegex).join("|");
     skip.push(new RegExp(`^(?:${alts})(?:[\\\\/]|$)`, "i"));
   }
-  return walk(resolve(options.downloadFolder), {
+  const walker = walk(resolve(options.downloadFolder), {
     includeDirs: false,
     includeSymlinks: false,
     skip,
   });
+  for await (const entry of walker) {
+    if (!useRegexSkip && skipDirPaths && skipDirPaths.size > 0) {
+      const lowerEntry = resolve(entry.path).toLowerCase();
+      let insideSkipDir = false;
+      for (const dir of skipDirPaths) {
+        if (
+          lowerEntry === dir ||
+          lowerEntry.startsWith(`${dir}/`) ||
+          lowerEntry.startsWith(`${dir}\\`)
+        ) {
+          insideSkipDir = true;
+          break;
+        }
+      }
+      if (insideSkipDir) continue;
+    }
+    yield entry;
+  }
 }
 
 function buildAllowedCleanPaths(
@@ -416,6 +442,7 @@ export async function clean(
     await Promise.all(
       batch.map(async (filePath) => {
         if (options.dryRun) {
+          totals.removedFiles += 1;
           infoLog(
             options.backupReplaced
               ? `[Dry Run] Would move extra file to .trash: ${filePath}`
@@ -857,7 +884,7 @@ export function downloadCoverArt(
 
     const tmpPath = `${coverPath}.tmp`;
     try {
-      const resp = await fetch(download.icon!, { signal });
+      const resp = await fetchWithRetry(download.icon!, { signal });
       if (!resp.ok || !resp.body) {
         await resp.body?.cancel().catch(() => {});
         return undefined;
@@ -1940,13 +1967,11 @@ export async function computeAndPrintDiff(
     );
     const cached = checksums[cacheKey] ?? checksums[item.fileName];
     if (cached) {
-      const sha1Changed = Boolean(
-        item.sha1 && cached.sha1 && item.sha1 !== cached.sha1,
-      );
-      const md5Changed = Boolean(
-        item.md5 && cached.md5 && item.md5 !== cached.md5,
-      );
-      if (sha1Changed || md5Changed) {
+      const hasExpectedHash = Boolean(item.sha1 || item.md5);
+      const hashChanged = hasExpectedHash &&
+        !(cached.hashErrors && cached.hashErrors > 0) &&
+        !isHashVerified(item, cached);
+      if (hashChanged) {
         changedDownloads.push({
           bundle: item.bundle,
           fileName: item.fileName,
@@ -1958,10 +1983,7 @@ export async function computeAndPrintDiff(
     }
   }
 
-  const existingItems = await statFilesInBatches(
-    missingCacheChecks,
-    (item) => item.filePath,
-  );
+  const existingItems = await checkItemsExistOnDisk(missingCacheChecks);
   for (let i = 0; i < missingCacheChecks.length; i++) {
     if (!existingItems[i]) {
       const item = missingCacheChecks[i];

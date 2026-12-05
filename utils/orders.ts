@@ -7,6 +7,7 @@ import {
   detectAudioFormat,
   detectVideoQuality,
   expandFormatPreferences,
+  extractLastPathSegment,
   formatHumanFilename,
   getVideoQualityScore,
   normalizeAudioFormat,
@@ -77,21 +78,32 @@ export function selectVideoStructs(
 
   // Preserve multi-part untagged archives (e.g. `course_part1.zip` + `course_part2.zip`)
   const anyHasResolution = primaryStructs.some((s) =>
-    Boolean(detectVideoQuality(`${s.name ?? ""} ${s.url?.web ?? ""}`))
+    Boolean(
+      detectVideoQuality(
+        `${s.name ?? ""} ${
+          s.url?.web ? extractLastPathSegment(s.url.web) : ""
+        }`,
+      ),
+    )
   );
   if (
     dedup &&
     !anyHasResolution &&
     primaryStructs.length > 1 &&
     primaryStructs.every((s) =>
-      VIDEO_MULTIPART_RE.test(`${s.name ?? ""} ${s.url?.web ?? ""}`)
+      VIDEO_MULTIPART_RE.test(
+        `${s.name ?? ""} ${
+          s.url?.web ? extractLastPathSegment(s.url.web) : ""
+        }`,
+      )
     )
   ) {
     return [...primaryStructs, ...companions];
   }
 
   const matchesQuality = (s: DownloadStruct, target: string): boolean => {
-    const label = `${s.name ?? ""} ${s.url?.web ?? ""}`;
+    const fileBase = s.url?.web ? extractLastPathSegment(s.url.web) : "";
+    const label = `${s.name ?? ""} ${fileBase}`;
     const detected = detectVideoQuality(label);
     if (detected === target) return true;
     // Allow "hd" preference to match 1080p or 720p if no literal "HD" label exists
@@ -757,13 +769,20 @@ export function filterEbooks(
     isMatchingDownload: (d) => d.platform === Platform.Ebook,
     selectStructs: (structs, dedup) => {
       const matched: { struct: DownloadStruct; rank: number }[] = [];
+      let minRank = Infinity;
       for (const s of structs) {
         const rank = getStructRank(s);
-        if (rank !== Infinity) matched.push({ struct: s, rank });
+        if (rank !== Infinity) {
+          matched.push({ struct: s, rank });
+          if (rank < minRank) minRank = rank;
+        }
       }
       if (matched.length === 0) return [];
+      if (dedup) {
+        return matched.filter((m) => m.rank === minRank).map((m) => m.struct);
+      }
       matched.sort((a, b) => a.rank - b.rank);
-      return dedup ? [matched[0].struct] : matched.map((m) => m.struct);
+      return matched.map((m) => m.struct);
     },
     rankAndScore: (selectedStructs) => ({
       rank: getStructRank(selectedStructs[0]),
@@ -943,6 +962,10 @@ function filterMediaByPriority(
         if (!shouldUse) continue;
 
         if (existing && !sameBundleSameRank) {
+          const hasNonCollidingReplacement = items.some((item) =>
+            !byFilePath.has(item.filePath.toLowerCase())
+          );
+          if (!hasNonCollidingReplacement) continue;
           for (const oldItem of existing.items) {
             activeDownloads.delete(oldItem);
             byFilePath.delete(oldItem.filePath.toLowerCase());
@@ -1053,8 +1076,11 @@ export function filterVideos(
       const primarySelected = selectedStructs.find(
         (s) => !isVideoCompanionStruct(s),
       ) ?? selectedStructs[0];
+      const fileBase = primarySelected.url?.web
+        ? extractLastPathSegment(primarySelected.url.web)
+        : "";
       const detectedQ = detectVideoQuality(
-        `${primarySelected.name ?? ""} ${primarySelected.url?.web ?? ""}`,
+        `${primarySelected.name ?? ""} ${fileBase}`,
       );
       let rank = Infinity;
       for (let i = 0; i < videoPrefs.length; i++) {

@@ -34,4 +34,5 @@ Deno.test("formatTime - standard cases", () => {
 Deno.test("formatTime - edge cases", () => {
   assertEquals(formatTime(NaN), "--:--");
   assertEquals(formatTime(Infinity), "--:--");
+  assertEquals(formatTime(-5), "--:--");
 });

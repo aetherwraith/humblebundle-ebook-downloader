@@ -48,7 +48,7 @@ export interface Downloads {
 export interface Download {
   uploaded_at: number;
   name: string;
-  url: URL;
+  url: DownloadUrl;
   timestamp: number;
   machine_name: string;
   file_size: number;
@@ -70,7 +70,7 @@ export interface Build {
   executable_path: string;
 }
 
-export interface URL {
+export interface DownloadUrl {
   web: string;
   bittorrent: string;
 }

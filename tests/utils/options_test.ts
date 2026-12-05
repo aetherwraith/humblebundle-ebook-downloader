@@ -1,6 +1,7 @@
 import { assert, assertEquals } from "@std/assert";
 import {
   applyConfigAndEnv,
+  findClosestCliFlag,
   generateShellCompletion,
   initializeOptionsToSave,
   isOptionExplicitlySet,
@@ -262,4 +263,12 @@ Deno.test("applyConfigAndEnv - normalizes kebab-case keys in config object", () 
   } as Partial<Options>);
   assertEquals(options.humanFileNames, true);
   assertEquals(configured.has("humanFileNames"), true);
+});
+
+Deno.test("isOptionExplicitlySet - ignores attached short values and flag arguments", () => {
+  assertEquals(isOptionExplicitlySet("downloadFolder", ["-d/tmp/out"]), true);
+  assertEquals(isOptionExplicitlySet("authToken", ["-d/tmp/out"]), false);
+  assertEquals(isOptionExplicitlySet("platform", ["-d/tmp/out"]), false);
+  assertEquals(isOptionExplicitlySet("dryRun", ["--filter", "-n"]), false);
+  assertEquals(findClosestCliFlag("--dryrun"), "--dry-run");
 });

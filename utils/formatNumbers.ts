@@ -28,7 +28,7 @@ export function formatFileSize(
  * Formats seconds into HH:MM:SS or MM:SS format. Returns '--:--' for invalid values.
  */
 export function formatTime(seconds: number): string {
-  if (!isFinite(seconds) || isNaN(seconds)) {
+  if (!isFinite(seconds) || isNaN(seconds) || seconds < 0) {
     return "--:--";
   }
 

@@ -1,5 +1,6 @@
 import { newQueue } from "@henrygd/queue";
 import { retry, RetryError } from "@std/async";
+import { delay } from "@std/async/delay";
 import { cyan } from "@std/fmt/colors";
 import { resolve } from "@std/path/resolve";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
@@ -34,7 +35,7 @@ import { globalBandwidthLimiter, StreamProgress } from "./streamProgress.ts";
 
 import { DownloadInfo, Options, Queues, Totals } from "../types/general.ts";
 import { Checksums } from "../types/bundle.ts";
-import { getTroveURL, refreshDownloadUrl } from "./web.ts";
+import { getTroveURL, parseRetryAfterMs, refreshDownloadUrl } from "./web.ts";
 
 // Track in-flight temporary .part files so SIGINT/SIGTERM can clean them up synchronously
 const activePartFiles = new Set<string>();
@@ -187,12 +188,24 @@ export async function doDownload(
       return fetch(url, { signal, headers });
     };
 
+    let alreadyCompletePart = false;
     const handle416 = async (
       resp: Response,
       url: URL,
     ): Promise<Response> => {
       if (resp.status === 416 && existingPartSize > 0) {
+        const cr = resp.headers.get("content-range");
+        const totalMatch = cr?.match(/\/(\d+)$/);
+        const remoteTotal = totalMatch
+          ? Number(totalMatch[1])
+          : download.file_size;
         await resp.body?.cancel().catch(() => {});
+        if (
+          remoteTotal && remoteTotal > 0 && existingPartSize === remoteTotal
+        ) {
+          alreadyCompletePart = true;
+          return resp;
+        }
         await Deno.remove(partPath).catch(() => {});
         existingPartSize = 0;
         return fetchWithRange(url, 0);
@@ -205,13 +218,10 @@ export async function doDownload(
       offset: number,
     ): Promise<Response> => {
       if (resp.status === 429 || resp.status === 503) {
-        const retryHeader = resp.headers.get("retry-after");
-        const retrySec = retryHeader ? Number(retryHeader) : NaN;
-        const waitMs = !isNaN(retrySec) && retrySec > 0
-          ? Math.min(retrySec * 1000, 10_000)
-          : 2000;
+        const waitMs = parseRetryAfterMs(resp.headers.get("retry-after")) ??
+          2000;
         await resp.body?.cancel().catch(() => {});
-        await new Promise((r) => setTimeout(r, waitMs));
+        await delay(waitMs, { signal });
         throw new Error(`HTTP ${resp.status}: ${resp.statusText}`);
       }
       if (!resp.ok) {
@@ -251,15 +261,16 @@ export async function doDownload(
       return resp;
     };
 
-    let req = await handleRateLimitOrRefresh(
-      await handle416(
-        await fetchWithRange(download.url, existingPartSize),
-        download.url,
-      ),
-      existingPartSize,
+    let req = await handle416(
+      await fetchWithRange(download.url, existingPartSize),
+      download.url,
     );
+    if (!alreadyCompletePart) {
+      req = await handleRateLimitOrRefresh(req, existingPartSize);
+    }
 
-    let isPartial = req.status === 206 && existingPartSize > 0;
+    let isPartial = !alreadyCompletePart && req.status === 206 &&
+      existingPartSize > 0;
     if (isPartial) {
       const cr = req.headers.get("content-range");
       const rangeMatch = cr?.match(/^bytes\s+(\d+)-\d+\/(\d+|\*)$/i);
@@ -284,41 +295,20 @@ export async function doDownload(
         );
       }
     }
-    const contentLength = Number(req.headers.get("content-length")) || 0;
-    const expectedTotalSize = isPartial
+    const contentLength = alreadyCompletePart
+      ? 0
+      : Number(req.headers.get("content-length")) || 0;
+    const expectedTotalSize = alreadyCompletePart
+      ? existingPartSize
+      : isPartial
       ? (contentLength > 0 ? existingPartSize + contentLength : 0)
       : contentLength;
-
-    if (!req.body) {
-      throw new Error("Response body is empty");
-    }
-
-    saveFile = await Deno.open(
-      partPath,
-      isPartial
-        ? { read: true, write: true, create: true, append: true }
-        : { read: true, write: true, create: true, truncate: true },
-    );
 
     // Only compute the hash algorithm(s) actually needed by `download` (handling swapped lengths)
     const hashOptions = getRequiredHashOptions(download);
 
-    const fileStream = saveFile.writable;
-    const downloadStream = req.body.pipeThrough(
-      new StreamProgress(
-        contentLength,
-        download.filePath,
-        progress,
-        isPartial ? "Resuming" : "Downloading",
-        cyan,
-        globalBandwidthLimiter,
-        signal,
-      ),
-    );
-
     let hash: Checksums;
-    if (isPartial && partPath === resumePartPath) {
-      await downloadStream.pipeTo(fileStream);
+    if (alreadyCompletePart) {
       const fullFile = await Deno.open(partPath, { read: true });
       try {
         hash = await computeFileHash(fullFile.readable, hashOptions);
@@ -330,12 +320,50 @@ export async function doDownload(
         }
       }
     } else {
-      const [writeStream, checksumStream] = downloadStream.tee();
-      const [streamHash] = await Promise.all([
-        computeFileHash(checksumStream, hashOptions),
-        writeStream.pipeTo(fileStream),
-      ]);
-      hash = streamHash;
+      if (!req.body) {
+        throw new Error("Response body is empty");
+      }
+
+      saveFile = await Deno.open(
+        partPath,
+        isPartial
+          ? { read: true, write: true, create: true, append: true }
+          : { read: true, write: true, create: true, truncate: true },
+      );
+
+      const fileStream = saveFile.writable;
+      const downloadStream = req.body.pipeThrough(
+        new StreamProgress(
+          contentLength,
+          download.filePath,
+          progress,
+          isPartial ? "Resuming" : "Downloading",
+          cyan,
+          globalBandwidthLimiter,
+          signal,
+        ),
+      );
+
+      if (isPartial && partPath === resumePartPath) {
+        await downloadStream.pipeTo(fileStream);
+        const fullFile = await Deno.open(partPath, { read: true });
+        try {
+          hash = await computeFileHash(fullFile.readable, hashOptions);
+        } finally {
+          try {
+            fullFile.close();
+          } catch {
+            // Already closed by readable stream
+          }
+        }
+      } else {
+        const [writeStream, checksumStream] = downloadStream.tee();
+        const [streamHash] = await Promise.all([
+          computeFileHash(checksumStream, hashOptions),
+          writeStream.pipeTo(fileStream),
+        ]);
+        hash = streamHash;
+      }
     }
 
     const stat = await Deno.stat(partPath);
@@ -788,7 +816,13 @@ export function verifyItems(
     queues.fileCheck.add(async () => {
       if (signal?.aborted) return;
 
-      const failOrRepair = (repairReason: string, failedError: string) => {
+      const failOrRepair = (
+        repairReason: string,
+        failedError: string,
+        category: "missing" | "checksum" | "corrupt",
+      ) => {
+        totals.verifyBreakdown ??= { missing: 0, checksum: 0, corrupt: 0 };
+        totals.verifyBreakdown[category]++;
         if (repair) {
           enqueueRepairDownload(download, repairReason);
         } else {
@@ -822,7 +856,7 @@ export function verifyItems(
           return;
         }
         progressDebug(progress, `Missing file on disk: ${download.filePath}`);
-        failOrRepair("missing on disk", "Missing on disk");
+        failOrRepair("missing on disk", "Missing on disk", "missing");
         return;
       }
 
@@ -847,18 +881,13 @@ export function verifyItems(
         existing.md5 === (diskHash.md5 ?? existing.md5) &&
         existing.verifiedSize === stat.size &&
         (nextMtime === undefined || existing.verifiedMtime === nextMtime);
-      if (!unchanged) {
-        checksums[cacheKey] = {
-          ...existing,
-          ...diskHash,
-          verifiedSize: stat.size,
-          ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
-        };
-        await maybeFlushChecksums();
-      }
 
-      if (hasExpectedHash && !isHashVerified(download, diskHash)) {
-        totals.hashErrors = (totals.hashErrors ?? 0) + 1;
+      const hashMismatch = hasExpectedHash &&
+        !isHashVerified(download, diskHash);
+      if (hashMismatch) {
+        if (!repair) {
+          totals.hashErrors = (totals.hashErrors ?? 0) + 1;
+        }
         checksums[cacheKey] = {
           ...(checksums[cacheKey] ?? existing),
           ...diskHash,
@@ -876,8 +905,19 @@ export function verifyItems(
         failOrRepair(
           "checksum mismatch",
           "Checksum mismatch against Humble Bundle API",
+          "checksum",
         );
         return;
+      }
+
+      if (!unchanged) {
+        checksums[cacheKey] = {
+          ...existing,
+          ...diskHash,
+          verifiedSize: stat.size,
+          ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
+        };
+        await maybeFlushChecksums();
       }
 
       if (options?.deep || !hasExpectedHash) {
@@ -891,7 +931,7 @@ export function verifyItems(
             progress,
             `Structural validation failed for ${download.fileName}: ${reason}`,
           );
-          failOrRepair(reason, reason);
+          failOrRepair(reason, reason, "corrupt");
           return;
         }
       }

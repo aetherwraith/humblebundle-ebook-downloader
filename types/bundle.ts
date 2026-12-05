@@ -108,7 +108,7 @@ export interface Download {
 export interface DownloadStruct {
   sha1?: string;
   name?: string;
-  url?: URL;
+  url?: DownloadUrl;
   human_size: string;
   file_size?: number;
   small?: number | string;
@@ -148,7 +148,7 @@ export interface Build {
   dependencies?: string[];
 }
 
-export interface URL {
+export interface DownloadUrl {
   web: string;
   bittorrent?: string;
 }

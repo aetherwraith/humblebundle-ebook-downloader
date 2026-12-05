@@ -24,6 +24,11 @@ export interface Totals {
   doneDownloads: number;
   skippedDownloads?: number;
   extractedArchives?: number;
+  verifyBreakdown?: {
+    missing: number;
+    checksum: number;
+    corrupt: number;
+  };
   failedDownloads?: FailedDownload[];
 }
 
