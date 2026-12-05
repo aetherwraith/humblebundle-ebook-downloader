@@ -1,7 +1,7 @@
 {
   "version": "5",
   "specifiers": {
-    "jsr:@henrygd/queue@^1.2.0": "1.2.0",
+    "jsr:@henrygd/queue@^1.2.1": "1.2.1",
     "jsr:@std/assert@^1.0.19": "1.0.19",
     "jsr:@std/async@^1.5.1": "1.5.1",
     "jsr:@std/cli@^1.0.32": "1.0.32",
@@ -16,8 +16,8 @@
     "jsr:@std/path@^1.1.6": "1.1.6"
   },
   "jsr": {
-    "@henrygd/queue@1.2.0": {
-      "integrity": "3e6c968f9bd56e3e7dfbd9952d0b7173a4ecdb7d4df041b3a0f4dfc896efeede"
+    "@henrygd/queue@1.2.1": {
+      "integrity": "a12ee3252751d013a90f16e5a89ab64abc7d63e353aef3fc6bf7b2210f20e1e0"
     },
     "@std/assert@1.0.19": {
       "integrity": "eaada96ee120cb980bc47e040f82814d786fe8162ecc53c91d8df60b8755991e",
@@ -32,7 +32,11 @@
       ]
     },
     "@std/cli@1.0.32": {
-      "integrity": "188b3a100d6202d64e3f5bd3d799c7fa4f6d77f92cc65eb7f641c1fa0aa92a66"
+      "integrity": "188b3a100d6202d64e3f5bd3d799c7fa4f6d77f92cc65eb7f641c1fa0aa92a66",
+      "dependencies": [
+        "jsr:@std/fmt",
+        "jsr:@std/internal@^1.0.14"
+      ]
     },
     "@std/crypto@1.1.0": {
       "integrity": "b8d6d0a6377a32b213af2661ed7bf1062d94feac0c57def5526a8e74a95c3ec8"
@@ -76,7 +80,7 @@
   },
   "workspace": {
     "dependencies": [
-      "jsr:@henrygd/queue@^1.2.0",
+      "jsr:@henrygd/queue@^1.2.1",
       "jsr:@std/assert@^1.0.19",
       "jsr:@std/async@^1.5.1",
       "jsr:@std/cli@^1.0.32",
