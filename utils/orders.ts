@@ -290,6 +290,19 @@ const EBOOK_EXTENSIONS = new Set([
   ".prc",
 ]);
 
+const EBOOK_STRUCT_FORMATS = [
+  "cbz",
+  "cbr",
+  "cb7",
+  "cbt",
+  "cba",
+  "epub",
+  "pdf",
+  "pdf_hd",
+  "mobi",
+  "prc",
+];
+
 /**
  * Checks whether a DownloadStruct is an actual ebook matching the target format.
  * Prevents non-ebook files (such as `.mp4` videos or `.zip` archives labeled `"Download"`
@@ -318,6 +331,41 @@ function isMatchingEbookStruct(
     }
   }
   return normalizeFormat(struct.name) === format;
+}
+
+/**
+ * Checks whether a struct is an ebook file regardless of the user's format
+ * preferences. Used to recognise ebook downloads that Humble exposes under a
+ * generic `platform: "other"` label instead of `platform: "ebook"`.
+ */
+function isEbookLikeStruct(struct: DownloadStruct): boolean {
+  return EBOOK_STRUCT_FORMATS.some((format) =>
+    isMatchingEbookStruct(struct, format)
+  );
+}
+
+/**
+ * Derives a stable book identity from a subproduct's download URLs so the same
+ * book can be deduplicated even when Humble returns it once as
+ * `platform: "ebook"` and again as `platform: "other"` with a different
+ * machine name. Falls back to the normalized machine name when no URL exists.
+ */
+function getEbookDedupKey(subProduct: SubProduct): string {
+  for (const download of subProduct.downloads) {
+    for (const struct of download.download_struct) {
+      if (!struct.url?.web) continue;
+      try {
+        const url = new URL(struct.url.web, "https://www.humblebundle.com/");
+        const base = stripFileExtension(
+          safeDecodeURIComponent(basename(url.pathname)),
+        ).toLowerCase().replace(/[^a-z0-9]/g, "");
+        if (base) return base;
+      } catch {
+        // Ignore malformed URLs and try the next struct.
+      }
+    }
+  }
+  return subProduct.machine_name.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
 /**
@@ -767,7 +815,16 @@ export function filterEbooks(
 
   return filterMediaByPriority(bundles, options, totals, progress, {
     mediaLabel: "ebooks",
-    isMatchingDownload: (d) => d.platform === Platform.Ebook,
+    // Humble sometimes exposes real books under `platform: "other"` (for
+    // example when a bundle mixes ebook entitlements with download keys).
+    // Treat those as ebooks when they actually contain ebook files.
+    isMatchingDownload: (d) =>
+      d.platform === Platform.Ebook ||
+      (d.platform === Platform.Other &&
+        d.download_struct.some(isEbookLikeStruct)),
+    getDedupKey: getEbookDedupKey,
+    getSourcePriority: (download) =>
+      download.platform === Platform.Ebook ? 0 : 1,
     selectStructs: (structs, dedup) => {
       if (dedup) {
         let bestStruct: DownloadStruct | undefined;
@@ -802,6 +859,9 @@ interface SubproductGroupEntry {
   rank: number;
   score: number;
   date: Date;
+  dedupKey: string;
+  sourceKey: string;
+  sourcePriority: number;
   items: DownloadInfo[];
 }
 
@@ -867,6 +927,19 @@ function buildSelectedDownloadInfos(
 interface MediaFilterConfig {
   mediaLabel: string;
   isMatchingDownload: (download: BundleDownload) => boolean;
+  /**
+   * Optional key used to group duplicate representations of the same item.
+   * Defaults to the subproduct machine name.
+   */
+  getDedupKey?: (subProduct: SubProduct) => string;
+  /**
+   * Optional preference for representations of the same item. Lower values win
+   * when format rank and date are equal (e.g. `platform: "ebook"` over `other`).
+   */
+  getSourcePriority?: (
+    download: BundleDownload,
+    subProduct: SubProduct,
+  ) => number;
   selectStructs: (
     structs: DownloadStruct[],
     dedup?: boolean,
@@ -889,7 +962,10 @@ function filterMediaByPriority(
   config: MediaFilterConfig,
 ): DownloadInfo[] {
   const activeDownloads = new Set<DownloadInfo>();
-  const byMachineName = new Map<string, SubproductGroupEntry>();
+  const byDedupKey = new Map<string, SubproductGroupEntry>();
+  // Machine-name aliases keep the existing cross-bundle duplicate-purchase
+  // dedup working even when URL filenames differ between purchases.
+  const byMachineKey = new Map<string, SubproductGroupEntry>();
   const byFilePath = new Map<string, DownloadInfo>();
   const filters = compileItemFilters(options);
   let matchingBundleCount = 0;
@@ -948,26 +1024,41 @@ function filterMediaByPriority(
         if (items.length === 0) continue;
 
         const { rank, score } = config.rankAndScore(keptStructs);
-        const machineKey = subProduct.machine_name.toLowerCase();
+        const sourceKey = subProduct.machine_name.toLowerCase();
+        const dedupKey = config.getDedupKey?.(subProduct) ?? sourceKey;
+        const sourcePriority = config.getSourcePriority?.(
+          download,
+          subProduct,
+        ) ?? 0;
         const existing = options.dedup
-          ? byMachineName.get(machineKey)
+          ? byMachineKey.get(sourceKey) ?? byDedupKey.get(dedupKey)
           : undefined;
-        const sameBundleSameRank = Boolean(
+        const sameSource = Boolean(
+          existing && existing.sourceKey === sourceKey,
+        );
+        const sameRank = Boolean(existing && rank === existing.rank);
+        const sameDate = Boolean(
+          existing && maxDate.getTime() === existing.date.getTime(),
+        );
+        const mergeWithExisting = Boolean(
           existing &&
+            sameSource &&
             existing.gameKey === bundle.gamekey &&
-            rank === existing.rank,
+            sameRank,
         );
         const shouldUse = !existing ||
-          sameBundleSameRank ||
+          mergeWithExisting ||
           rank < existing.rank ||
-          (rank === existing.rank && maxDate > existing.date) ||
-          (rank === existing.rank &&
-            maxDate.getTime() === existing.date.getTime() &&
+          (sameRank && maxDate > existing.date) ||
+          (sameRank && sameDate &&
+            sourcePriority < existing.sourcePriority) ||
+          (sameRank && sameDate &&
+            sourcePriority === existing.sourcePriority &&
             score > existing.score);
 
         if (!shouldUse) continue;
 
-        if (existing && !sameBundleSameRank) {
+        if (existing && !mergeWithExisting) {
           const hasNonCollidingReplacement = items.some((item) =>
             !byFilePath.has(item.filePath.toLowerCase())
           );
@@ -976,7 +1067,8 @@ function filterMediaByPriority(
             activeDownloads.delete(oldItem);
             byFilePath.delete(oldItem.filePath.toLowerCase());
           }
-          byMachineName.delete(machineKey);
+          byDedupKey.delete(existing.dedupKey);
+          byMachineKey.delete(existing.sourceKey);
         }
 
         const keptItems: DownloadInfo[] = [];
@@ -996,18 +1088,25 @@ function filterMediaByPriority(
         }
 
         if (options.dedup && keptItems.length > 0) {
-          if (sameBundleSameRank && existing) {
+          if (mergeWithExisting && existing) {
             existing.items.push(...keptItems);
             if (maxDate > existing.date) existing.date = maxDate;
             if (score > existing.score) existing.score = score;
+            byDedupKey.set(dedupKey, existing);
+            byMachineKey.set(sourceKey, existing);
           } else {
-            byMachineName.set(machineKey, {
+            const entry: SubproductGroupEntry = {
               gameKey: bundle.gamekey,
               rank,
               score,
               date: maxDate,
+              dedupKey,
+              sourceKey,
+              sourcePriority,
               items: keptItems,
-            });
+            };
+            byDedupKey.set(dedupKey, entry);
+            byMachineKey.set(sourceKey, entry);
           }
         }
       }
