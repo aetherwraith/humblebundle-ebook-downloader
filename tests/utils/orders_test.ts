@@ -341,6 +341,151 @@ Deno.test("filterEbooks - checks format priority", () => {
   assertEquals(result[0].fileName, "book1.pdf");
 });
 
+Deno.test("filterEbooks - includes platform:other ebook downloads and dedups ebook copies", () => {
+  const bundles = [
+    createMockBundle("Mixed Bundle", [
+      // Humble sometimes returns the same book under both `other` and `ebook`.
+      // Put the `other` copy first so the ebook copy has to replace it.
+      {
+        machineName: "publisher_booka_pdf_0123456789ab",
+        humanName: "booka",
+        downloads: [
+          {
+            platform: Platform.Other,
+            structs: [{
+              name: "PDF",
+              url: {
+                web: "http://example.com/publisher/booka.pdf",
+                bittorrent: "",
+              },
+            }],
+          },
+          {
+            platform: Platform.Other,
+            structs: [{
+              name: "EPUB",
+              url: {
+                web: "http://example.com/publisher/booka.epub",
+                bittorrent: "",
+              },
+            }],
+          },
+        ],
+      },
+      {
+        machineName: "booka",
+        humanName: "Book A",
+        downloads: [{
+          platform: Platform.Ebook,
+          structs: [
+            {
+              name: "EPUB",
+              url: { web: "http://example.com/booka.epub", bittorrent: "" },
+            },
+            {
+              name: "PDF",
+              url: { web: "http://example.com/booka.pdf", bittorrent: "" },
+            },
+            {
+              name: "MOBI",
+              url: { web: "http://example.com/booka.mobi", bittorrent: "" },
+            },
+          ],
+        }],
+      },
+      // A book that only exists under `platform: "other"`.
+      {
+        machineName: "publisher_bookb_epub_ba9876543210",
+        humanName: "bookb",
+        downloads: [
+          {
+            platform: Platform.Other,
+            structs: [{
+              name: "EPUB",
+              url: {
+                web: "http://example.com/publisher/bookb.epub",
+                bittorrent: "",
+              },
+            }],
+          },
+          {
+            platform: Platform.Other,
+            structs: [{
+              name: "PDF",
+              url: {
+                web: "http://example.com/publisher/bookb.pdf",
+                bittorrent: "",
+              },
+            }],
+          },
+        ],
+      },
+    ]),
+  ];
+
+  const baseOptions = {
+    platform: [Platform.Ebook],
+    downloadFolder: "/tmp",
+    bundleFolders: true,
+    productFolders: true,
+    humanFileNames: true,
+    dedup: true,
+  } as Options;
+
+  const totals = { preFilteredDownloads: 0, filteredDownloads: 0 } as Totals;
+
+  const pdfResult = filterEbooks(
+    bundles,
+    { ...baseOptions, format: ["pdf", "epub"] } as Options,
+    totals,
+    mockProgress,
+  );
+  assertEquals(pdfResult.length, 2);
+  assertEquals(
+    pdfResult.map((r) => r.fileName).sort(),
+    ["Book A.pdf", "bookb.pdf"],
+  );
+
+  const epubResult = filterEbooks(
+    bundles,
+    { ...baseOptions, format: ["epub"] } as Options,
+    totals,
+    mockProgress,
+  );
+  assertEquals(epubResult.length, 2);
+  assertEquals(
+    epubResult.map((r) => r.fileName).sort(),
+    ["Book A.epub", "bookb.epub"],
+  );
+});
+
+Deno.test("filterEbooks - ignores non-ebook downloads on platform:other", () => {
+  const bundles = [
+    createMockBundle("Extras Bundle", [{
+      machineName: "extras",
+      humanName: "Extras",
+      downloads: [{
+        platform: Platform.Other,
+        structs: [{
+          name: "ZIP",
+          url: { web: "http://example.com/extras.zip", bittorrent: "" },
+        }],
+      }],
+    }]),
+  ];
+
+  const options = {
+    platform: [Platform.Ebook],
+    format: ["pdf", "epub"],
+    downloadFolder: "/tmp",
+    dedup: true,
+  } as Options;
+  const totals = { preFilteredDownloads: 0, filteredDownloads: 0 } as Totals;
+
+  const result = filterEbooks(bundles, options, totals, mockProgress);
+  assertEquals(result.length, 0);
+});
+
 Deno.test("createDownloadInfo - humanFileNames distinguishes pdf and pdf_hd so they do not collide", () => {
   const bundles = [
     createMockBundle("ComicBundle", [
