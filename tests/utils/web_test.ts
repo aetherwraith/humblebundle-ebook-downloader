@@ -66,13 +66,19 @@ Deno.test("refreshDownloadUrl - throws when download cannot be matched", async (
     videoQuality: ["best"],
   };
 
-  // refreshDownloadUrl tries to fetch bundle details from Humble Bundle with dummy token, which fails
-  await assertRejects(
-    async () => {
-      await refreshDownloadUrl(download, options);
-    },
-    Error,
-  );
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = () =>
+    Promise.resolve(new Response("Not Found", { status: 404 }));
+  try {
+    await assertRejects(
+      async () => {
+        await refreshDownloadUrl(download, options);
+      },
+      Error,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 
 Deno.test("parseCookieInput & normalizeBundleKey - supports Netscape cookies.txt, Ory cookies, and /home/library URLs", () => {
@@ -315,4 +321,18 @@ Deno.test("fetchBundleDetails - requests RSC Flight stream (RSC: 1) and parses t
     ac.abort();
     await server.finished;
   }
+});
+
+Deno.test("resolveFlightRefs - unescapes $$ prefixes, decodes $D dates, and guards cycles", () => {
+  const rows = new Map<string, unknown>([
+    ["1", {
+      title: "$$100 Startup",
+      date: "$D2026-01-15T00:00:00Z",
+      self: "$1",
+    }],
+  ]);
+  const resolved = resolveFlightRefs("$1", rows) as Record<string, unknown>;
+  assertEquals(resolved.title, "$100 Startup");
+  assertEquals(resolved.date, "2026-01-15T00:00:00Z");
+  assertEquals(resolved.self, undefined);
 });

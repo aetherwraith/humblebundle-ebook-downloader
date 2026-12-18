@@ -11,10 +11,11 @@ import {
 } from "./utils/checksums.ts";
 import {
   cacheFileName,
+  COMMAND_SCHEMA,
   COMMANDS,
+  EXIT_CODES,
   logFileName,
   parseOptions,
-  retryOptions,
 } from "./utils/constants.ts";
 import {
   cleanupActivePartFilesSync,
@@ -22,6 +23,7 @@ import {
   createChecksumFlusher,
   downloadItems,
   getActivePartFiles,
+  runShellHook,
   verifyItems,
   waitForChecksumFlushes,
   waitForExtractions,
@@ -32,22 +34,25 @@ import {
   deleteEmptyFolders,
   exportCatalog,
   generateAudioPlaylists,
-  isChecksumCacheDirty,
-  loadChecksumCache,
   printBundlesList,
   printLibraryStats,
   printRunSummary,
   printUnclaimedReport,
   pruneTrash,
-  readJsonFile,
   walkExistingFiles,
   writeExternalLinkSidecars,
+} from "./utils/fileUtils.ts";
+import {
+  isChecksumCacheDirty,
+  loadChecksumCache,
+  readJsonFile,
   writeJsonFile,
   writeJsonFileSync,
-} from "./utils/fileUtils.ts";
+} from "./utils/fsStore.ts";
 import {
   checkOptions,
   generateShellCompletion,
+  getDetectedCookieExpiry,
   handleUnknownCliArg,
 } from "./utils/options.ts";
 import {
@@ -64,56 +69,15 @@ import {
   sendCompletionWebhook,
   setDefaultHttpTimeoutSeconds,
 } from "./utils/web.ts";
-import { DownloadInfo, Options, Totals } from "./types/general.ts";
+import {
+  DownloadInfo,
+  FailedDownload,
+  Options,
+  Totals,
+} from "./types/general.ts";
 import { Bundle, Checksums } from "./types/bundle.ts";
 import { Trove } from "./types/trove.ts";
 import { filterTroves } from "./utils/troves.ts";
-
-interface CommandBehavior {
-  readOnly?: boolean;
-  cleanupOnly?: boolean;
-  skipChecksumSave?: boolean;
-  skipChecksumLoad?: boolean;
-  printsJsonDirectly?: boolean;
-}
-
-const COMMAND_BEHAVIOR: Record<string, CommandBehavior> = {
-  [COMMANDS.stats]: {
-    readOnly: true,
-    skipChecksumSave: true,
-    printsJsonDirectly: true,
-  },
-  [COMMANDS.list]: {
-    readOnly: true,
-    skipChecksumSave: true,
-    printsJsonDirectly: true,
-  },
-  [COMMANDS.bundles]: {
-    readOnly: true,
-    skipChecksumSave: true,
-    printsJsonDirectly: true,
-  },
-  [COMMANDS.unclaimed]: {
-    readOnly: true,
-    skipChecksumSave: true,
-    skipChecksumLoad: true,
-    printsJsonDirectly: true,
-  },
-  [COMMANDS.export]: { readOnly: true, skipChecksumSave: true },
-  [COMMANDS.checksums]: { readOnly: true },
-  [COMMANDS.verify]: { readOnly: true },
-  [COMMANDS.repair]: { readOnly: true },
-  [COMMANDS.cleanup]: { cleanupOnly: true },
-  [COMMANDS.cleanupAudio]: { cleanupOnly: true },
-  [COMMANDS.cleanupEbooks]: { cleanupOnly: true },
-  [COMMANDS.cleanupTrash]: {
-    readOnly: true,
-    skipChecksumSave: true,
-    skipChecksumLoad: true,
-  },
-  [COMMANDS.cleanupTrove]: { cleanupOnly: true },
-  [COMMANDS.cleanupVideos]: { cleanupOnly: true },
-};
 
 async function main(): Promise<void> {
   // Parse and check options
@@ -133,13 +97,22 @@ async function main(): Promise<void> {
         // Ignore if --allow-env is not granted
       }
     }
+    if (
+      detectedShell &&
+      !["bash", "zsh", "fish"].includes(detectedShell.toLowerCase())
+    ) {
+      console.error(
+        `Unsupported shell "${detectedShell}". Supported shells: bash, zsh, fish`,
+      );
+      Deno.exit(EXIT_CODES.CLI_ERROR);
+    }
     Deno.stdout.writeSync(
       new TextEncoder().encode(generateShellCompletion(detectedShell)),
     );
-    Deno.exit(0);
+    Deno.exit(EXIT_CODES.OK);
   }
 
-  const behavior = COMMAND_BEHAVIOR[command] ?? {};
+  const behavior = COMMAND_SCHEMA[command] ?? { description: "" };
 
   // Initialize the queues (respect low --parallel values like --parallel 1)
   const queues = {
@@ -149,16 +122,25 @@ async function main(): Promise<void> {
   };
 
   setDefaultHttpTimeoutSeconds(options.httpTimeout);
-  if (options.retries !== undefined) {
-    retryOptions.maxAttempts = options.retries;
-  }
+
+  const cookieExpiry = getDetectedCookieExpiry();
+  const authExpiresAt = cookieExpiry?.earliestAuthExpiresAt ??
+    cookieExpiry?.earliestExpiresAt;
+  const expiresSoon = Boolean(
+    authExpiresAt && authExpiresAt.getTime() - Date.now() < 48 * 3600_000,
+  );
 
   if (options.checkAuth) {
     const status = options.authToken
       ? await checkAuthStatus(options)
       : { authenticated: false, reason: "No authentication token found" };
+    const enrichedStatus = {
+      ...status,
+      ...(authExpiresAt ? { expiresAt: authExpiresAt.toISOString() } : {}),
+      ...(expiresSoon ? { expiresSoon: true } : {}),
+    };
     if (options.json) {
-      console.log(JSON.stringify(status, null, 2));
+      console.log(JSON.stringify(enrichedStatus, null, 2));
     } else {
       console.log(
         status.authenticated
@@ -167,8 +149,27 @@ async function main(): Promise<void> {
             status.reason ?? "invalid or expired session"
           }`,
       );
+      if (authExpiresAt) {
+        const hrsLeft = Math.max(
+          0,
+          Math.round((authExpiresAt.getTime() - Date.now()) / 3600_000),
+        );
+        console.log(
+          `Cookie expires: ${authExpiresAt.toISOString()} (~${hrsLeft}h remaining)`,
+        );
+      }
     }
-    Deno.exit(status.authenticated ? 0 : 1);
+    Deno.exit(status.authenticated ? EXIT_CODES.OK : EXIT_CODES.AUTH_ERROR);
+  }
+
+  if (expiresSoon && authExpiresAt && !options.json) {
+    const hrsLeft = Math.max(
+      0,
+      Math.round((authExpiresAt.getTime() - Date.now()) / 3600_000),
+    );
+    console.warn(
+      `Warning: Humble Bundle session cookie expires in ~${hrsLeft}h (${authExpiresAt.toISOString()}). Export fresh cookies soon.`,
+    );
   }
 
   const totals: Totals = {
@@ -357,18 +358,23 @@ async function main(): Promise<void> {
       );
     }
   } else {
+    let printedDiffJson = false;
     if (command === COMMANDS.trove || command === COMMANDS.cleanupTrove) {
-      const previousTroves = !options.dryRun || options.diff
+      const rawPrevTroves = !options.dryRun || options.diff
         ? await readJsonFile<Trove[]>(options.downloadFolder, "troves.json")
         : undefined;
+      const previousTroves = Array.isArray(rawPrevTroves) ? rawPrevTroves : [];
       const troves = await getAllTroves(options);
-      if (options.diff && Array.isArray(previousTroves)) {
+      totals.bundles = troves.length;
+
+      const currSet = new Set(troves.map((t) => t.machine_name));
+      const retired = previousTroves.filter(
+        (t) => !currSet.has(t.machine_name),
+      );
+
+      if (options.diff) {
         const prevSet = new Set(previousTroves.map((t) => t.machine_name));
-        const currSet = new Set(troves.map((t) => t.machine_name));
         const added = troves.filter((t) => !prevSet.has(t.machine_name));
-        const retired = previousTroves.filter(
-          (t) => !currSet.has(t.machine_name),
-        );
         if (options.json) {
           console.log(
             JSON.stringify(
@@ -380,6 +386,7 @@ async function main(): Promise<void> {
               2,
             ),
           );
+          printedDiffJson = true;
         } else {
           progress.log(
             `Trove diff: +${added.length} new, -${retired.length} retired`,
@@ -388,32 +395,30 @@ async function main(): Promise<void> {
           for (const t of retired) progress.log(`  - ${t["human-name"]}`);
         }
       }
-      if (!options.dryRun) {
-        if (Array.isArray(previousTroves) && previousTroves.length > 0) {
-          const activeNames = new Set(troves.map((t) => t.machine_name));
-          const retired = previousTroves.filter(
-            (t) => !activeNames.has(t.machine_name),
+      if (
+        !options.dryRun &&
+        command === COMMANDS.trove &&
+        troves.length > 0
+      ) {
+        if (retired.length > 0) {
+          const existingArchive = await readJsonFile<Trove[]>(
+            options.downloadFolder,
+            "troves.archive.json",
           );
-          if (retired.length > 0) {
-            const existingArchive = await readJsonFile<Trove[]>(
-              options.downloadFolder,
-              "troves.archive.json",
-            );
-            const archiveMap = new Map<string, Trove>();
-            if (Array.isArray(existingArchive)) {
-              for (const item of existingArchive) {
-                archiveMap.set(item.machine_name, item);
-              }
-            }
-            for (const item of retired) {
+          const archiveMap = new Map<string, Trove>();
+          if (Array.isArray(existingArchive)) {
+            for (const item of existingArchive) {
               archiveMap.set(item.machine_name, item);
             }
-            await writeJsonFile(
-              options.downloadFolder,
-              "troves.archive.json",
-              Array.from(archiveMap.values()),
-            );
           }
+          for (const item of retired) {
+            archiveMap.set(item.machine_name, item);
+          }
+          await writeJsonFile(
+            options.downloadFolder,
+            "troves.archive.json",
+            Array.from(archiveMap.values()),
+          );
         }
         await writeJsonFile(options.downloadFolder, "troves.json", troves);
       }
@@ -461,7 +466,34 @@ async function main(): Promise<void> {
             options,
             progress,
           );
+          if (options.json) {
+            printedDiffJson = true;
+          }
         }
+      }
+    }
+
+    // Optional `--retry-failed`: restrict download/verify set to previously failed items in `failed.json`
+    if (options.retryFailed) {
+      const rawFailed = await readJsonFile<FailedDownload[]>(
+        options.downloadFolder,
+        "failed.json",
+      );
+      if (Array.isArray(rawFailed) && rawFailed.length > 0) {
+        const failedKeys = new Set(
+          rawFailed.map((f) => `${f.bundle}::${f.fileName}`.toLowerCase()),
+        );
+        filteredBundles = filteredBundles.filter((d) =>
+          failedKeys.has(`${d.bundle}::${d.fileName}`.toLowerCase())
+        );
+        totals.filteredDownloads = filteredBundles.length;
+        progress.log(
+          `Retrying ${filteredBundles.length} previously failed item(s) from failed.json`,
+        );
+      } else {
+        filteredBundles = [];
+        totals.filteredDownloads = 0;
+        progress.log("No failed items recorded in failed.json");
       }
     }
 
@@ -472,26 +504,32 @@ async function main(): Promise<void> {
       );
     } else if (command === COMMANDS.stats || command === COMMANDS.list) {
       progress.stop();
-      await printLibraryStats(
-        filteredBundles,
-        checksums,
-        options.downloadFolder,
-        totals.bundles,
-        Boolean(options.json),
-      );
+      if (!printedDiffJson) {
+        await printLibraryStats(
+          filteredBundles,
+          checksums,
+          options.downloadFolder,
+          totals.bundles,
+          Boolean(options.json),
+        );
+      }
     } else if (command === COMMANDS.bundles) {
       progress.stop();
-      await printBundlesList(
-        allBundles,
-        filteredBundles,
-        checksums,
-        options.downloadFolder,
-        Boolean(options.json),
-        options,
-      );
+      if (!printedDiffJson) {
+        await printBundlesList(
+          allBundles,
+          filteredBundles,
+          checksums,
+          options.downloadFolder,
+          Boolean(options.json),
+          options,
+        );
+      }
     } else if (command === COMMANDS.unclaimed) {
       progress.stop();
-      printUnclaimedReport(allBundles, Boolean(options.json), options);
+      if (!printedDiffJson) {
+        printUnclaimedReport(allBundles, Boolean(options.json), options);
+      }
     } else if (command === COMMANDS.verify || command === COMMANDS.repair) {
       verifyItems(
         filteredBundles,
@@ -588,17 +626,58 @@ async function main(): Promise<void> {
   }
 
   if (
+    !options.dryRun &&
+    (!behavior.readOnly ||
+      command === COMMANDS.verify ||
+      command === COMMANDS.repair)
+  ) {
+    if ((totals.failedDownloads?.length ?? 0) > 0) {
+      await writeJsonFile(
+        options.downloadFolder,
+        "failed.json",
+        totals.failedDownloads,
+      ).catch(() => {});
+    } else if (options.retryFailed) {
+      await Deno.remove(resolve(options.downloadFolder, "failed.json")).catch(
+        () => {},
+      );
+    }
+  }
+
+  if (
     options.webhook &&
     !options.dryRun &&
     (!behavior.readOnly || command === COMMANDS.repair)
   ) {
-    await sendCompletionWebhook(options.webhook, command, totals, progress);
+    await sendCompletionWebhook(
+      options.webhook,
+      command,
+      totals,
+      progress,
+      options.webhookHeader,
+    );
+  }
+
+  if (
+    options.postSync &&
+    !options.dryRun &&
+    (!behavior.readOnly || command === COMMANDS.repair)
+  ) {
+    await runShellHook(
+      options.postSync,
+      {
+        folder: resolve(options.downloadFolder),
+        downloaded: String(totals.doneDownloads),
+        failed: String(totals.failedDownloads?.length ?? 0),
+        command,
+      },
+      progress,
+    );
   }
 
   const alreadyPrintedJson = Boolean(
     options.json &&
-      (behavior.printsJsonDirectly ||
-        (command === COMMANDS.trove && options.diff)),
+      (behavior.printsJsonDirectly || options.diff),
   );
 
   if (!alreadyPrintedJson) {
@@ -606,10 +685,15 @@ async function main(): Promise<void> {
   }
 
   if ((totals.failedDownloads?.length ?? 0) > 0) {
-    Deno.exit(1);
+    Deno.exit(EXIT_CODES.PARTIAL_FAILURE);
   }
 }
 
 if (import.meta.main) {
-  await main();
+  main().catch((err) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(msg);
+    const isAuthError = /anonymous|expired|auth|cookie|session/i.test(msg);
+    Deno.exit(isAuthError ? EXIT_CODES.AUTH_ERROR : EXIT_CODES.PARTIAL_FAILURE);
+  });
 }

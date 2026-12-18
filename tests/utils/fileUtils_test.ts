@@ -11,10 +11,12 @@ import {
   getExtractedDirPath,
   isChecksumCacheDirty,
   isExtractableArchive,
+  isUnmigratedLegacyBundle,
   loadChecksumCache,
   pruneTrash,
   readJsonFile,
   walkExistingFiles,
+  writeComicInfoSidecar,
   writeExternalLinkSidecars,
   writeJsonFile,
   writeJsonFileSync,
@@ -820,5 +822,53 @@ Deno.test("clean - preserves catalog.csv and .m3u8 playlists when --playlists is
     assertEquals(await exists(catalogPath), true);
     assertEquals(await exists(m3u8Path), true);
     assertEquals(totals.removedFiles, 0);
+  });
+});
+
+Deno.test("isUnmigratedLegacyBundle - treats Choice group/<uuid> as migrated", () => {
+  assertEquals(
+    isUnmigratedLegacyBundle({
+      gamekey: "group/11111111-2222-3333-4444-555555555555",
+    } as Bundle),
+    false,
+  );
+  assertEquals(
+    isUnmigratedLegacyBundle({ gamekey: "legacykey1234" } as Bundle),
+    true,
+  );
+});
+
+Deno.test("writeComicInfoSidecar - generates ComicInfo.xml for .cbz and skips .pdf", async () => {
+  await withTempDir(async (dir) => {
+    await writeComicInfoSidecar({
+      name: "Saga Vol. 3",
+      bundle: "Image Comics Bundle",
+      publisher: "Image Comics",
+      gameKey: "gk_comic",
+      machineName: "saga_v3",
+      fileName: "Saga Vol. 3.cbz",
+      downloadPath: dir,
+      filePath: join(dir, "Saga Vol. 3.cbz"),
+      url: new URL("https://example.com/saga_v3.cbz"),
+      structName: "CBZ",
+      date: new Date("2025-06-15T00:00:00Z"),
+    } as DownloadInfo);
+
+    const xmlPath = join(dir, "Saga Vol. 3.xml");
+    assertEquals(await exists(xmlPath), true);
+    const xml = await Deno.readTextFile(xmlPath);
+    assert(xml.includes("<Title>Saga Vol. 3</Title>"));
+    assert(xml.includes("<Number>3</Number>"));
+    assert(xml.includes("<Series>Image Comics Bundle</Series>"));
+  });
+});
+
+Deno.test("pruneTrash - cleans stale .part files even when .trash/ does not exist", async () => {
+  await withTempDir(async (dir) => {
+    const stalePart = join(dir, "orphan.pdf.part");
+    await Deno.writeTextFile(stalePart, "partial");
+    const removed = await pruneTrash(dir, undefined, false);
+    assertEquals(removed, 1);
+    assertEquals(await exists(stalePart), false);
   });
 });

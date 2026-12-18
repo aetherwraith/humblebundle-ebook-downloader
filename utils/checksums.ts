@@ -2,10 +2,12 @@ import { crypto } from "@std/crypto";
 import { encodeHex } from "@std/encoding/hex";
 import { yellow } from "@std/fmt/colors";
 import { relative, resolve } from "@std/path";
-import { getExtractedDirPath, isExtractableArchive } from "./fileUtils.ts";
+import { getExtractedDirPath, isExtractableArchive } from "./archives.ts";
+import { getRawChecksumCache } from "./fsStore.ts";
 import { stripFileExtension } from "./generic.ts";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
 import { StreamProgress } from "./streamProgress.ts";
+import { hasZipEntry } from "./zipReader.ts";
 
 import { DownloadInfo, Totals } from "../types/general.ts";
 import { Checksums } from "../types/bundle.ts";
@@ -220,9 +222,23 @@ export async function checkSignatureMatch(
   };
 
   // If this file already had a recorded API hash mismatch and the file on disk
-  // still matches that cached entry's hash and size (if recorded), skip re-downloading.
+  // still matches that cached entry's hash and size (if recorded), AND the API
+  // expected hash has not been updated since the mismatch was recorded, skip re-downloading.
+  const expectedApiFingerprint = `${
+    download.sha1?.trim().toLowerCase() ?? ""
+  }|${download.md5?.trim().toLowerCase() ?? ""}`;
+  const apiHashUnchanged = !previousEntry?.failedApiHash ||
+    previousEntry.failedApiHash === expectedApiFingerprint;
+  const apiSizeUnchanged = !download.file_size ||
+    download.file_size <= 0 ||
+    download.file_size === stat.size;
   let rehashedFromDisk: Checksums | undefined;
-  if (previousEntry?.hashErrors && previousEntry.hashErrors > 0) {
+  if (
+    previousEntry?.hashErrors &&
+    previousEntry.hashErrors > 0 &&
+    apiHashUnchanged &&
+    apiSizeUnchanged
+  ) {
     const fileMtime = stat.mtime?.getTime();
     // Zero-read fast path: if size and mtime match the previously verified download on disk
     if (
@@ -277,6 +293,7 @@ export async function checkSignatureMatch(
 
   const errorCount = (previousEntry?.hashErrors ?? 0) + 1;
   diskHash.hashErrors = errorCount;
+  diskHash.failedApiHash = expectedApiFingerprint;
   diskHash.verifiedSize = stat.size;
   if (stat.mtime) {
     diskHash.verifiedMtime = stat.mtime.getTime();
@@ -399,7 +416,7 @@ export function buildChecksumHashIndex(
   checksums: Record<string, Checksums>,
 ): Map<string, Set<string>> {
   const index = new Map<string, Set<string>>();
-  for (const [key, entry] of Object.entries(checksums)) {
+  for (const [key, entry] of Object.entries(getRawChecksumCache(checksums))) {
     addChecksumToHashIndex(index, key, entry);
   }
   return index;
@@ -417,6 +434,7 @@ export const COVER_EXTENSIONS = [
 export const SIDECAR_EXTENSIONS = [
   ".opf",
   ".nfo",
+  ".xml",
   ...COVER_EXTENSIONS,
 ];
 
@@ -555,14 +573,14 @@ async function applyExistingCandidate(
     targetPath.toLowerCase(),
     hashIndex,
     mode === "relocate" ? activeTargetPaths : undefined,
-    mode === "hardlink",
+    true,
   );
   if (!candidate) return false;
 
   const { key, cachedHash, candidatePath, stat } = candidate;
   const claimKey = candidatePath.toLowerCase();
+  if (activeCandidateClaims.has(claimKey)) return false;
   if (mode === "relocate") {
-    if (activeCandidateClaims.has(claimKey)) return false;
     activeCandidateClaims.add(claimKey);
   }
 
@@ -941,25 +959,20 @@ export async function validateFileStructure(
         }
       }
       if (deepArchiveCheck && !isEmptyArchive) {
-        const zipResult = await testArchiveIntegrity("unzip", [
-          "-tq",
-          filePath,
-        ]);
-        if (!zipResult.valid) return zipResult;
         if (lower.endsWith(".epub")) {
-          const containerResult = await testArchiveIntegrity("unzip", [
-            "-l",
+          const hasContainer = await hasZipEntry(
             filePath,
             "META-INF/container.xml",
-          ]);
-          if (!containerResult.valid) {
+            true,
+          );
+          if (hasContainer === false) {
             return {
               valid: false,
               reason: "EPUB missing META-INF/container.xml",
             };
           }
         }
-        return { valid: true };
+        return await testArchiveIntegrity("unzip", ["-tq", filePath]);
       }
       return { valid: true };
     }

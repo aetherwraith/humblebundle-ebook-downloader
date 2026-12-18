@@ -1,5 +1,5 @@
 import { dirname, resolve } from "@std/path";
-import { formatFileSize, formatTime } from "./formatNumbers.ts";
+import { formatBytes, formatTime } from "./formatNumbers.ts";
 import { stripAnsi } from "./generic.ts";
 
 /**
@@ -89,6 +89,7 @@ export class MultiBarWrapper {
         ? resolve(config.logFilePath)
         : undefined;
       this.logDirEnsured = false;
+      this.logFlushCount = 0;
     }
   }
 
@@ -146,6 +147,11 @@ export class MultiBarWrapper {
         this.logFlushTimer = undefined;
         this.flushLogs();
       }, 150);
+      try {
+        Deno.unrefTimer(this.logFlushTimer as unknown as number);
+      } catch {
+        // Ignore if unrefTimer unavailable
+      }
     }
   }
 
@@ -245,6 +251,11 @@ export class MultiBarWrapper {
           this.renderTimeout = undefined;
           this.render();
         }, Math.max(1, 100 - elapsed));
+        try {
+          Deno.unrefTimer(this.renderTimeout as unknown as number);
+        } catch {
+          // Ignore if unrefTimer unavailable
+        }
       }
       return;
     }
@@ -407,7 +418,9 @@ export class SingleBarWrapper {
 
     // Format Times
     const elapsedStr = formatTime(rawElapsed);
-    const etaStr = (this.value > 0) ? formatTime(etaSeconds) : "--:--";
+    const etaStr = (this.value > 0 && this.total > 0)
+      ? formatTime(etaSeconds)
+      : "--:--";
 
     const pct = this.total > 0 ? this.value / this.total : 0;
     const percent = Math.min(Math.max(pct * 100, 0), 100).toFixed(2).padStart(
@@ -418,18 +431,12 @@ export class SingleBarWrapper {
     const type = this.payload.type || "number";
     let stats = "";
     if (type === "bytes") {
-      const formattedCompleted = formatFileSize(this.value.toString(), {}, "");
+      const formattedCompleted = formatBytes(this.value);
       const speed = elapsedSeconds > 0
-        ? `${
-          formatFileSize(
-            Math.round(this.value / elapsedSeconds).toString(),
-            {},
-            "",
-          )
-        }/s`
+        ? `${formatBytes(this.value / elapsedSeconds)}/s`
         : "0 B/s";
       if (this.total > 0) {
-        const formattedTotal = formatFileSize(this.total.toString(), {}, "");
+        const formattedTotal = formatBytes(this.total);
         stats = `${formattedCompleted}/${formattedTotal} (${speed})`;
       } else {
         stats = `${formattedCompleted} (${speed})`;

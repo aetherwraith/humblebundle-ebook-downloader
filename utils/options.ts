@@ -1,7 +1,15 @@
 import { cyan, green, red, yellow } from "@std/fmt/colors";
 import { exists } from "@std/fs/exists";
 import { basename, dirname, resolve } from "@std/path";
-import { parseCookieInput, parseDateOption, parseSize } from "./generic.ts";
+import {
+  CookieExpiryInfo,
+  normalizeAudioFormat,
+  normalizeVideoQuality,
+  parseCookieExpiry,
+  parseCookieInput,
+  parseDateOption,
+  parseSize,
+} from "./generic.ts";
 import {
   argAlias,
   argBooleans,
@@ -9,8 +17,11 @@ import {
   argDescriptions,
   argNoSave,
   argRequired,
+  COMMAND_ALIASES,
   COMMAND_DESCRIPTIONS,
+  COMMAND_SCHEMA,
   COMMANDS,
+  EXIT_CODES,
   INVALID_COMMAND_ERROR,
   MISSING_AUTH_TOKEN_ERROR,
   MISSING_DOWNLOAD_FOLDER_ERROR,
@@ -21,7 +32,7 @@ import {
   SUPPORTED_VIDEO_QUALITIES,
   version,
 } from "./constants.ts";
-import { readJsonFile, writeJsonFile } from "./fileUtils.ts";
+import { readJsonFile, writeJsonFile } from "./fsStore.ts";
 
 import { Options } from "../types/general.ts";
 import { Platform } from "../types/bundle.ts";
@@ -85,9 +96,17 @@ function buildExplicitFlagSet(args: string[]): Set<string> {
         // Attached short flag value such as `-d/tmp/out` or `-fepub`
         set.add(firstShort);
       } else {
-        // Split bundled short boolean flags such as `-nu` -> `-n`, `-u`
-        for (const ch of flag.slice(1)) {
-          set.add(`-${ch}`);
+        // Split bundled short flags such as `-nu` -> `-n`, `-u` or `-nd /tmp` -> `-n`, `-d`
+        const chars = flag.slice(1);
+        for (let k = 0; k < chars.length; k++) {
+          const shortFlag = `-${chars[k]}`;
+          set.add(shortFlag);
+          if (VALUE_TAKING_FLAGS.has(shortFlag)) {
+            if (k === chars.length - 1 && eqIdx === -1) {
+              i++;
+            }
+            break;
+          }
         }
       }
     }
@@ -95,18 +114,36 @@ function buildExplicitFlagSet(args: string[]): Set<string> {
   return set;
 }
 
-const KNOWN_CLI_FLAGS: string[] = (() => {
-  const flags: string[] = [];
+const KNOWN_CLI_FLAG_SET: ReadonlySet<string> = (() => {
+  const flags = new Set<string>();
   for (const [key, schema] of Object.entries(OPTION_SCHEMA)) {
-    flags.push(`--${toKebabCase(key)}`);
+    const kebab = toKebabCase(key);
+    flags.add(`--${key}`);
+    flags.add(`--${kebab}`);
     if (schema.type === "boolean") {
-      flags.push(`--no-${toKebabCase(key)}`);
+      flags.add(`--no-${key}`);
+      flags.add(`--no-${kebab}`);
     }
     for (const a of getAliasList(key)) {
-      flags.push(a.length === 1 ? `-${a}` : `--${a}`);
+      flags.add(a.length === 1 ? `-${a}` : `--${a}`);
     }
   }
   return flags;
+})();
+
+const SUGGESTABLE_CLI_FLAGS: string[] = (() => {
+  const flags = new Set<string>();
+  for (const [key, schema] of Object.entries(OPTION_SCHEMA)) {
+    const kebab = toKebabCase(key);
+    flags.add(`--${kebab}`);
+    if (schema.type === "boolean") {
+      flags.add(`--no-${kebab}`);
+    }
+    for (const a of getAliasList(key)) {
+      flags.add(a.length === 1 ? `-${a}` : `--${a}`);
+    }
+  }
+  return [...flags];
 })();
 
 function levenshtein(a: string, b: string): number {
@@ -131,9 +168,23 @@ export function findClosestCliFlag(arg: string): string | undefined {
   const flag = arg.split("=")[0];
   let best: string | undefined;
   let bestDist = Infinity;
-  for (const candidate of KNOWN_CLI_FLAGS) {
+  for (const candidate of SUGGESTABLE_CLI_FLAGS) {
     if (flag.startsWith("--") !== candidate.startsWith("--")) continue;
     const d = levenshtein(flag, candidate);
+    if (d < bestDist) {
+      bestDist = d;
+      best = candidate;
+    }
+  }
+  return bestDist <= 3 ? best : undefined;
+}
+
+export function findClosestCommand(cmd: string): string | undefined {
+  const lower = cmd.toLowerCase();
+  let best: string | undefined;
+  let bestDist = Infinity;
+  for (const candidate of Object.values(COMMANDS)) {
+    const d = levenshtein(lower, candidate);
     if (d < bestDist) {
       bestDist = d;
       best = candidate;
@@ -146,23 +197,21 @@ export function handleUnknownCliArg(arg: string): boolean {
   if (!arg.startsWith("-") || arg === "-" || arg === "--") {
     return true;
   }
+  const flag = arg.split("=")[0];
+  if (KNOWN_CLI_FLAG_SET.has(flag)) {
+    return true;
+  }
   const suggestion = findClosestCliFlag(arg);
   const hint = suggestion ? ` Did you mean "${suggestion}"?` : "";
   optionError(`Unknown option: ${arg}.${hint}`);
   return false;
 }
 
-const READ_ONLY_COMMANDS = new Set<string>([
-  COMMANDS.stats,
-  COMMANDS.list,
-  COMMANDS.bundles,
-  COMMANDS.unclaimed,
-  COMMANDS.export,
-  COMMANDS.verify,
-  COMMANDS.repair,
-  COMMANDS.checksums,
-  COMMANDS.cleanupTrash,
-]);
+let detectedCookieExpiry: CookieExpiryInfo | undefined;
+
+export function getDetectedCookieExpiry(): CookieExpiryInfo | undefined {
+  return detectedCookieExpiry;
+}
 
 function kebabToCamelCase(key: string): string {
   return key.replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
@@ -177,13 +226,44 @@ export function applyConfigAndEnv(
   options: Options,
   args: string[],
   env: Record<string, string | undefined>,
-  configObj: Partial<Options> = {},
+  configObj: Partial<Options> & {
+    profiles?: Record<string, Partial<Options>>;
+  } = {},
+  passedFlags?: ReadonlySet<string>,
 ): Set<string> {
-  const passedFlags = buildExplicitFlagSet(args);
+  const explicitFlags = passedFlags ?? buildExplicitFlagSet(args);
   const configuredKeys = new Set<string>();
 
-  // 1. Apply .humblerc.json values if not explicitly set on CLI
-  for (const [rawKey, value] of Object.entries(configObj)) {
+  // Resolve optional named profile (`--profile <name>` or `HUMBLE_PROFILE`)
+  const profileName = options.profile?.trim() || env.HUMBLE_PROFILE?.trim();
+  let effectiveConfig: Record<string, unknown> = { ...configObj };
+  if (profileName) {
+    const profilesMap = configObj.profiles;
+    if (
+      !profilesMap ||
+      typeof profilesMap !== "object" ||
+      !Object.hasOwn(profilesMap, profileName)
+    ) {
+      const available = profilesMap && typeof profilesMap === "object"
+        ? Object.keys(profilesMap).join(", ")
+        : "none";
+      optionError(
+        `Config profile "${profileName}" not found (available: ${available})`,
+      );
+    } else {
+      effectiveConfig = { ...effectiveConfig, ...profilesMap[profileName] };
+    }
+  }
+
+  // 1. Apply .humblerc.json (and selected profile) values if not explicitly set on CLI
+  for (const [rawKey, value] of Object.entries(effectiveConfig)) {
+    if (rawKey === "profiles") continue;
+    if (rawKey === "command" && typeof value === "string") {
+      if (!options._ || options._.length === 0) {
+        options._ = [value];
+      }
+      continue;
+    }
     const key = rawKey.includes("-") ? kebabToCamelCase(rawKey) : rawKey;
     const schema = OPTION_SCHEMA[key];
     if (!schema && !options.json) {
@@ -193,7 +273,9 @@ export function applyConfigAndEnv(
         ),
       );
     }
-    if (value !== undefined && !isOptionExplicitlySet(key, args, passedFlags)) {
+    if (
+      value !== undefined && !isOptionExplicitlySet(key, args, explicitFlags)
+    ) {
       if (schema?.type === "string[]" && typeof value === "string") {
         options[key] = value.split(",").map((s) => s.trim()).filter(Boolean);
       } else {
@@ -209,7 +291,7 @@ export function applyConfigAndEnv(
       `HUMBLE_${toKebabCase(optKey).replaceAll("-", "_").toUpperCase()}`;
     const rawVal = env[envKey]?.trim();
     if (rawVal === undefined || rawVal === "") continue;
-    if (isOptionExplicitlySet(optKey, args, passedFlags)) continue;
+    if (isOptionExplicitlySet(optKey, args, explicitFlags)) continue;
 
     if (schema.type === "string") {
       options[optKey] = rawVal;
@@ -290,10 +372,18 @@ export async function checkOptions(options: Options): Promise<void> {
     rcConfig = await readJsonFile<Partial<Options>>(".", ".humblerc.json");
   } else {
     try {
-      const xdgHome = Deno.env.get("XDG_CONFIG_HOME") ||
-        (Deno.env.get("HOME") ? resolve(Deno.env.get("HOME")!, ".config") : "");
-      if (xdgHome) {
-        const globalCfgDir = resolve(xdgHome, "humblebundle-ebook-downloader");
+      const configBase = Deno.env.get("XDG_CONFIG_HOME") ||
+        Deno.env.get("APPDATA") ||
+        (Deno.env.get("HOME")
+          ? resolve(Deno.env.get("HOME")!, ".config")
+          : Deno.env.get("USERPROFILE")
+          ? resolve(Deno.env.get("USERPROFILE")!, ".config")
+          : "");
+      if (configBase) {
+        const globalCfgDir = resolve(
+          configBase,
+          "humblebundle-ebook-downloader",
+        );
         if (await exists(resolve(globalCfgDir, "config.json"))) {
           rcConfig = await readJsonFile<Partial<Options>>(
             globalCfgDir,
@@ -311,11 +401,13 @@ export async function checkOptions(options: Options): Promise<void> {
   } catch {
     // Ignore if --allow-env is not granted
   }
+  const passedFlags = buildExplicitFlagSet(Deno.args);
   const configuredKeys = applyConfigAndEnv(
     options,
     Deno.args,
     envObj,
     rcConfig,
+    passedFlags,
   );
 
   if (options.extractClean) {
@@ -323,6 +415,25 @@ export async function checkOptions(options: Options): Promise<void> {
   }
   if (options.forceUpdate) {
     options.update = true;
+  }
+
+  detectedCookieExpiry = undefined;
+
+  // If authToken is a path to a file containing cookies/tokens, read and parse it BEFORE validation
+  if (
+    options.authToken && options.authToken.length < 1024 &&
+    !options.authToken.includes(";")
+  ) {
+    try {
+      const candidatePath = resolve(options.authToken);
+      if (await exists(candidatePath)) {
+        const cookieContent = await Deno.readTextFile(candidatePath);
+        detectedCookieExpiry = parseCookieExpiry(cookieContent);
+        options.authToken = parseCookieInput(cookieContent);
+      }
+    } catch {
+      // Not a valid file path; treat as inline cookie/token string
+    }
   }
 
   // Auto-detect authentication cookie file if token is not provided
@@ -334,6 +445,7 @@ export async function checkOptions(options: Options): Promise<void> {
     for (const candidate of cookieCandidates) {
       if (await exists(candidate)) {
         const cookieContent = await Deno.readTextFile(candidate);
+        detectedCookieExpiry = parseCookieExpiry(cookieContent);
         options.authToken = parseCookieInput(cookieContent);
         if (options.authToken) break;
       }
@@ -341,22 +453,6 @@ export async function checkOptions(options: Options): Promise<void> {
   }
 
   validateInitialOptions(options);
-
-  // If authToken is a path to a file containing cookies/tokens, read and parse it
-  if (
-    options.authToken && options.authToken.length < 1024 &&
-    !options.authToken.includes(";")
-  ) {
-    try {
-      const candidatePath = resolve(options.authToken);
-      if (await exists(candidatePath)) {
-        const cookieContent = await Deno.readTextFile(candidatePath);
-        options.authToken = parseCookieInput(cookieContent);
-      }
-    } catch {
-      // Not a valid file path; treat as inline cookie/token string
-    }
-  }
 
   const savedOptions: Partial<Options> = options.downloadFolder
     ? await readJsonFile<Partial<Options>>(
@@ -370,19 +466,36 @@ export async function checkOptions(options: Options): Promise<void> {
     savedOptions as Options,
     optionsToSave,
     configuredKeys,
+    passedFlags,
   );
 
   if (options.showConfig) {
-    const redacted = {
-      ...options,
-      authToken: options.authToken ? "[REDACTED]" : "",
+    const canonical: Record<string, unknown> = {
+      command: options.command,
     };
+    for (const key of Object.keys(OPTION_SCHEMA)) {
+      if (key === "help") continue;
+      if (key === "authToken") {
+        canonical[key] = options.authToken ? "[REDACTED]" : "";
+      } else if (
+        key === "webhookHeader" && Array.isArray(options.webhookHeader)
+      ) {
+        canonical[key] = options.webhookHeader.map((h) => {
+          const idx = h.indexOf(":");
+          return idx > 0
+            ? `${h.slice(0, idx).trim()}: [REDACTED]`
+            : "[REDACTED]";
+        });
+      } else if (options[key] !== undefined) {
+        canonical[key] = options[key];
+      }
+    }
     if (options.json) {
-      console.log(JSON.stringify(redacted, null, 2));
+      console.log(JSON.stringify(canonical, null, 2));
     } else {
       console.log(`\n${cyan("=== Effective Configuration ===")}`);
-      for (const [k, v] of Object.entries(redacted)) {
-        if (k === "_" || v === undefined) continue;
+      for (const [k, v] of Object.entries(canonical)) {
+        if (v === undefined) continue;
         console.log(`  ${k.padEnd(20)}: ${JSON.stringify(v)}`);
       }
       console.log("");
@@ -393,12 +506,13 @@ export async function checkOptions(options: Options): Promise<void> {
   const hasSavedDiff = Object.keys(optionsToSave).some(
     (k) => !isOptionValueEqual(savedOptions[k], optionsToSave[k]),
   );
+  const cmdSchema = COMMAND_SCHEMA[options.command ?? ""];
   if (
     options.downloadFolder &&
     !options.checkAuth &&
     hasSavedDiff &&
     !options.dryRun &&
-    !READ_ONLY_COMMANDS.has(options.command ?? "")
+    !cmdSchema?.readOnly
   ) {
     await writeJsonFile(options.downloadFolder, optionsFileName, optionsToSave);
   }
@@ -410,24 +524,13 @@ export async function checkOptions(options: Options): Promise<void> {
  */
 export function validateInitialOptions(options: Options): void {
   const argsList = options._ ?? [];
-  const rawCommandArg = argsList.length === 0
+  const rawToken = argsList.length === 0
     ? COMMANDS.ebooks
-    : argsList[0]?.toString().toLowerCase().replaceAll("-", "");
-  const commandArg = rawCommandArg === "video"
-    ? COMMANDS.videos
-    : rawCommandArg === "ebook"
-    ? COMMANDS.ebooks
-    : rawCommandArg === "audios"
-    ? COMMANDS.audio
-    : rawCommandArg === "bundle"
-    ? COMMANDS.bundles
-    : rawCommandArg === "troves"
-    ? COMMANDS.trove
-    : rawCommandArg === "stat"
-    ? COMMANDS.stats
-    : rawCommandArg === "cleanvideo" || rawCommandArg === "cleanupvideo"
-    ? COMMANDS.cleanupVideos
-    : rawCommandArg;
+    : argsList[0]?.toString().toLowerCase();
+  const normalizedToken = rawToken?.replaceAll("-", "") ?? "";
+  const commandArg = COMMAND_ALIASES[rawToken ?? ""] ??
+    COMMAND_ALIASES[normalizedToken] ??
+    normalizedToken;
 
   if (commandArg === COMMANDS.completions) {
     if (argsList.length > 2) {
@@ -438,6 +541,7 @@ export function validateInitialOptions(options: Options): void {
     return;
   }
 
+  const cmdSchema = COMMAND_SCHEMA[commandArg];
   let hasCachedCatalog = false;
   if (options.downloadFolder && !options.update) {
     const cacheFile = commandArg === COMMANDS.trove ||
@@ -453,27 +557,17 @@ export function validateInitialOptions(options: Options): void {
   }
   const canRunWithoutToken = Boolean(options.showConfig) ||
     Boolean(options.checkAuth) ||
-    commandArg === COMMANDS.checksums ||
-    commandArg === COMMANDS.cleanupTrash ||
-    (hasCachedCatalog &&
-      (commandArg === COMMANDS.verify ||
-        commandArg === COMMANDS.bundles ||
-        commandArg === COMMANDS.unclaimed ||
-        commandArg === COMMANDS.stats ||
-        commandArg === COMMANDS.list ||
-        commandArg === COMMANDS.export ||
-        commandArg === COMMANDS.cleanup ||
-        commandArg === COMMANDS.cleanupAudio ||
-        commandArg === COMMANDS.cleanupEbooks ||
-        commandArg === COMMANDS.cleanupTrove ||
-        commandArg === COMMANDS.cleanupVideos));
+    Boolean(cmdSchema?.allowWithoutTokenAlways) ||
+    (hasCachedCatalog && Boolean(cmdSchema?.allowWithoutTokenWithCache));
 
-  if (
-    argsList.length > 1 ||
-    !commandArg ||
-    !(Object.values(COMMANDS) as string[]).includes(commandArg)
-  ) {
-    optionError(INVALID_COMMAND_ERROR);
+  if (argsList.length > 1 || !commandArg || !cmdSchema) {
+    const suggestion = rawToken ? findClosestCommand(rawToken) : undefined;
+    const hint = suggestion ? ` Did you mean "${suggestion}"?` : "";
+    optionError(
+      rawToken && argsList.length === 1
+        ? `Unknown command "${rawToken}".${hint}`
+        : INVALID_COMMAND_ERROR,
+    );
   } else if (
     !options.downloadFolder &&
     !options.checkAuth &&
@@ -500,6 +594,28 @@ export function initializeOptionsToSave(): Partial<Options> {
   return saved;
 }
 
+function splitCommaValues(values?: string[]): string[] {
+  return (values ?? [])
+    .flatMap((v) => String(v).split(","))
+    .map((v) => v.trim())
+    .filter(Boolean);
+}
+
+function validateNumericOption(
+  val: unknown,
+  flagName: string,
+  minValue: number,
+  exclusive = false,
+): void {
+  if (
+    typeof val !== "number" ||
+    !Number.isFinite(val) ||
+    (exclusive ? val <= minValue : val < minValue)
+  ) {
+    optionError(`Invalid ${flagName} value: "${val}"`);
+  }
+}
+
 /**
  * Validates option values against supported constraints and handles saved differences.
  */
@@ -508,50 +624,54 @@ function processOptions(
   savedOptions: Options,
   optionsToSave: Partial<Options>,
   configuredKeys?: ReadonlySet<string>,
+  existingPassedFlags?: ReadonlySet<string>,
 ): void {
-  const passedFlags = buildExplicitFlagSet(Deno.args);
+  const passedFlags = existingPassedFlags ?? buildExplicitFlagSet(Deno.args);
 
-  if (
-    typeof options.parallel !== "number" ||
-    !Number.isFinite(options.parallel) ||
-    options.parallel <= 0
-  ) {
-    optionError(`Invalid --parallel value: "${options.parallel}"`);
+  validateNumericOption(options.parallel, "--parallel", 0, true);
+  if (options.trashMaxAge !== undefined) {
+    validateNumericOption(options.trashMaxAge, "--trash-max-age", 0);
   }
-  if (
-    options.trashMaxAge !== undefined &&
-    (typeof options.trashMaxAge !== "number" ||
-      !Number.isFinite(options.trashMaxAge) ||
-      options.trashMaxAge < 0)
-  ) {
-    optionError(`Invalid --trash-max-age value: "${options.trashMaxAge}"`);
+  if (options.httpTimeout !== undefined) {
+    validateNumericOption(options.httpTimeout, "--http-timeout", 0);
   }
-  if (
-    options.httpTimeout !== undefined &&
-    (typeof options.httpTimeout !== "number" ||
-      !Number.isFinite(options.httpTimeout) ||
-      options.httpTimeout < 0)
-  ) {
-    optionError(`Invalid --http-timeout value: "${options.httpTimeout}"`);
+  if (options.stallTimeout !== undefined) {
+    validateNumericOption(options.stallTimeout, "--stall-timeout", 0);
   }
-  if (
-    options.retries !== undefined &&
-    (typeof options.retries !== "number" ||
-      !Number.isFinite(options.retries) ||
-      options.retries < 1)
-  ) {
-    optionError(`Invalid --retries value: "${options.retries}"`);
+  if (options.retries !== undefined) {
+    validateNumericOption(options.retries, "--retries", 1);
   }
-  if (
-    options.limit !== undefined &&
-    (typeof options.limit !== "number" ||
-      !Number.isFinite(options.limit) ||
-      options.limit <= 0)
-  ) {
-    optionError(`Invalid --limit value: "${options.limit}"`);
+  if (options.limit !== undefined) {
+    validateNumericOption(options.limit, "--limit", 0, true);
   }
   if (options.maxBytes && parseSize(options.maxBytes) === undefined) {
     optionError(`Invalid --max-bytes value: "${options.maxBytes}"`);
+  }
+  if (options.rateLimit && parseSize(options.rateLimit) === undefined) {
+    optionError(`Invalid --rate-limit value: "${options.rateLimit}"`);
+  }
+  if (options.webhook) {
+    try {
+      const parsedWebhook = new URL(options.webhook);
+      if (
+        parsedWebhook.protocol !== "http:" &&
+        parsedWebhook.protocol !== "https:"
+      ) {
+        optionError(`Invalid --webhook URL: "${options.webhook}"`);
+      }
+    } catch {
+      optionError(`Invalid --webhook URL: "${options.webhook}"`);
+    }
+  }
+  if (options.webhookHeader && options.webhookHeader.length > 0) {
+    for (const h of options.webhookHeader) {
+      const colonIdx = h.indexOf(":");
+      if (colonIdx <= 0 || !h.slice(0, colonIdx).trim()) {
+        optionError(
+          `Invalid --webhook-header value: "${h}" (expected "Name: Value")`,
+        );
+      }
+    }
   }
   if (options.sort !== undefined) {
     options.sort = options.sort.toLowerCase() as Options["sort"];
@@ -579,56 +699,29 @@ function processOptions(
     optionError(`Invalid --before date: "${options.before}"`);
   }
 
-  for (const key of Object.keys(argDescriptions)) {
-    switch (key) {
-      case "format":
-        options[key] = (options[key] as string[]).map((f) => f.toLowerCase());
-        checkArrayOption(options[key] as string[], SUPPORTED_FORMATS);
-        break;
-      case "audioFormat":
-        options[key] = ((options[key] as string[] | undefined) ?? []).map((f) =>
-          f.toLowerCase()
-        );
-        checkArrayOption(options[key] as string[], SUPPORTED_AUDIO_FORMATS);
-        break;
-      case "videoQuality":
-        options[key] = ((options[key] as string[] | undefined) ?? []).map((q) =>
-          q.toLowerCase()
-        );
-        checkArrayOption(
-          options[key] as string[],
-          SUPPORTED_VIDEO_QUALITIES,
-        );
-        break;
-      case "platform":
-        options[key] = ((options[key] as string[] | undefined) ?? []).map((p) =>
-          p.toLowerCase()
-        );
-        if (
-          options.command === COMMANDS.trove ||
-          options.command === COMMANDS.cleanupTrove
-        ) {
-          const trovePlatforms = Object.values(TrovePlatform) as string[];
-          const hasOnlyValidTrovePlatforms = (options[key] as string[])
-            .every((p) => trovePlatforms.includes(p));
-          if (
-            !isOptionExplicitlySet("platform", Deno.args, passedFlags) &&
-            (!configuredKeys?.has("platform") || !hasOnlyValidTrovePlatforms)
-          ) {
-            options.platform = Object.values(TrovePlatform);
-          }
-          checkArrayOption(
-            options[key] as string[],
-            trovePlatforms,
-          );
-          // Do not overwrite Trove platforms with saved bundle platforms (e.g. ["ebook"])
-          continue;
-        } else {
-          checkArrayOption(options[key] as string[], Object.values(Platform));
-        }
-        break;
+  for (const key of Object.keys(OPTION_SCHEMA)) {
+    const isTroveCmd = options.command === COMMANDS.trove ||
+      options.command === COMMANDS.cleanupTrove;
+    // Normalize current CLI/env values before diffing against options.json
+    if (key === "format") {
+      options.format = splitCommaValues(options.format).map((f) =>
+        f.toLowerCase()
+      );
+    } else if (key === "audioFormat") {
+      options.audioFormat = splitCommaValues(options.audioFormat).map((f) =>
+        normalizeAudioFormat(f)
+      );
+    } else if (key === "videoQuality") {
+      options.videoQuality = splitCommaValues(options.videoQuality).map((q) =>
+        normalizeVideoQuality(q)
+      );
+    } else if (key === "platform") {
+      options.platform = splitCommaValues(options.platform).map((p) =>
+        p.toLowerCase()
+      );
     }
-    if (!argNoSave.includes(key)) {
+
+    if (!OPTION_SCHEMA[key].noSave && !(key === "platform" && isTroveCmd)) {
       handleOptionDifferences(
         key,
         options,
@@ -637,6 +730,52 @@ function processOptions(
         passedFlags,
         configuredKeys,
       );
+    }
+
+    switch (key) {
+      case "format":
+        options.format = splitCommaValues(options.format).map((f) =>
+          f.toLowerCase()
+        );
+        checkArrayOption(options.format, SUPPORTED_FORMATS);
+        break;
+      case "audioFormat":
+        options.audioFormat = splitCommaValues(options.audioFormat).map((f) =>
+          normalizeAudioFormat(f)
+        );
+        checkArrayOption(options.audioFormat, SUPPORTED_AUDIO_FORMATS);
+        break;
+      case "videoQuality":
+        options.videoQuality = splitCommaValues(options.videoQuality).map((q) =>
+          normalizeVideoQuality(q)
+        );
+        checkArrayOption(options.videoQuality, SUPPORTED_VIDEO_QUALITIES);
+        break;
+      case "platform":
+        options.platform = splitCommaValues(options.platform).map((p) =>
+          p.toLowerCase()
+        );
+        if (isTroveCmd) {
+          const trovePlatforms = Object.values(TrovePlatform) as string[];
+          const hasOnlyValidTrovePlatforms = options.platform.every((p) =>
+            trovePlatforms.includes(p)
+          );
+          if (
+            !isOptionExplicitlySet("platform", Deno.args, passedFlags) &&
+            (!configuredKeys?.has("platform") || !hasOnlyValidTrovePlatforms)
+          ) {
+            options.platform = Object.values(TrovePlatform);
+          }
+          checkArrayOption(options.platform, trovePlatforms);
+        } else {
+          checkArrayOption(options.platform, Object.values(Platform));
+        }
+        break;
+    }
+    if (!OPTION_SCHEMA[key].noSave && !(key === "platform" && isTroveCmd)) {
+      if (options[key] !== undefined) {
+        optionsToSave[key] = options[key];
+      }
     }
   }
 }
@@ -711,12 +850,6 @@ function handleOptionDifferences(
         const normalized = restored.map((v) => String(v).toLowerCase());
         options[key] = normalized;
         optionsToSave[key] = normalized;
-      } else if (key === "sort" && typeof restored === "string") {
-        const normSort = restored.toLowerCase();
-        if (normSort === "size" || normSort === "date" || normSort === "name") {
-          options[key] = normSort;
-          optionsToSave[key] = normSort;
-        }
       } else if (
         key === "parallel" &&
         (typeof restored !== "number" ||
@@ -771,7 +904,7 @@ function promptOptionChange(
 function optionError(message: string): void {
   console.error(red(`Error: ${message}`));
   usage();
-  Deno.exit(1);
+  Deno.exit(EXIT_CODES.CLI_ERROR);
 }
 
 /**
@@ -879,11 +1012,17 @@ export function generateShellCompletion(
       const short = getShortAlias(key);
       const shortPart = short ? ` -s ${short}` : "";
       const valWords = valueCompletions[key];
-      const valPart = valWords ? ` -xa "${valWords}"` : "";
+      const valPart = valWords
+        ? ` -xa "${valWords}"`
+        : key === "downloadFolder"
+        ? ` -xa "(__fish_complete_directories)"`
+        : key === "logFile" || key === "config" || key === "authToken"
+        ? " -rF"
+        : "";
       lines.push(
         `complete -c ${programName}${shortPart} -l ${kebab}${valPart} -d '${desc}'`,
       );
-      if (argBooleans.includes(key)) {
+      if (OPTION_SCHEMA[key]?.type === "boolean") {
         lines.push(
           `complete -c ${programName} -l no-${kebab} -d 'Disable ${kebab}'`,
         );
@@ -896,12 +1035,13 @@ export function generateShellCompletion(
     const cmdEntries = commands
       .map((c) => `'${c}:${(COMMAND_DESCRIPTIONS[c] ?? "").replace(/'/g, "")}'`)
       .join(" ");
-    const flagEntries: string[] = ["'(-h --help)'{-h,--help}'[Show help]'"];
+    const flagEntries: string[] = [];
     for (const [key, rawDesc] of Object.entries(argDescriptions)) {
       const kebab = toKebabCase(key);
       const desc = rawDesc.split(".")[0].replace(/['[\]]/g, "");
       const short = getShortAlias(key);
       const valWords = valueCompletions[key];
+      const repeatable = OPTION_SCHEMA[key]?.type === "string[]" ? "*" : "";
       const action = valWords
         ? `:value:(${valWords})`
         : key === "downloadFolder"
@@ -910,13 +1050,14 @@ export function generateShellCompletion(
         ? ":file:_files"
         : "";
       if (short) {
+        const prefix = repeatable ? "*" : `'(-${short} --${kebab})'`;
         flagEntries.push(
-          `'(-${short} --${kebab})'{-${short},--${kebab}}'[${desc}]${action}'`,
+          `${prefix}{-${short},--${kebab}}'[${desc}]${action}'`,
         );
       } else {
-        flagEntries.push(`'--${kebab}[${desc}]${action}'`);
+        flagEntries.push(`'${repeatable}--${kebab}[${desc}]${action}'`);
       }
-      if (argBooleans.includes(key)) {
+      if (OPTION_SCHEMA[key]?.type === "boolean" && key !== "help") {
         flagEntries.push(`'--no-${kebab}[Disable ${kebab}]'`);
       }
     }
@@ -946,7 +1087,10 @@ ${fnName}() {
       return 0
       ;;
     -f|--format)
+      local IFS=$'\\n'
+      set -f
       COMPREPLY=( $(compgen -W "${valueCompletions.format}" -- "\${cur}") )
+      set +f
       return 0
       ;;
     -a|--audio-format)

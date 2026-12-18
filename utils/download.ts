@@ -5,6 +5,11 @@ import { cyan } from "@std/fmt/colors";
 import { resolve } from "@std/path/resolve";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
 import {
+  extractArchiveDetailed,
+  getExtractedDirPath,
+  isExtractableArchive,
+} from "./archives.ts";
+import {
   addChecksumToHashIndex,
   buildChecksumHashIndex,
   checkSignatureMatch,
@@ -18,18 +23,23 @@ import {
   tryRelocateExistingFile,
   validateFileStructure,
 } from "./checksums.ts";
-import { cacheFileName, retryOptions } from "./constants.ts";
+import {
+  cacheFileName,
+  createRetryOptions,
+  retryOptions,
+} from "./constants.ts";
 import {
   downloadCoverArt,
-  ensureDirCached,
-  extractArchive,
-  getExtractedDirPath,
-  isChecksumCacheDirty,
-  isExtractableArchive,
-  writeJsonFile,
+  writeComicInfoSidecar,
   writeNfoSidecar,
   writeOpfSidecar,
 } from "./fileUtils.ts";
+import { formatBytes } from "./formatNumbers.ts";
+import {
+  ensureDirCached,
+  isChecksumCacheDirty,
+  writeJsonFile,
+} from "./fsStore.ts";
 import { parseSize } from "./generic.ts";
 import { globalBandwidthLimiter, StreamProgress } from "./streamProgress.ts";
 
@@ -86,6 +96,53 @@ export async function waitForChecksumFlushes(): Promise<void> {
   }
 }
 
+function shellQuote(val: string): string {
+  if (Deno.build.os === "windows") {
+    return `"${val.replaceAll('"', '""')}"`;
+  }
+  return `'${val.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * Executes a user-configured shell hook (`--on-download` or `--post-sync`),
+ * substituting template tokens with safely quoted values and exposing `HB_*` env vars.
+ */
+export async function runShellHook(
+  template: string,
+  vars: Record<string, string>,
+  progress?: MultiBarWrapper,
+): Promise<boolean> {
+  const rendered = template.replace(
+    /\{([a-zA-Z0-9_]+)\}/g,
+    (match, key) => Object.hasOwn(vars, key) ? shellQuote(vars[key]) : match,
+  );
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(vars)) {
+    env[`HB_${k.toUpperCase()}`] = v;
+  }
+  try {
+    const isWin = Deno.build.os === "windows";
+    const { success, code } = await new Deno.Command(isWin ? "cmd" : "sh", {
+      args: isWin ? ["/c", rendered] : ["-c", rendered],
+      env,
+      stdout: "null",
+      stderr: "null",
+    }).output();
+    if (!success) {
+      progressDebug(progress, `Hook exited with code ${code}: ${rendered}`);
+    }
+    return success;
+  } catch (err) {
+    progressDebug(
+      progress,
+      `Hook execution failed: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+    return false;
+  }
+}
+
 async function extractAndMaybeClean(
   filePath: string,
   overwrite: boolean,
@@ -93,16 +150,18 @@ async function extractAndMaybeClean(
   options?: Options,
   totals?: Totals,
 ): Promise<void> {
-  const extracted = await extractArchive(filePath, overwrite, progress).catch(
-    () => false,
-  );
-  if (extracted) {
+  const result = await extractArchiveDetailed(filePath, overwrite, progress)
+    .catch(() => "failed" as const);
+  if (result === "extracted") {
     if (totals) {
       totals.extractedArchives = (totals.extractedArchives ?? 0) + 1;
     }
-    if (options?.extractClean) {
-      await Deno.remove(filePath).catch(() => {});
-    }
+  }
+  if (
+    (result === "extracted" || result === "already_exists") &&
+    options?.extractClean
+  ) {
+    await Deno.remove(filePath).catch(() => {});
   }
 }
 
@@ -140,17 +199,24 @@ export async function doDownload(
   signal?: AbortSignal,
   options?: Options,
   totals?: Totals,
+  onBytesTransferred?: (bytes: number) => void,
 ): Promise<void> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
   // Sign Vault/Bundle URLs lazily right before downloading
   if (download.webFilename && options) {
     download.url = download.entitlementId
-      ? await refreshDownloadUrl(download, options)
+      ? await refreshDownloadUrl(download, options, false, signal)
       : await getTroveURL(
         download.machineName,
         download.webFilename,
         options,
         download.subProductId,
       );
+  }
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
   }
 
   const filePath = resolve(download.filePath);
@@ -180,12 +246,18 @@ export async function doDownload(
       }
     }
 
+    const stallController = new AbortController();
+    const effectiveSignal = signal
+      ? AbortSignal.any([signal, stallController.signal])
+      : stallController.signal;
+    const stallTimeoutMs = (options?.stallTimeout ?? 60) * 1000;
+
     const fetchWithRange = (url: URL, offset: number) => {
       const headers = new Headers();
       if (offset > 0) {
         headers.set("Range", `bytes=${offset}-`);
       }
-      return fetch(url, { signal, headers });
+      return fetch(url, { signal: effectiveSignal, headers });
     };
 
     let alreadyCompletePart = false;
@@ -234,6 +306,9 @@ export async function doDownload(
             progress,
             `URL expired for ${download.fileName}, refreshing...`,
           );
+          if (signal?.aborted) {
+            throw signal.reason ?? new DOMException("Aborted", "AbortError");
+          }
           download.url = download.webFilename && !download.entitlementId
             ? await getTroveURL(
               download.machineName,
@@ -242,11 +317,23 @@ export async function doDownload(
               download.subProductId,
               true,
             )
-            : await refreshDownloadUrl(download, options, true);
+            : await refreshDownloadUrl(download, options, true, signal);
           const refreshed = await handle416(
             await fetchWithRange(download.url, offset),
             download.url,
           );
+          if (alreadyCompletePart) {
+            return refreshed;
+          }
+          if (refreshed.status === 429 || refreshed.status === 503) {
+            const waitMs =
+              parseRetryAfterMs(refreshed.headers.get("retry-after")) ?? 2000;
+            await refreshed.body?.cancel().catch(() => {});
+            await delay(waitMs, { signal });
+            throw new Error(
+              `HTTP ${refreshed.status}: ${refreshed.statusText}`,
+            );
+          }
           if (!refreshed.ok) {
             await refreshed.body?.cancel().catch(() => {});
             throw new Error(
@@ -340,7 +427,19 @@ export async function doDownload(
           isPartial ? "Resuming" : "Downloading",
           cyan,
           globalBandwidthLimiter,
-          signal,
+          effectiveSignal,
+          {
+            onBytes: onBytesTransferred,
+            stallTimeoutMs,
+            onStall: () =>
+              stallController.abort(
+                new Error(
+                  `Download stalled for ${
+                    options?.stallTimeout ?? 60
+                  }s: ${download.fileName}`,
+                ),
+              ),
+          },
         ),
       );
 
@@ -358,16 +457,28 @@ export async function doDownload(
         }
       } else {
         const [writeStream, checksumStream] = downloadStream.tee();
-        const [streamHash] = await Promise.all([
-          computeFileHash(checksumStream, hashOptions),
-          writeStream.pipeTo(fileStream),
-        ]);
-        hash = streamHash;
+        try {
+          const [streamHash] = await Promise.all([
+            computeFileHash(checksumStream, hashOptions),
+            writeStream.pipeTo(fileStream),
+          ]);
+          hash = streamHash;
+        } catch (streamErr) {
+          await writeStream.cancel().catch(() => {});
+          await checksumStream.cancel().catch(() => {});
+          throw streamErr;
+        }
       }
     }
 
     const stat = await Deno.stat(partPath);
-    if (expectedTotalSize > 0 && stat.size !== expectedTotalSize) {
+    const hasContentEncoding = !alreadyCompletePart &&
+      Boolean(req.headers.get("content-encoding"));
+    if (
+      expectedTotalSize > 0 &&
+      !hasContentEncoding &&
+      stat.size !== expectedTotalSize
+    ) {
       throw new Error(
         `Incomplete download for ${download.fileName}: received ${stat.size} of ${expectedTotalSize} bytes`,
       );
@@ -389,6 +500,9 @@ export async function doDownload(
     if ((download.sha1 || download.md5) && !isHashVerified(download, hash)) {
       const errorCount = previousErrors + 1;
       hash.hashErrors = errorCount;
+      hash.failedApiHash = `${download.sha1?.trim().toLowerCase() ?? ""}|${
+        download.md5?.trim().toLowerCase() ?? ""
+      }`;
       if (totals) {
         totals.hashErrors = (totals.hashErrors ?? 0) + 1;
       }
@@ -413,6 +527,9 @@ export async function doDownload(
     }
 
     await Deno.rename(partPath, filePath);
+    if (totals) {
+      totals.downloadedBytes = (totals.downloadedBytes ?? 0) + stat.size;
+    }
     if (options?.preserveMtime && !isNaN(download.date.getTime())) {
       await Deno.utime(filePath, download.date, download.date).catch(() => {});
       hash.verifiedMtime = download.date.getTime();
@@ -421,6 +538,19 @@ export async function doDownload(
     }
     checksums[cacheKey] = hash;
     await applyPostDownloadSidecars(download, true, options, signal);
+    if (options?.onDownload && !options?.dryRun) {
+      await runShellHook(
+        options.onDownload,
+        {
+          file: filePath,
+          dir: download.downloadPath,
+          bundle: download.bundle,
+          product: download.name,
+          format: download.structName,
+        },
+        progress,
+      );
+    }
     if (options?.extract) {
       const extPromise = extractionQueue.add(() =>
         extractAndMaybeClean(filePath, true, progress, options, totals)
@@ -452,18 +582,24 @@ async function applyPostDownloadSidecars(
   options?: Options,
   signal?: AbortSignal,
 ): Promise<void> {
-  const tasks: Promise<unknown>[] = [];
+  // Run cover art first so `.opf` / `.nfo` can discover embedded/extracted covers on first run
   if (options?.covers) {
-    tasks.push(downloadCoverArt(download, overwrite, signal).catch(() => {}));
+    await downloadCoverArt(download, overwrite, signal).catch(() => {});
   }
+  const metadataTasks: Promise<unknown>[] = [];
   if (options?.opf) {
-    tasks.push(writeOpfSidecar(download, overwrite).catch(() => {}));
+    metadataTasks.push(writeOpfSidecar(download, overwrite).catch(() => {}));
   }
   if (options?.nfo) {
-    tasks.push(writeNfoSidecar(download, overwrite).catch(() => {}));
+    metadataTasks.push(writeNfoSidecar(download, overwrite).catch(() => {}));
   }
-  if (tasks.length > 0) {
-    await Promise.all(tasks);
+  if (options?.comicInfo) {
+    metadataTasks.push(
+      writeComicInfoSidecar(download, overwrite).catch(() => {}),
+    );
+  }
+  if (metadataTasks.length > 0) {
+    await Promise.all(metadataTasks);
   }
 }
 
@@ -515,6 +651,9 @@ interface EnqueueDownloadParams {
   options?: Options;
   actionLabel?: string;
   onSuccess?: () => Promise<void> | void;
+  onStart?: () => void;
+  onFinish?: () => void;
+  onBytesTransferred?: (bytes: number) => void;
 }
 
 function enqueueDownloadWithRetry({
@@ -528,21 +667,33 @@ function enqueueDownloadWithRetry({
   options,
   actionLabel = "download",
   onSuccess,
+  onStart,
+  onFinish,
+  onBytesTransferred,
 }: EnqueueDownloadParams): void {
+  const effectiveRetry = createRetryOptions(
+    options?.retries ?? retryOptions.maxAttempts,
+  );
   queues.downloads.add(async () => {
     if (signal?.aborted) return;
+    onStart?.();
 
     try {
       await retry(
-        async () =>
-          await doDownload(
+        async () => {
+          if (signal?.aborted) {
+            throw signal.reason ?? new DOMException("Aborted", "AbortError");
+          }
+          return await doDownload(
             download,
             progress,
             checksums,
             signal,
             options,
             totals,
+            onBytesTransferred,
           ).catch((err) => {
+            if (signal?.aborted) throw err;
             progressDebug(
               progress,
               `Error ${actionLabel}ing `,
@@ -554,19 +705,31 @@ function enqueueDownloadWithRetry({
               progressDebug(progress, "Error cause :", err.cause);
             }
             throw err;
-          }),
-        retryOptions,
+          });
+        },
+        {
+          ...effectiveRetry,
+          ...(signal
+            ? {
+              maxAttempts: signal.aborted ? 1 : effectiveRetry.maxAttempts,
+            }
+            : {}),
+        },
       );
       totals.doneDownloads++;
       if (onSuccess) await onSuccess();
     } catch (err) {
+      if (signal?.aborted) return;
       const errorMsg = err instanceof Error ? err.message : String(err);
       progress.log(
-        `Failed to ${actionLabel} ${download.fileName} after ${retryOptions.maxAttempts} attempts: ${errorMsg}`,
+        `Failed to ${actionLabel} ${download.fileName} after ${effectiveRetry.maxAttempts} attempts: ${errorMsg}`,
       );
       recordFailedDownload(totals, download, errorMsg);
     } finally {
-      progressBar.increment();
+      onFinish?.();
+      if (!signal?.aborted) {
+        progressBar.increment();
+      }
     }
   });
 }
@@ -635,6 +798,25 @@ export function downloadItems(
   const maxTotalBytes = parseSize(options?.maxBytes);
   let queuedDownloadsCount = 0;
   let queuedDownloadBytes = 0;
+  let activeDownloadsCount = 0;
+  let totalBytesTransferred = 0;
+  const startTimeMs = Date.now();
+  const inFlightByHash = new Map<string, Promise<void>>();
+
+  const updateSummaryFooter = () => {
+    if (options?.dryRun) return;
+    const elapsedSec = Math.max((Date.now() - startTimeMs) / 1000, 0.1);
+    const avgSpeed = formatBytes(totalBytesTransferred / elapsedSec);
+    const failedCount = totals.failedDownloads?.length ?? 0;
+    const queuedStr = queuedDownloadBytes > 0
+      ? `/${formatBytes(queuedDownloadBytes)}`
+      : "";
+    progress.setSummary(
+      `${activeDownloadsCount} active | ${avgSpeed}/s | ${
+        formatBytes(totalBytesTransferred)
+      }${queuedStr} | ${failedCount} failed`,
+    );
+  };
 
   for (const download of filteredBundles) {
     queues.fileCheck.add(async () => {
@@ -645,7 +827,7 @@ export function downloadItems(
         download.fileName,
         options?.downloadFolder,
       );
-      const prevChecksumsCount = totals.checksums;
+      const prevEntryRef = checksums[cacheKey];
       let match = await checkSignatureMatch(
         download,
         checksums,
@@ -653,7 +835,7 @@ export function downloadItems(
         totals,
         options?.downloadFolder,
       );
-      if (totals.checksums > prevChecksumsCount) {
+      if (checksums[cacheKey] && checksums[cacheKey] !== prevEntryRef) {
         addChecksumToHashIndex(hashIndex, cacheKey, checksums[cacheKey]);
         await maybeFlushChecksums();
       }
@@ -683,6 +865,11 @@ export function downloadItems(
       }
 
       if (!match && options?.linkDuplicates) {
+        const dedupHash = download.sha1?.trim().toLowerCase() ||
+          download.md5?.trim().toLowerCase();
+        if (dedupHash && inFlightByHash.has(dedupHash)) {
+          await inFlightByHash.get(dedupHash);
+        }
         match = await tryHardlinkExistingFile(
           download,
           checksums,
@@ -699,7 +886,7 @@ export function downloadItems(
         const overLimit = maxDownloads !== undefined &&
           queuedDownloadsCount >= maxDownloads;
         const overBytes = maxTotalBytes !== undefined &&
-          queuedDownloadsCount > 0 &&
+          itemSize > 0 &&
           queuedDownloadBytes + itemSize > maxTotalBytes;
         if (overLimit || overBytes) {
           totals.skippedDownloads = (totals.skippedDownloads ?? 0) + 1;
@@ -712,6 +899,7 @@ export function downloadItems(
         }
         queuedDownloadsCount++;
         queuedDownloadBytes += itemSize;
+        totals.queuedBytes = queuedDownloadBytes;
         totals.downloads++;
         if (options?.dryRun) {
           progress.log(`[Dry Run] Would download: ${download.filePath}`);
@@ -719,6 +907,20 @@ export function downloadItems(
           downloadProgress.increment();
           return;
         }
+        let resolveHashWait: (() => void) | undefined;
+        const dedupHash = options?.linkDuplicates
+          ? (download.sha1?.trim().toLowerCase() ||
+            download.md5?.trim().toLowerCase())
+          : undefined;
+        if (dedupHash && !inFlightByHash.has(dedupHash)) {
+          inFlightByHash.set(
+            dedupHash,
+            new Promise<void>((r) => {
+              resolveHashWait = r;
+            }),
+          );
+        }
+        updateSummaryFooter();
         enqueueDownloadWithRetry({
           download,
           progress,
@@ -729,6 +931,22 @@ export function downloadItems(
           signal,
           options,
           actionLabel: "download",
+          onStart: () => {
+            activeDownloadsCount++;
+            updateSummaryFooter();
+          },
+          onBytesTransferred: (bytes) => {
+            totalBytesTransferred += bytes;
+            updateSummaryFooter();
+          },
+          onFinish: () => {
+            activeDownloadsCount = Math.max(0, activeDownloadsCount - 1);
+            if (dedupHash && resolveHashWait) {
+              inFlightByHash.delete(dedupHash);
+              resolveHashWait();
+            }
+            updateSummaryFooter();
+          },
           onSuccess: async () => {
             addChecksumToHashIndex(hashIndex, cacheKey, checksums[cacheKey]);
             await maybeFlushChecksums();
@@ -798,6 +1016,7 @@ export function verifyItems(
       progress,
       `Queueing repair download for ${download.fileName} (${reason})`,
     );
+    Deno.remove(`${resolve(download.filePath)}.part`).catch(() => {});
     enqueueDownloadWithRetry({
       download,
       progress,
@@ -887,15 +1106,18 @@ export function verifyItems(
       if (hashMismatch) {
         if (!repair) {
           totals.hashErrors = (totals.hashErrors ?? 0) + 1;
+          checksums[cacheKey] = {
+            ...(checksums[cacheKey] ?? existing),
+            ...diskHash,
+            verifiedSize: stat.size,
+            ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
+            hashErrors: (existing?.hashErrors ?? 0) + 1,
+            failedApiHash: `${download.sha1?.trim().toLowerCase() ?? ""}|${
+              download.md5?.trim().toLowerCase() ?? ""
+            }`,
+          };
+          await maybeFlushChecksums();
         }
-        checksums[cacheKey] = {
-          ...(checksums[cacheKey] ?? existing),
-          ...diskHash,
-          verifiedSize: stat.size,
-          ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
-          hashErrors: (existing?.hashErrors ?? 0) + 1,
-        };
-        await maybeFlushChecksums();
         progressDebug(
           progress,
           `Hash mismatch for ${download.fileName}: disk sha1=${

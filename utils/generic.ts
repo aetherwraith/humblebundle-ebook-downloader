@@ -77,6 +77,79 @@ export function normalizeBundleKey(raw: string): string {
  * Parses a cookie input (Netscape `cookies.txt` content, raw `Cookie:` header string,
  * `name=value` cookie pairs, or a legacy bare `_simpleauth_sess` token) into a valid `Cookie` header string.
  */
+const MIGRATED_UUID_KEY_RE =
+  /^(?:group\/)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Returns true if a bundle gamekey belongs to Humble Bundle's migrated Next.js
+ * platform (UUID or `group/<uuid>` for Humble Choice groups).
+ */
+export function isMigratedPlatformKey(gamekey?: string): boolean {
+  return Boolean(gamekey && MIGRATED_UUID_KEY_RE.test(gamekey));
+}
+
+export interface CookieExpiryInfo {
+  earliestExpiresAt?: Date;
+  earliestAuthExpiresAt?: Date;
+  hasExpiredAuthCookie: boolean;
+}
+
+/**
+ * Inspects Netscape `cookies.txt` content for Humble Bundle auth cookie expiry timestamps.
+ */
+export function parseCookieExpiry(input: string): CookieExpiryInfo {
+  const trimmed = input.trim();
+  if (!trimmed || (!trimmed.includes("\t") && !trimmed.startsWith("#"))) {
+    return { hasExpiredAuthCookie: false };
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  let earliestSec: number | undefined;
+  let earliestAuthSec: number | undefined;
+  let hasExpiredAuthCookie = false;
+
+  for (const line of trimmed.split(/\r?\n/)) {
+    const l = line.trim();
+    if (!l || (l.startsWith("#") && !l.startsWith("#HttpOnly_"))) continue;
+    const parts = l.replace(/^#HttpOnly_/, "").split("\t");
+    if (parts.length < 7) continue;
+    const domain = parts[0].toLowerCase();
+    if (
+      domain !== "humblebundle.com" &&
+      !domain.endsWith(".humblebundle.com")
+    ) {
+      continue;
+    }
+    const expires = Number(parts[4]);
+    const name = parts[5].trim().toLowerCase();
+    const isAuthCookie = name.startsWith("ory_session_") ||
+      name === "_simpleauth_sess";
+    if (!Number.isFinite(expires) || expires <= 0) continue;
+    if (expires < nowSec) {
+      if (isAuthCookie) hasExpiredAuthCookie = true;
+      continue;
+    }
+    if (earliestSec === undefined || expires < earliestSec) {
+      earliestSec = expires;
+    }
+    if (
+      isAuthCookie &&
+      (earliestAuthSec === undefined || expires < earliestAuthSec)
+    ) {
+      earliestAuthSec = expires;
+    }
+  }
+
+  return {
+    earliestExpiresAt: earliestSec !== undefined
+      ? new Date(earliestSec * 1000)
+      : undefined,
+    earliestAuthExpiresAt: earliestAuthSec !== undefined
+      ? new Date(earliestAuthSec * 1000)
+      : undefined,
+    hasExpiredAuthCookie,
+  };
+}
+
 export function parseCookieInput(input: string): string {
   const trimmed = input.trim();
   if (!trimmed) return "";
@@ -123,10 +196,13 @@ export function parseCookieInput(input: string): string {
   ) {
     return singleLine;
   }
-  // Check if `key=value` where key is a valid cookie identifier (not base64 padding `==`)
+  // Check if `key=value` where key is a valid cookie identifier (not base64 padding `=` / `==`)
   const eqIdx = singleLine.indexOf("=");
   if (
-    eqIdx > 0 && /^[a-zA-Z_][a-zA-Z0-9_$-]*$/.test(singleLine.slice(0, eqIdx))
+    eqIdx > 0 &&
+    eqIdx < singleLine.length - 1 &&
+    singleLine[eqIdx + 1] !== "=" &&
+    /^[a-zA-Z_][a-zA-Z0-9_$-]*$/.test(singleLine.slice(0, eqIdx))
   ) {
     return singleLine;
   }
@@ -198,12 +274,11 @@ export function sanitizeFilename(input: string, replacement = ""): string {
     .replace(CONTROL_RE, replacement)
     .replace(WINDOWS_TRAILING_RE, replacement)
     .replace(RESERVED_RE, replacement)
-    .replace(WINDOWS_RESERVED_RE, replacement)
-    .replace(WINDOWS_TRAILING_RE, replacement);
-  return truncateUtf8Bytes(sanitized, 255).replace(
-    WINDOWS_TRAILING_RE,
-    replacement,
-  );
+    .replace(WINDOWS_RESERVED_RE, replacement);
+  const truncated = truncateUtf8Bytes(sanitized, 255);
+  return truncated.length < sanitized.length
+    ? truncated.replace(WINDOWS_TRAILING_RE, replacement)
+    : truncated;
 }
 
 export const COMIC_BOOK_FORMATS = ["cbz", "cbr", "cb7", "cbt", "cba"];
@@ -345,20 +420,20 @@ export function normalizeAudioFormat(format: string): string {
 
 const VIDEO_QUALITY_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [
-    /(?:^|[\W_])(2160p|4k|uhd)(?:$|[\W_])|2160p|(?:^|[a-z_-])2160p?(?:[_.-]|$)/i,
+    /(?:^|[\W_])(4k|uhd)(?:$|[\W_])|2160p|(?:^|[a-z_-])2160(?:[_.-]|$)/i,
     "2160p",
   ],
   [
-    /(?:^|[\W_])(1440p|2k|qhd)(?:$|[\W_])|1440p|(?:^|[a-z_-])1440p?(?:[_.-]|$)/i,
+    /(?:^|[\W_])(2k|qhd)(?:$|[\W_])|1440p|(?:^|[a-z_-])1440(?:[_.-]|$)/i,
     "1440p",
   ],
   [
-    /(?:^|[\W_])(1080p|fhd|full\s*hd)(?:$|[\W_])|1080p|(?:^|[a-z_-])1080p?(?:[_.-]|$)/i,
+    /(?:^|[\W_])(fhd|full\s*hd)(?:$|[\W_])|1080p|(?:^|[a-z_-])1080(?:[_.-]|$)/i,
     "1080p",
   ],
-  [/(?:^|[\W_])720p(?:$|[\W_])|720p|(?:^|[a-z_-])720p?(?:[_.-]|$)/i, "720p"],
-  [/(?:^|[\W_])480p(?:$|[\W_])|480p|(?:^|[a-z_-])480p?(?:[_.-]|$)/i, "480p"],
-  [/(?:^|[\W_])360p(?:$|[\W_])|360p|(?:^|[a-z_-])360p?(?:[_.-]|$)/i, "360p"],
+  [/720p|(?:^|[a-z_-])720(?:[_.-]|$)/i, "720p"],
+  [/480p|(?:^|[a-z_-])480(?:[_.-]|$)/i, "480p"],
+  [/360p|(?:^|[a-z_-])360(?:[_.-]|$)/i, "360p"],
   [/(?:^|[\W_])hd(?:$|[\W_])/i, "hd"],
   [/(?:^|[\W_])sd(?:$|[\W_])/i, "sd"],
 ];
@@ -520,6 +595,9 @@ export function parseDateOption(
       : trimmed,
   );
   if (isNaN(parsed.getTime())) return undefined;
+  if (isDateOnly && parsed.toISOString().slice(0, 10) !== trimmed) {
+    return undefined;
+  }
   return parsed;
 }
 
@@ -619,12 +697,12 @@ export function resolveOutputTemplate(
     (_match, key: string) => getToken(key),
   );
 
-  const segments = rendered
+  const rawSegments = rendered
     .split(PATH_SPLIT_RE)
-    .map((s) => sanitizeFilename(s.trim()))
+    .map((s) => s.trim())
     .filter(Boolean);
 
-  if (segments.length === 0) {
+  if (rawSegments.length === 0) {
     const fallbackName = sanitizeFilename(vars.filename) || `file${dotExt}`;
     const downloadPath = resolve(downloadFolder);
     return {
@@ -634,22 +712,26 @@ export function resolveOutputTemplate(
     };
   }
 
-  let fileName = segments.pop()!;
+  const rawFileSegment = rawSegments.pop()!;
+  const dirSegments = rawSegments
+    .map((s) => sanitizeFilename(s))
+    .filter(Boolean);
+
+  let fileName: string;
   if (dotExt) {
-    const hasExt = fileName.toLowerCase().endsWith(dotExt.toLowerCase());
+    const hasExt = rawFileSegment.toLowerCase().endsWith(dotExt.toLowerCase());
     const rawBase = hasExt
-      ? fileName.slice(0, fileName.length - dotExt.length)
-      : fileName;
+      ? rawFileSegment.slice(0, rawFileSegment.length - dotExt.length)
+      : rawFileSegment;
     const extBytes = textEncoder.encode(dotExt).length;
     const maxBaseBytes = Math.max(1, 255 - extBytes);
     const basePart =
-      sanitizeFilename(truncateUtf8Bytes(rawBase, maxBaseBytes)) ||
-      "file";
-    fileName = sanitizeFilename(`${basePart}${dotExt}`);
+      sanitizeFilename(truncateUtf8Bytes(rawBase, maxBaseBytes)) || "file";
+    fileName = sanitizeFilename(`${basePart}${dotExt}`) || `file${dotExt}`;
   } else {
-    fileName = sanitizeFilename(fileName) || "file";
+    fileName = sanitizeFilename(rawFileSegment) || "file";
   }
-  const downloadPath = resolve(downloadFolder, ...segments);
+  const downloadPath = resolve(downloadFolder, ...dirSegments);
   const filePath = resolve(downloadPath, fileName);
   return { downloadPath, fileName, filePath };
 }

@@ -7,10 +7,12 @@ import {
   formatHumanFilename,
   getExtension,
   getVideoQualityScore,
+  isMigratedPlatformKey,
   matchesFilter,
   normalizeBundleKey,
   normalizeFormat,
   parseBundleKeys,
+  parseCookieExpiry,
   parseCookieInput,
   parseDateOption,
   parseSize,
@@ -252,4 +254,35 @@ Deno.test("detectVideoQuality, parseCookieInput & resolveOutputTemplate - edge c
       getVideoQualityScore(500_000_000, "720p", "vid_720.mp4"),
     true,
   );
+  // Base64 padding `==` must still wrap as `_simpleauth_sess`
+  assertEquals(
+    parseCookieInput("eyJ1c2VyX2lkIjoxfQ=="),
+    '_simpleauth_sess="eyJ1c2VyX2lkIjoxfQ==";',
+  );
+  // Invalid calendar date must not silently roll over
+  assertEquals(parseDateOption("2025-02-31"), undefined);
+  assertEquals(
+    isMigratedPlatformKey("group/11111111-2222-3333-4444-555555555555"),
+    true,
+  );
+  // Cookie expiry parsing
+  const futureSec = Math.floor(Date.now() / 1000) + 7200;
+  const expiry = parseCookieExpiry(
+    `.humblebundle.com\tTRUE\t/\tTRUE\t${futureSec}\tory_session_abc\tval\n`,
+  );
+  assertEquals(expiry.hasExpiredAuthCookie, false);
+  assertEquals(expiry.earliestAuthExpiresAt?.getTime(), futureSec * 1000);
+  // >255-byte outputTemplate filename preserves extension instead of chopping to .ep.epub
+  const cjkTitle = "本".repeat(90); // 270 UTF-8 bytes
+  const tpl = resolveOutputTemplate("/tmp/dl", "{product}{ext}", {
+    bundle: "B",
+    product: cjkTitle,
+    format: "epub",
+    ext: ".epub",
+    year: "2026",
+    filename: "book.epub",
+  });
+  assertEquals(tpl.fileName.endsWith(".epub"), true);
+  assertEquals(tpl.fileName.endsWith(".ep.epub"), false);
+  assertEquals(new TextEncoder().encode(tpl.fileName).length <= 255, true);
 });

@@ -36,8 +36,8 @@ const VIDEO_MULTIPART_RE =
 const VIDEO_FILE_EXT_RE = /\.(mp4|mkv|avi|mov|webm|m4v|mpg|mpeg|wmv|flv)$/i;
 
 function isVideoCompanionStruct(s: DownloadStruct): boolean {
-  const label = `${s.name ?? ""} ${s.url?.web ?? ""}`;
-  return VIDEO_COMPANION_RE.test(label);
+  const fileBase = s.url?.web ? extractLastPathSegment(s.url.web) : "";
+  return VIDEO_COMPANION_RE.test(`${s.name ?? ""} ${fileBase}`);
 }
 
 /**
@@ -67,46 +67,56 @@ export function selectVideoStructs(
     return validStructs;
   }
 
-  // Separate subtitle/course-supplement companion files so quality dedup doesn't discard them
-  const companions = validStructs.length > 1
-    ? validStructs.filter((s) => isVideoCompanionStruct(s))
-    : [];
-  const primaryStructs = companions.length > 0 &&
-      companions.length < validStructs.length
-    ? validStructs.filter((s) => !isVideoCompanionStruct(s))
+  // Separate subtitle/course-supplement companion files in a single pass
+  const companions: DownloadStruct[] = [];
+  const primaryList: DownloadStruct[] = [];
+  if (validStructs.length > 1) {
+    for (const s of validStructs) {
+      if (isVideoCompanionStruct(s)) {
+        companions.push(s);
+      } else {
+        primaryList.push(s);
+      }
+    }
+  }
+  const primaryStructs = companions.length > 0 && primaryList.length > 0
+    ? primaryList
     : validStructs;
+  const activeCompanions = companions.length > 0 && primaryList.length > 0
+    ? companions
+    : [];
+
+  // Pre-compute label, detected quality, and quality score once per primary struct
+  const annotated = primaryStructs.map((struct) => {
+    const fileBase = struct.url?.web
+      ? extractLastPathSegment(struct.url.web)
+      : "";
+    const label = `${struct.name ?? ""} ${fileBase}`;
+    const detected = detectVideoQuality(label);
+    const score = getVideoQualityScore(
+      struct.file_size,
+      struct.name,
+      struct.url?.web,
+    );
+    return { struct, label, detected, score };
+  });
 
   // Preserve multi-part untagged archives (e.g. `course_part1.zip` + `course_part2.zip`)
-  const anyHasResolution = primaryStructs.some((s) =>
-    Boolean(
-      detectVideoQuality(
-        `${s.name ?? ""} ${
-          s.url?.web ? extractLastPathSegment(s.url.web) : ""
-        }`,
-      ),
-    )
-  );
+  const anyHasResolution = annotated.some((a) => Boolean(a.detected));
   if (
     dedup &&
     !anyHasResolution &&
-    primaryStructs.length > 1 &&
-    primaryStructs.every((s) =>
-      VIDEO_MULTIPART_RE.test(
-        `${s.name ?? ""} ${
-          s.url?.web ? extractLastPathSegment(s.url.web) : ""
-        }`,
-      )
-    )
+    annotated.length > 1 &&
+    annotated.every((a) => VIDEO_MULTIPART_RE.test(a.label))
   ) {
-    return [...primaryStructs, ...companions];
+    return [...primaryStructs, ...activeCompanions];
   }
 
-  const matchesQuality = (s: DownloadStruct, target: string): boolean => {
-    const fileBase = s.url?.web ? extractLastPathSegment(s.url.web) : "";
-    const label = `${s.name ?? ""} ${fileBase}`;
-    const detected = detectVideoQuality(label);
+  const matchesQuality = (
+    detected: string | undefined,
+    target: string,
+  ): boolean => {
     if (detected === target) return true;
-    // Allow "hd" preference to match 1080p or 720p if no literal "HD" label exists
     if (target === "hd" && (detected === "1080p" || detected === "720p")) {
       return true;
     }
@@ -117,25 +127,18 @@ export function selectVideoStructs(
   };
 
   const getExtremeStruct = (mode: "best" | "worst"): DownloadStruct => {
-    let bestStruct = primaryStructs[0];
-    let bestScore = getVideoQualityScore(
-      bestStruct.file_size,
-      bestStruct.name,
-      bestStruct.url?.web,
-    );
-    for (let i = 1; i < primaryStructs.length; i++) {
-      const candidate = primaryStructs[i];
-      const score = getVideoQualityScore(
-        candidate.file_size,
-        candidate.name,
-        candidate.url?.web,
-      );
-      if (mode === "best" ? score > bestScore : score < bestScore) {
-        bestScore = score;
-        bestStruct = candidate;
+    let best = annotated[0];
+    for (let i = 1; i < annotated.length; i++) {
+      const candidate = annotated[i];
+      if (
+        mode === "best"
+          ? candidate.score > best.score
+          : candidate.score < best.score
+      ) {
+        best = candidate;
       }
     }
-    return bestStruct;
+    return best.struct;
   };
 
   const selected: DownloadStruct[] = [];
@@ -146,14 +149,17 @@ export function selectVideoStructs(
     if (pref === "best" || pref === "worst") {
       matched = [getExtremeStruct(pref)];
     } else {
-      matched = primaryStructs.filter((s) => matchesQuality(s, pref));
-      if (dedup && matched.length > 1) {
-        // If multiple structs match the same resolution (e.g., two 1080p encodes), pick the highest quality one
-        matched.sort((a, b) =>
-          getVideoQualityScore(b.file_size, b.name, b.url?.web) -
-          getVideoQualityScore(a.file_size, a.name, a.url?.web)
-        );
-        matched = [matched[0]];
+      const candidates = annotated.filter((a) =>
+        matchesQuality(a.detected, pref)
+      );
+      if (dedup && candidates.length > 1) {
+        let best = candidates[0];
+        for (let i = 1; i < candidates.length; i++) {
+          if (candidates[i].score > best.score) best = candidates[i];
+        }
+        matched = [best.struct];
+      } else {
+        matched = candidates.map((a) => a.struct);
       }
     }
 
@@ -168,7 +174,7 @@ export function selectVideoStructs(
     }
   }
 
-  for (const comp of companions) {
+  for (const comp of activeCompanions) {
     if (!addedSet.has(comp)) {
       addedSet.add(comp);
       selected.push(comp);
@@ -263,15 +269,18 @@ function isComedyVideoDownload(download: BundleDownload): boolean {
   if (download.platform !== Platform.Comedy) return false;
   return download.download_struct.some((s) => {
     if (!s.url?.web) return false;
-    const urlClean = s.url.web.split("?")[0];
-    if (VIDEO_FILE_EXT_RE.test(urlClean)) return true;
-    return Boolean(detectVideoQuality(`${s.name ?? ""} ${urlClean}`));
+    const fileBase = extractLastPathSegment(s.url.web);
+    if (VIDEO_FILE_EXT_RE.test(fileBase)) return true;
+    return Boolean(detectVideoQuality(`${s.name ?? ""} ${fileBase}`));
   });
 }
 
-function isComedyAudioDownload(download: BundleDownload): boolean {
+function isComedyAudioDownload(
+  download: BundleDownload,
+  knownNotVideo = false,
+): boolean {
   if (download.platform !== Platform.Comedy) return false;
-  if (isComedyVideoDownload(download)) return false;
+  if (!knownNotVideo && isComedyVideoDownload(download)) return false;
   return download.download_struct.some((s) => {
     if (!s.url?.web) return false;
     return Boolean(detectAudioFormat(s.name, s.url.web));
@@ -303,18 +312,18 @@ function isMatchingEbookStruct(
 
   // When Humble Bundle labels a download generically as "Download", verify its URL extension
   if (struct.name.trim().toLowerCase() === "download") {
-    try {
-      const url = new URL(struct.url.web, "https://www.humblebundle.com/");
-      const ext = extname(safeDecodeURIComponent(basename(url.pathname)))
-        .toLowerCase();
-      if (ext && !EBOOK_EXTENSIONS.has(ext)) {
-        return false;
-      }
-      if (ext && EBOOK_EXTENSIONS.has(ext)) {
-        return ext.slice(1) === format;
-      }
-    } catch {
+    const fileBase = extractLastPathSegment(struct.url.web);
+    const lowerBase = fileBase.toLowerCase();
+    if (lowerBase.endsWith(".hd.pdf") || lowerBase.endsWith(".hq.pdf")) {
+      return format === "pdf_hd";
+    }
+    const ext = extname(fileBase).toLowerCase();
+    if (ext && !EBOOK_EXTENSIONS.has(ext)) {
       return false;
+    }
+    if (ext && EBOOK_EXTENSIONS.has(ext)) {
+      const mapped = ext === ".prc" ? "mobi" : ext.slice(1);
+      return mapped === format;
     }
   }
   return normalizeFormat(struct.name) === format;
@@ -351,9 +360,11 @@ export function resolveUrlExtension(
 function deriveSiblingQualifier(
   struct: DownloadStruct,
   rawBaseName: string,
+  preferStem = false,
 ): string {
   const name = (struct.name ?? "").trim();
   if (
+    !preferStem &&
     name &&
     !/^(zip|mp4|mkv|avi|mov|mp3|flac|wav|ogg|aac|download|other|\.?pdf|\.?epub|\.?cbz|\.?cbr|\.?cb7|\.?cbt|\.?cba|\.?mobi|\.?azw3)$/i
       .test(name)
@@ -372,10 +383,9 @@ function getTargetExtension(
   struct: DownloadStruct,
   useTorrent: boolean,
 ): string {
-  if (!struct.url) return "";
-  const webUrl = new URL(struct.url.web, "https://www.humblebundle.com/");
+  if (!struct.url?.web) return "";
   const baseExt = resolveUrlExtension(
-    safeDecodeURIComponent(basename(webUrl.pathname)),
+    extractLastPathSegment(struct.url.web),
     struct.name,
   );
   return (useTorrent ? `${baseExt}.torrent` : baseExt).toLowerCase();
@@ -413,6 +423,7 @@ function createDownloadInfo(
   downloadKey?: string,
   disambiguateHumanExt = false,
   downloadPlatform?: string,
+  preferStemQualifier = false,
 ): DownloadInfo {
   if (!struct.url) {
     throw new Error(
@@ -422,13 +433,15 @@ function createDownloadInfo(
   const useTorrent = Boolean(options.torrent && struct.url.bittorrent);
   const rawTargetUrl = useTorrent ? struct.url.bittorrent! : struct.url.web;
   const url = new URL(rawTargetUrl, "https://www.humblebundle.com/");
-  const rawBaseName = safeDecodeURIComponent(basename(url.pathname));
+  let rawBaseName = safeDecodeURIComponent(basename(url.pathname));
+  if (useTorrent && !rawBaseName.toLowerCase().endsWith(".torrent")) {
+    rawBaseName = `${rawBaseName}.torrent`;
+  }
   let resolvedExt: string;
   if (useTorrent) {
-    const webUrl = new URL(struct.url.web, "https://www.humblebundle.com/");
     resolvedExt = `${
       resolveUrlExtension(
-        safeDecodeURIComponent(basename(webUrl.pathname)),
+        extractLastPathSegment(struct.url.web),
         struct.name,
       )
     }.torrent`;
@@ -466,7 +479,9 @@ function createDownloadInfo(
             subProduct.human_name,
             resolvedExt,
             disambiguateHumanExt
-              ? ` (${deriveSiblingQualifier(struct, rawBaseName)})`
+              ? ` (${
+                deriveSiblingQualifier(struct, rawBaseName, preferStemQualifier)
+              })`
               : "",
             "Unknown Product",
           )
@@ -479,7 +494,9 @@ function createDownloadInfo(
   } else {
     if (options.humanFileNames) {
       const suffix = disambiguateHumanExt
-        ? ` (${deriveSiblingQualifier(struct, rawBaseName)})`
+        ? ` (${
+          deriveSiblingQualifier(struct, rawBaseName, preferStemQualifier)
+        })`
         : "";
       fileName = formatHumanFilename(
         subProduct.human_name,
@@ -488,7 +505,8 @@ function createDownloadInfo(
         "Unknown Product",
       );
     } else {
-      fileName = sanitizeFilename(rawBaseName);
+      fileName = sanitizeFilename(rawBaseName) ||
+        `file${resolvedExt}`;
     }
     const bundleDir = options.bundleFolders
       ? (sanitizedBundleName ?? sanitizeFilename(bundle.product.human_name))
@@ -629,7 +647,7 @@ export function filterBundles(
         } else if (
           download.platform === Platform.Audio ||
           (download.platform === Platform.Comedy &&
-            isComedyAudioDownload(download))
+            isComedyAudioDownload(download, true))
         ) {
           structsToAdd = selectAudioStructs(
             download.download_struct,
@@ -641,46 +659,21 @@ export function filterBundles(
           structsToAdd = download.download_struct.filter((s) => s.url?.web);
         }
 
-        const sharedExts = options.humanFileNames
-          ? getSharedExtSet(structsToAdd, Boolean(options.torrent))
-          : undefined;
+        const { items: builtItems } = buildSelectedDownloadInfos(
+          bundle,
+          subProduct,
+          download,
+          structsToAdd,
+          bundleDate,
+          options,
+          filters,
+          sanitizedBundleName,
+          sanitizedProductName,
+          totals,
+        );
 
-        for (const struct of structsToAdd) {
-          if (!filters.matchesSize(struct.file_size)) continue;
-          const parsedUpload = struct.uploaded_at
-            ? new Date(struct.uploaded_at)
-            : bundleDate;
-          const uploadedAt = isNaN(parsedUpload.getTime())
-            ? bundleDate
-            : parsedUpload;
-          const itemDate = uploadedAt > bundleDate ? uploadedAt : bundleDate;
-          if (!filters.matchesDate(itemDate)) continue;
-
-          let disambiguate = false;
-          if (sharedExts && sharedExts.size > 0 && struct.url) {
-            const useTorrent = Boolean(
-              options.torrent && struct.url.bittorrent,
-            );
-            disambiguate = sharedExts.has(
-              getTargetExtension(struct, useTorrent),
-            );
-          }
-
-          totals.preFilteredDownloads++;
-          const downloadInfo = createDownloadInfo(
-            bundle,
-            subProduct,
-            struct,
-            options,
-            itemDate,
-            sanitizedBundleName,
-            sanitizedProductName,
-            download.machine_name,
-            disambiguate,
-            download.platform,
-          );
-
-          // Check for duplicates using Maps
+        for (const downloadInfo of builtItems) {
+          // Check for duplicates using Maps (supports single-hash items as well as dual-hash)
           let duplicateSource: DownloadInfo | undefined;
           if (options.dedup) {
             if (!options.humanFileNames) {
@@ -688,10 +681,15 @@ export function filterBundles(
                 downloadInfo.fileName.toLowerCase(),
               );
             }
-            if (!duplicateSource && struct.sha1 && struct.md5) {
-              const key =
-                `${struct.sha1.toLowerCase()}|${struct.md5.toLowerCase()}`;
-              duplicateSource = byHash.get(key);
+            if (!duplicateSource && downloadInfo.sha1) {
+              duplicateSource = byHash.get(
+                `sha1:${downloadInfo.sha1.toLowerCase()}`,
+              );
+            }
+            if (!duplicateSource && downloadInfo.md5) {
+              duplicateSource = byHash.get(
+                `md5:${downloadInfo.md5.toLowerCase()}`,
+              );
             }
           }
 
@@ -709,9 +707,15 @@ export function filterBundles(
                 downloadInfo.fileName.toLowerCase(),
                 downloadInfo,
               );
-              if (downloadInfo.sha1 && downloadInfo.md5) {
+              if (downloadInfo.sha1) {
                 byHash.set(
-                  `${downloadInfo.sha1.toLowerCase()}|${downloadInfo.md5.toLowerCase()}`,
+                  `sha1:${downloadInfo.sha1.toLowerCase()}`,
+                  downloadInfo,
+                );
+              }
+              if (downloadInfo.md5) {
+                byHash.set(
+                  `md5:${downloadInfo.md5.toLowerCase()}`,
                   downloadInfo,
                 );
               }
@@ -820,6 +824,22 @@ function buildSelectedDownloadInfos(
   const sharedExts = options.humanFileNames
     ? getSharedExtSet(selectedStructs, Boolean(options.torrent))
     : undefined;
+  const nameExtCounts = sharedExts && sharedExts.size > 0
+    ? (() => {
+      const counts = new Map<string, number>();
+      for (const s of selectedStructs) {
+        if (!s.url?.web) continue;
+        const ext = getTargetExtension(
+          s,
+          Boolean(options.torrent && s.url.bittorrent),
+        );
+        if (!sharedExts.has(ext)) continue;
+        const nk = `${ext}|${(s.name ?? "").trim().toLowerCase()}`;
+        counts.set(nk, (counts.get(nk) ?? 0) + 1);
+      }
+      return counts;
+    })()
+    : undefined;
   const items: DownloadInfo[] = [];
   const keptStructs: DownloadStruct[] = [];
   let maxDate = bundleDate;
@@ -838,9 +858,15 @@ function buildSelectedDownloadInfos(
     if (itemDate > maxDate) maxDate = itemDate;
 
     let disambiguate = false;
+    let preferStem = false;
     if (sharedExts && sharedExts.size > 0) {
       const useTorrent = Boolean(options.torrent && struct.url.bittorrent);
-      disambiguate = sharedExts.has(getTargetExtension(struct, useTorrent));
+      const ext = getTargetExtension(struct, useTorrent);
+      disambiguate = sharedExts.has(ext);
+      if (disambiguate && nameExtCounts) {
+        const nk = `${ext}|${(struct.name ?? "").trim().toLowerCase()}`;
+        preferStem = (nameExtCounts.get(nk) ?? 0) > 1;
+      }
     }
 
     totals.preFilteredDownloads++;
@@ -857,6 +883,7 @@ function buildSelectedDownloadInfos(
         download.machine_name,
         disambiguate,
         download.platform,
+        preferStem,
       ),
     );
   }
@@ -968,9 +995,13 @@ function filterMediaByPriority(
         if (!shouldUse) continue;
 
         if (existing && !sameBundleSameRank) {
-          const hasNonCollidingReplacement = items.some((item) =>
-            !byFilePath.has(item.filePath.toLowerCase())
+          const existingPaths = new Set(
+            existing.items.map((o) => o.filePath.toLowerCase()),
           );
+          const hasNonCollidingReplacement = items.some((item) => {
+            const p = item.filePath.toLowerCase();
+            return existingPaths.has(p) || !byFilePath.has(p);
+          });
           if (!hasNonCollidingReplacement) continue;
           for (const oldItem of existing.items) {
             activeDownloads.delete(oldItem);

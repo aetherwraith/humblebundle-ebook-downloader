@@ -57,24 +57,28 @@ export function filterTroves(
 
     const publisher = trove.publishers?.[0]?.["publisher-name"] ??
       trove.developers?.[0]?.["developer-name"];
-    const sanitizedTroveName = options.outputTemplate
-      ? ""
-      : sanitizeFilename(trove["human-name"]);
+    const sanitizedTroveName =
+      options.outputTemplate || options.productFolders === false
+        ? ""
+        : sanitizeFilename(trove["human-name"]);
     const subProductId = trove.subProductId ??
       trove.machine_name.replace(TROVE_SUFFIX_RE, "");
 
-    const downloadEntries = Object.entries(trove.downloads);
-    const activePlatformCount = platforms.filter((p) =>
-      downloadEntries.some(([k, d]) =>
-        Boolean(d?.url?.web) && (k === p || k.startsWith(`${p}_`))
-      )
-    ).length;
-
+    const downloadEntries = Object.entries(trove.downloads ?? {}).filter(
+      ([, d]) => Boolean(d?.url?.web),
+    );
+    const entriesByPlatform = new Map<string, typeof downloadEntries>();
     for (const platform of platforms) {
-      const matchingEntries = downloadEntries.filter(
-        ([k]) =>
-          k === platform || k.startsWith(`${platform}_`),
+      const matched = downloadEntries.filter(
+        ([k]) => k === platform || k.startsWith(`${platform}_`),
       );
+      if (matched.length > 0) {
+        entriesByPlatform.set(platform, matched);
+      }
+    }
+    const activePlatformCount = entriesByPlatform.size;
+
+    for (const [platform, matchingEntries] of entriesByPlatform) {
       for (const [, download] of matchingEntries) {
         if (!download?.url?.web) continue;
         if (
@@ -166,8 +170,10 @@ export function filterTroves(
               humanSuffix,
               "trove_item",
             )
-            : sanitizeFilename(rawBaseName);
-          downloadPath = resolve(resolvedDownloadFolder, sanitizedTroveName);
+            : (sanitizeFilename(rawBaseName) || `trove_item${ext}`);
+          downloadPath = sanitizedTroveName
+            ? resolve(resolvedDownloadFolder, sanitizedTroveName)
+            : resolvedDownloadFolder;
           filePath = resolve(downloadPath, fileName);
         }
 

@@ -23,6 +23,8 @@ export interface Totals {
   downloads: number;
   doneDownloads: number;
   skippedDownloads?: number;
+  queuedBytes?: number;
+  downloadedBytes?: number;
   extractedArchives?: number;
   verifyBreakdown?: {
     missing: number;
@@ -91,6 +93,14 @@ export interface Options extends Record<string, unknown> {
   retries?: number;
   checkAuth?: boolean;
   sort?: "size" | "date" | "name";
+  help?: boolean;
+  profile?: string;
+  stallTimeout?: number;
+  webhookHeader?: string[];
+  onDownload?: string;
+  postSync?: string;
+  retryFailed?: boolean;
+  comicInfo?: boolean;
 }
 
 /**

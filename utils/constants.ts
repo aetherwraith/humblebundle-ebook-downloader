@@ -79,33 +79,181 @@ export const COMMANDS = {
   videos: "videos",
 } as const;
 
-export const COMMAND_DESCRIPTIONS: Record<string, string> = {
-  ebooks: "Download ebooks with format prioritization (Default)",
-  audio: "Download soundtracks and audiobooks with audio format prioritization",
-  videos: "Download videos and comedy specials with quality prioritization",
-  all: "Download all items matching selected platforms",
-  trove: "Download Humble Trove catalog items",
-  verify:
-    "Re-hash local files from disk to verify integrity against Humble Bundle",
-  repair:
-    "Verify local files and automatically re-download missing/corrupted files",
-  bundles:
-    "List purchased bundles with date, gamekey, completion status, and size",
-  unclaimed:
-    "List unclaimed Humble Choice picks, unredeemed keys, and external links",
-  stats: "Display library breakdown, format statistics, and top publishers",
-  list: "Alias for stats",
-  export: "Export searchable catalog.json and catalog.csv of your library",
-  checksums:
-    "Calculate and cache checksums of all existing files in download folder",
-  cleanup: "Organize files and delete items no longer part of your bundles",
-  cleanupaudio: "Clean up audio downloads specifically",
-  cleanupebooks: "Clean up ebook downloads specifically",
-  cleanuptrash: "Prune or empty files in <downloadFolder>/.trash/",
-  cleanuptrove: "Clean up Trove downloads",
-  cleanupvideos: "Clean up video downloads specifically",
-  completions: "Generate shell tab-completions (bash, zsh, fish)",
+export const EXIT_CODES = {
+  OK: 0,
+  PARTIAL_FAILURE: 1,
+  AUTH_ERROR: 2,
+  CLI_ERROR: 3,
+} as const;
+
+export interface CommandSchemaEntry {
+  description: string;
+  readOnly?: boolean;
+  cleanupOnly?: boolean;
+  skipChecksumSave?: boolean;
+  skipChecksumLoad?: boolean;
+  printsJsonDirectly?: boolean;
+  offlineCacheable?: boolean;
+  allowWithoutTokenAlways?: boolean;
+  allowWithoutTokenWithCache?: boolean;
+}
+
+export const COMMAND_ALIASES: Record<string, string> = {
+  ebook: COMMANDS.ebooks,
+  book: COMMANDS.ebooks,
+  books: COMMANDS.ebooks,
+  comic: COMMANDS.ebooks,
+  comics: COMMANDS.ebooks,
+  soundtrack: COMMANDS.audio,
+  soundtracks: COMMANDS.audio,
+  audiobook: COMMANDS.audio,
+  audiobooks: COMMANDS.audio,
+  music: COMMANDS.audio,
+  video: COMMANDS.videos,
+  movies: COMMANDS.videos,
+  courses: COMMANDS.videos,
+  vault: COMMANDS.trove,
+  completion: COMMANDS.completions,
+  "cleanup-audio": COMMANDS.cleanupAudio,
+  "cleanup-ebooks": COMMANDS.cleanupEbooks,
+  "cleanup-trash": COMMANDS.cleanupTrash,
+  "cleanup-trove": COMMANDS.cleanupTrove,
+  "cleanup-videos": COMMANDS.cleanupVideos,
 };
+
+export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
+  [COMMANDS.ebooks]: {
+    description: "Download ebooks with format prioritization (Default)",
+  },
+  [COMMANDS.audio]: {
+    description:
+      "Download soundtracks and audiobooks with audio format prioritization",
+  },
+  [COMMANDS.videos]: {
+    description:
+      "Download videos and comedy specials with quality prioritization",
+  },
+  [COMMANDS.all]: {
+    description: "Download all items matching selected platforms",
+  },
+  [COMMANDS.trove]: {
+    description: "Download Humble Trove catalog items",
+  },
+  [COMMANDS.verify]: {
+    description:
+      "Re-hash local files from disk to verify integrity against Humble Bundle",
+    readOnly: true,
+    offlineCacheable: true,
+    allowWithoutTokenWithCache: true,
+  },
+  [COMMANDS.repair]: {
+    description:
+      "Verify local files and automatically re-download missing/corrupted files",
+    readOnly: true,
+  },
+  [COMMANDS.bundles]: {
+    description:
+      "List purchased bundles with date, gamekey, completion status, and size",
+    readOnly: true,
+    skipChecksumSave: true,
+    printsJsonDirectly: true,
+    offlineCacheable: true,
+    allowWithoutTokenWithCache: true,
+  },
+  [COMMANDS.unclaimed]: {
+    description:
+      "List unclaimed Humble Choice picks, unredeemed keys, and external links",
+    readOnly: true,
+    skipChecksumSave: true,
+    skipChecksumLoad: true,
+    printsJsonDirectly: true,
+    offlineCacheable: true,
+    allowWithoutTokenWithCache: true,
+  },
+  [COMMANDS.stats]: {
+    description:
+      "Display library breakdown, format statistics, and top publishers",
+    readOnly: true,
+    skipChecksumSave: true,
+    printsJsonDirectly: true,
+    offlineCacheable: true,
+    allowWithoutTokenWithCache: true,
+  },
+  [COMMANDS.list]: {
+    description: "Alias for stats",
+    readOnly: true,
+    skipChecksumSave: true,
+    printsJsonDirectly: true,
+    offlineCacheable: true,
+    allowWithoutTokenWithCache: true,
+  },
+  [COMMANDS.export]: {
+    description:
+      "Export searchable catalog.json and catalog.csv of your library",
+    readOnly: true,
+    skipChecksumSave: true,
+    offlineCacheable: true,
+    allowWithoutTokenWithCache: true,
+  },
+  [COMMANDS.checksums]: {
+    description:
+      "Calculate and cache checksums of all existing files in download folder",
+    readOnly: true,
+    allowWithoutTokenAlways: true,
+  },
+  [COMMANDS.cleanup]: {
+    description:
+      "Organize files and delete items no longer part of your bundles",
+    cleanupOnly: true,
+    offlineCacheable: true,
+    allowWithoutTokenWithCache: true,
+  },
+  [COMMANDS.cleanupAudio]: {
+    description: "Clean up audio downloads specifically",
+    cleanupOnly: true,
+    offlineCacheable: true,
+    allowWithoutTokenWithCache: true,
+  },
+  [COMMANDS.cleanupEbooks]: {
+    description: "Clean up ebook downloads specifically",
+    cleanupOnly: true,
+    offlineCacheable: true,
+    allowWithoutTokenWithCache: true,
+  },
+  [COMMANDS.cleanupTrash]: {
+    description: "Prune or empty files in <downloadFolder>/.trash/",
+    readOnly: true,
+    skipChecksumSave: true,
+    skipChecksumLoad: true,
+    allowWithoutTokenAlways: true,
+  },
+  [COMMANDS.cleanupTrove]: {
+    description: "Clean up Trove downloads",
+    cleanupOnly: true,
+    offlineCacheable: true,
+    allowWithoutTokenWithCache: true,
+  },
+  [COMMANDS.cleanupVideos]: {
+    description: "Clean up video downloads specifically",
+    cleanupOnly: true,
+    offlineCacheable: true,
+    allowWithoutTokenWithCache: true,
+  },
+  [COMMANDS.completions]: {
+    description: "Generate shell tab-completions (bash, zsh, fish)",
+    readOnly: true,
+    skipChecksumSave: true,
+    skipChecksumLoad: true,
+    allowWithoutTokenAlways: true,
+  },
+};
+
+export const COMMAND_DESCRIPTIONS: Record<string, string> = Object.fromEntries(
+  Object.entries(COMMAND_SCHEMA).map(([cmd, schema]) => [
+    cmd,
+    schema.description,
+  ]),
+);
 
 export type OptionType = "boolean" | "string" | "number" | "string[]";
 
@@ -479,52 +627,103 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     default: Object.values(Platform),
     alias: "p",
     description:
-      'Platform(s) to download. Can be specified multiple times. Will prioritise in the order given, i.e. if you say "-p linux -p win" will download linux format or win if linux does not exist, unless --no-dedup is specified.',
+      'Platform(s) to download (ebook, audio, video, comedy, windows, mac, linux, android, asmjs, other). Can be specified multiple times or comma-separated, e.g. "-p linux,windows".',
   },
   videoQuality: {
     type: "string[]",
     default: ["best"],
     alias: ["q", "video-quality"],
     description:
-      'Video quality preference(s) (best, worst, 4k/2160p, 1440p, 1080p, 720p, 480p, 360p, hd, sd). Can be specified multiple times in priority order, e.g. "-q 1080p -q best" picks 1080p when available, otherwise the highest quality.',
+      'Video quality preference(s) (best, worst, 4k/2160p, 1440p, 1080p, 720p, 480p, 360p, hd, sd). Can be specified multiple times or comma-separated, e.g. "-q 1080p,best".',
+  },
+  help: {
+    type: "boolean",
+    default: false,
+    alias: "h",
+    noSave: true,
+    description: "Display usage help and exit",
+  },
+  profile: {
+    type: "string",
+    noSave: true,
+    description:
+      'Named configuration profile from "profiles" in .humblerc.json (e.g. --profile comics)',
+  },
+  stallTimeout: {
+    type: "number",
+    default: 60,
+    noSave: true,
+    description:
+      "Abort and retry a download stream if no bytes arrive for this many seconds (default 60; 0 disables)",
+  },
+  webhookHeader: {
+    type: "string[]",
+    noSave: true,
+    description:
+      'Custom HTTP header for --webhook in "Name: Value" format (repeatable, e.g. --webhook-header "X-API-Key: secret")',
+  },
+  onDownload: {
+    type: "string",
+    noSave: true,
+    description:
+      "Shell command executed after each completed download (supports {file}, {dir}, {bundle}, {product}, {format})",
+  },
+  postSync: {
+    type: "string",
+    noSave: true,
+    description:
+      "Shell command executed after sync/repair completes (supports {folder}, {downloaded}, {failed})",
+  },
+  retryFailed: {
+    type: "boolean",
+    default: false,
+    noSave: true,
+    description:
+      "Only process items recorded in <downloadFolder>/failed.json from a previous failed run",
+  },
+  comicInfo: {
+    type: "boolean",
+    default: false,
+    description:
+      "Generate ComicInfo.xml metadata sidecars alongside .cbz/.cbr comic downloads (for Komga, Kavita, Mylar)",
   },
 };
 
-export const argBooleans: string[] = Object.entries(OPTION_SCHEMA)
-  .filter(([, s]) => s.type === "boolean")
-  .map(([k]) => k);
+const CAMEL_TO_KEBAB_CONST_RE = /([A-Z])/g;
 
-export const argDefaults: Record<string, unknown> = Object.fromEntries(
-  Object.entries(OPTION_SCHEMA)
-    .filter(([, s]) => s.default !== undefined)
-    .map(([k, s]) => [k, s.default]),
-);
+export const argBooleans: string[] = [];
+export const argDefaults: Record<string, unknown> = {};
+const argStrings: string[] = [];
+export const argAlias: Record<string, string | string[]> = {};
+const argCollect: string[] = [];
+export const argDescriptions: Record<string, string> = {};
+export const argRequired: string[] = [];
+export const argNoSave: string[] = [];
 
-const argStrings: string[] = Object.entries(OPTION_SCHEMA)
-  .filter(([, s]) => s.type === "string" || s.type === "string[]")
-  .map(([k]) => k);
+for (const [key, schema] of Object.entries(OPTION_SCHEMA)) {
+  if (schema.type === "boolean") argBooleans.push(key);
+  if (schema.default !== undefined) argDefaults[key] = schema.default;
+  if (schema.type === "string" || schema.type === "string[]") {
+    argStrings.push(key);
+  }
+  if (schema.type === "string[]") argCollect.push(key);
+  argDescriptions[key] = schema.description;
+  if (schema.required) argRequired.push(key);
+  if (schema.noSave) argNoSave.push(key);
 
-export const argAlias: Record<string, string | string[]> = Object.fromEntries(
-  Object.entries(OPTION_SCHEMA)
-    .filter(([, s]) => s.alias !== undefined)
-    .map(([k, s]) => [k, s.alias!]),
-);
-
-const argCollect: string[] = Object.entries(OPTION_SCHEMA)
-  .filter(([, s]) => s.type === "string[]")
-  .map(([k]) => k);
-
-export const argDescriptions: Record<string, string> = Object.fromEntries(
-  Object.entries(OPTION_SCHEMA).map(([k, s]) => [k, s.description]),
-);
-
-export const argRequired: string[] = Object.entries(OPTION_SCHEMA)
-  .filter(([, s]) => s.required)
-  .map(([k]) => k);
-
-export const argNoSave: string[] = Object.entries(OPTION_SCHEMA)
-  .filter(([, s]) => s.noSave)
-  .map(([k]) => k);
+  const kebab = key.replace(CAMEL_TO_KEBAB_CONST_RE, "-$1").toLowerCase();
+  const aliases = new Set<string>(
+    Array.isArray(schema.alias)
+      ? schema.alias
+      : schema.alias
+      ? [schema.alias]
+      : [],
+  );
+  if (kebab !== key) aliases.add(kebab);
+  if (aliases.size > 0) {
+    argAlias[key] = aliases.size === 1 ? [...aliases][0] : [...aliases];
+  }
+}
 
 export const parseOptions: ParseOptions = {
   boolean: argBooleans,
@@ -541,9 +740,13 @@ export const MISSING_DOWNLOAD_FOLDER_ERROR =
 export const MISSING_AUTH_TOKEN_ERROR =
   "Please specify auth token (--auth-token or -t)";
 
-export const retryOptions: RetryOptions = {
-  maxAttempts: 3,
-  minTimeout: 10,
-  multiplier: 2,
-  jitter: 0,
-};
+export function createRetryOptions(maxAttempts = 3): RetryOptions {
+  return {
+    maxAttempts: Math.max(1, maxAttempts),
+    minTimeout: 500,
+    multiplier: 2,
+    jitter: 0.25,
+  };
+}
+
+export const retryOptions: RetryOptions = createRetryOptions(3);
