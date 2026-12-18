@@ -8,19 +8,28 @@ export function formatPercentage(v: string): string {
 }
 
 /**
+ * Formats a byte count into a human-readable size string (e.g. "1.02 kB").
+ */
+export function formatBytes(bytes: number): string {
+  return format(Number.isFinite(bytes) && bytes > 0 ? Math.round(bytes) : 0);
+}
+
+/**
  * Formats a file size string in bytes into a human-readable size or percentage string.
  */
 export function formatFileSize(
-  v: string,
+  v: string | number,
   _options: unknown,
   variant: string,
 ): string {
   switch (variant) {
     case "percentage":
-      return formatPercentage(v);
+      return formatPercentage(String(v));
 
-    default:
-      return format(parseInt(v, 10) || 0);
+    default: {
+      const n = typeof v === "number" ? v : parseInt(v, 10);
+      return formatBytes(n || 0);
+    }
   }
 }
 
@@ -28,7 +37,7 @@ export function formatFileSize(
  * Formats seconds into HH:MM:SS or MM:SS format. Returns '--:--' for invalid values.
  */
 export function formatTime(seconds: number): string {
-  if (!isFinite(seconds) || isNaN(seconds) || seconds < 0) {
+  if (!Number.isFinite(seconds) || seconds < 0) {
     return "--:--";
   }
 

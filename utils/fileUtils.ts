@@ -1,16 +1,34 @@
 import { cyan, green, red, yellow } from "@std/fmt/colors";
 import { format } from "@std/fmt/bytes";
-import { walk } from "@std/fs/walk";
+import { walk, WalkEntry } from "@std/fs/walk";
 import { basename, dirname, extname, relative, resolve } from "@std/path";
 import { normalize as posixNormalize } from "@std/path/posix/normalize";
+import {
+  extractArchive,
+  extractArchiveDetailed,
+  getExtractedDirPath,
+  isExtractableArchive,
+} from "./archives.ts";
 import {
   COVER_EXTENSIONS,
   getChecksumCacheKey,
   isHashVerified,
 } from "./checksums.ts";
-import { cacheFileName, logFileName } from "./constants.ts";
+import { logFileName } from "./constants.ts";
+import {
+  ensureDirCached,
+  forgetEnsuredDir,
+  getRawChecksumCache,
+  isChecksumCacheDirty,
+  loadChecksumCache,
+  markChecksumCacheClean,
+  readJsonFile,
+  writeJsonFile,
+  writeJsonFileSync,
+} from "./fsStore.ts";
 import {
   compileItemFilters,
+  isMigratedPlatformKey,
   replaceFileExtension,
   safeDecodeURIComponent,
   sanitizeFilename,
@@ -18,247 +36,25 @@ import {
 } from "./generic.ts";
 import { MultiBarWrapper, progressLog } from "./progressWrapper.ts";
 import { fetchWithRetry } from "./web.ts";
+import { listZipEntries, readZipEntry } from "./zipReader.ts";
 
 import { DownloadInfo, Options, Totals } from "../types/general.ts";
 import { Bundle, Checksums } from "../types/bundle.ts";
 
-// Memoized set of directory paths already created during this process run
-const ensuredDirs = new Set<string>();
-
-// Tracks whether a loaded checksums dictionary has been modified since disk load/save
-const checksumDirtyState = new WeakMap<
-  object,
-  { dirtyVersion: number; persistedVersion: number }
->();
-
-function wrapChecksumCache(
-  raw: Record<string, Checksums>,
-): Record<string, Checksums> {
-  const state = { dirtyVersion: 0, persistedVersion: 0 };
-  const entryProxyCache = new WeakMap<object, Checksums>();
-
-  const wrapEntry = (entry: Checksums): Checksums => {
-    const cached = entryProxyCache.get(entry);
-    if (cached) return cached;
-    const proxied = new Proxy(entry, {
-      set(target, prop, value, receiver) {
-        if (Reflect.get(target, prop, receiver) !== value) {
-          state.dirtyVersion++;
-        }
-        return Reflect.set(target, prop, value, receiver);
-      },
-      deleteProperty(target, prop) {
-        if (Reflect.has(target, prop)) {
-          state.dirtyVersion++;
-        }
-        return Reflect.deleteProperty(target, prop);
-      },
-    });
-    entryProxyCache.set(entry, proxied);
-    entryProxyCache.set(proxied, proxied);
-    return proxied;
-  };
-
-  const proxy = new Proxy(raw, {
-    get(target, prop, receiver) {
-      const val = Reflect.get(target, prop, receiver);
-      if (val && typeof val === "object") {
-        return wrapEntry(val as Checksums);
-      }
-      return val;
-    },
-    set(target, prop, value, receiver) {
-      if (Reflect.get(target, prop, receiver) !== value) {
-        state.dirtyVersion++;
-      }
-      return Reflect.set(target, prop, value, receiver);
-    },
-    deleteProperty(target, prop) {
-      if (Reflect.has(target, prop)) {
-        state.dirtyVersion++;
-      }
-      return Reflect.deleteProperty(target, prop);
-    },
-  });
-
-  checksumDirtyState.set(proxy, state);
-  return proxy;
-}
-
-/**
- * Returns true if `checksums` has been modified since it was loaded or last saved.
- */
-export function isChecksumCacheDirty(
-  checksums: Record<string, Checksums>,
-): boolean {
-  const state = checksumDirtyState.get(checksums);
-  return state ? state.dirtyVersion !== state.persistedVersion : true;
-}
-
-/**
- * Marks `checksums` as clean after persisting to disk.
- */
-export function markChecksumCacheClean(
-  checksums: Record<string, Checksums>,
-  persistedVersion?: number,
-): void {
-  const state = checksumDirtyState.get(checksums);
-  if (state) {
-    state.persistedVersion = persistedVersion !== undefined
-      ? Math.max(state.persistedVersion, persistedVersion)
-      : state.dirtyVersion;
-  }
-}
-
-/**
- * Marks `checksums` as dirty (e.g., if a concurrent write failed).
- */
-export function markChecksumCacheDirty(
-  checksums: Record<string, Checksums>,
-): void {
-  const state = checksumDirtyState.get(checksums);
-  if (state) state.dirtyVersion++;
-}
-
-/**
- * Ensures a directory exists on disk, memoizing the resolved path in memory
- * to avoid redundant `Deno.mkdir` syscalls across thousands of items.
- */
-export async function ensureDirCached(dirPath: string): Promise<void> {
-  const resolved = resolve(dirPath);
-  if (ensuredDirs.has(resolved)) return;
-  await Deno.mkdir(resolved, { recursive: true });
-  ensuredDirs.add(resolved);
-}
-
-/**
- * Reads and parses a JSON file from disk. Returns an empty object if the file cannot be read.
- *
- * @param folder Directory containing the file
- * @param file Name of the JSON file
- * @returns Parsed JSON contents typed as T
- */
-export async function readJsonFile<T = Record<string, unknown>>(
-  folder: string,
-  file: string,
-): Promise<T> {
-  const filePath = resolve(folder, sanitizeFilename(file));
-
-  const contents = await Deno.readTextFile(filePath).catch((_) => {
-    return "{}";
-  });
-
-  try {
-    return JSON.parse(contents) as T;
-  } catch {
-    return {} as T;
-  }
-}
-
-/**
- * Serializes and writes an object as formatted JSON atomically via temp file + rename.
- *
- * @param folder Destination directory
- * @param file Output file name
- * @param contents Object or array to serialize
- */
-const COMPACT_JSON_FILES = new Set([
-  "bundles.json",
-  "bundles.legacy.json",
-  "checksums.json",
-  "filteredbundles.json",
-  "troves.json",
-  "troves.archive.json",
-]);
-
-function serializeJsonForFile(file: string, contents: unknown): string {
-  return COMPACT_JSON_FILES.has(file.toLowerCase())
-    ? JSON.stringify(contents)
-    : JSON.stringify(contents, null, 2);
-}
-
-export async function writeJsonFile(
-  folder: string,
-  file: string,
-  contents: unknown,
-): Promise<void> {
-  const filePath = resolve(folder, sanitizeFilename(file));
-  const tmpPath = `${filePath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
-  const state = contents && typeof contents === "object"
-    ? checksumDirtyState.get(contents)
-    : undefined;
-  const writeVersion = state?.dirtyVersion;
-  const serialized = serializeJsonForFile(file, contents);
-  try {
-    await ensureDirCached(folder);
-    await Deno.writeTextFile(tmpPath, serialized);
-    await Deno.rename(tmpPath, filePath);
-    if (contents && typeof contents === "object") {
-      markChecksumCacheClean(
-        contents as Record<string, Checksums>,
-        writeVersion,
-      );
-    }
-  } catch (err) {
-    await Deno.remove(tmpPath).catch(() => {});
-    throw err;
-  }
-}
-
-/**
- * Serializes and writes an object as formatted JSON synchronously and atomically (used during signal exits).
- *
- * @param folder Destination directory
- * @param file Output file name
- * @param contents Object or array to serialize
- */
-export function writeJsonFileSync(
-  folder: string,
-  file: string,
-  contents: unknown,
-): void {
-  const filePath = resolve(folder, sanitizeFilename(file));
-  const tmpPath = `${filePath}.${Deno.pid}.tmp`;
-  Deno.mkdirSync(folder, { recursive: true });
-  Deno.writeTextFileSync(tmpPath, serializeJsonForFile(file, contents));
-  Deno.renameSync(tmpPath, filePath);
-  if (contents && typeof contents === "object") {
-    markChecksumCacheClean(contents as Record<string, Checksums>);
-  }
-}
-
-/**
- * Loads the checksum cache from disk wrapped in a dirty-tracking proxy so unchanged
- * caches avoid redundant serialization and disk writes on exit.
- *
- * @param options Runtime options containing downloadFolder
- * @param progress Optional MultiBarWrapper logger
- * @returns In-memory checksum cache dictionary
- */
-export async function loadChecksumCache(
-  options: Options,
-  progress?: MultiBarWrapper,
-): Promise<Record<string, Checksums>> {
-  const loaded: unknown = await readJsonFile(
-    options.downloadFolder,
-    cacheFileName,
-  );
-  const rawCache: Record<string, Checksums> = loaded &&
-      typeof loaded === "object" && !Array.isArray(loaded)
-    ? (loaded as Record<string, Checksums>)
-    : {};
-  const checksumCache = wrapChecksumCache(rawCache);
-
-  const msg = `${
-    green(Object.keys(rawCache).length.toString())
-  } checksums loaded`;
-  if (progress) {
-    progress.log(msg);
-  } else {
-    console.log(msg);
-  }
-  return checksumCache;
-}
+export {
+  ensureDirCached,
+  extractArchive,
+  extractArchiveDetailed,
+  getExtractedDirPath,
+  getRawChecksumCache,
+  isChecksumCacheDirty,
+  isExtractableArchive,
+  loadChecksumCache,
+  markChecksumCacheClean,
+  readJsonFile,
+  writeJsonFile,
+  writeJsonFileSync,
+};
 
 /**
  * Async generator yielding all existing non-JSON and non-log files in the download folder.
@@ -266,50 +62,49 @@ export async function loadChecksumCache(
  * @param options Runtime options containing downloadFolder
  * @param includePartFiles Whether to include temporary .part files (true for clean(), false for checksums)
  */
-const TRASH_DIR_RE = /(?:^|[\\/])\.trash(?:[\\/]|$)/i;
-
-function escapeRegex(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
+const SKIP_FILE_EXT_RE = /\.(?:json|log|tmp)$/i;
+const SKIP_FILE_WITH_PART_EXT_RE = /\.(?:json|log|tmp|part)$/i;
 
 export async function* walkExistingFiles(
   options: Options,
   includePartFiles = false,
   skipDirPaths?: ReadonlySet<string>,
-) {
-  const skip: RegExp[] = includePartFiles
-    ? [/\.json$/i, /\.log$/i, /\.tmp$/i, TRASH_DIR_RE]
-    : [/\.json$/i, /\.log$/i, /\.part$/i, /\.tmp$/i, TRASH_DIR_RE];
-  const useRegexSkip = Boolean(
-    skipDirPaths && skipDirPaths.size > 0 && skipDirPaths.size <= 50,
-  );
-  if (useRegexSkip && skipDirPaths) {
-    const alts = [...skipDirPaths].map(escapeRegex).join("|");
-    skip.push(new RegExp(`^(?:${alts})(?:[\\\\/]|$)`, "i"));
-  }
-  const walker = walk(resolve(options.downloadFolder), {
-    includeDirs: false,
-    includeSymlinks: false,
-    skip,
-  });
-  for await (const entry of walker) {
-    if (!useRegexSkip && skipDirPaths && skipDirPaths.size > 0) {
-      const lowerEntry = resolve(entry.path).toLowerCase();
-      let insideSkipDir = false;
-      for (const dir of skipDirPaths) {
-        if (
-          lowerEntry === dir ||
-          lowerEntry.startsWith(`${dir}/`) ||
-          lowerEntry.startsWith(`${dir}\\`)
-        ) {
-          insideSkipDir = true;
-          break;
-        }
-      }
-      if (insideSkipDir) continue;
+): AsyncGenerator<WalkEntry> {
+  const extSkipRe = includePartFiles
+    ? SKIP_FILE_EXT_RE
+    : SKIP_FILE_WITH_PART_EXT_RE;
+  const rootDir = resolve(options.downloadFolder);
+
+  async function* walkDir(dir: string): AsyncGenerator<WalkEntry> {
+    let entries: AsyncIterable<Deno.DirEntry>;
+    try {
+      entries = Deno.readDir(dir);
+    } catch {
+      return;
     }
-    yield entry;
+    for await (const entry of entries) {
+      if (entry.isSymlink) continue;
+      const fullPath = resolve(dir, entry.name);
+      if (entry.isDirectory) {
+        if (entry.name.toLowerCase() === ".trash") continue;
+        if (skipDirPaths && skipDirPaths.has(fullPath.toLowerCase())) {
+          continue;
+        }
+        yield* walkDir(fullPath);
+      } else if (entry.isFile) {
+        if (extSkipRe.test(entry.name)) continue;
+        yield {
+          path: fullPath,
+          name: entry.name,
+          isFile: true,
+          isDirectory: false,
+          isSymlink: false,
+        };
+      }
+    }
   }
+
+  yield* walkDir(rootDir);
 }
 
 function buildAllowedCleanPaths(
@@ -340,6 +135,9 @@ function buildAllowedCleanPaths(
     );
     allowedPaths.add(
       resolve(replaceFileExtension(d.filePath, ".nfo")).toLowerCase(),
+    );
+    allowedPaths.add(
+      resolve(replaceFileExtension(d.filePath, ".xml")).toLowerCase(),
     );
     for (const ext of COVER_EXTENSIONS) {
       allowedPaths.add(
@@ -455,12 +253,16 @@ export async function clean(
           try {
             await ensureDirCached(dirname(trashTarget));
             await Deno.rename(filePath, trashTarget);
+            const now = new Date();
+            await Deno.utime(trashTarget, now, now).catch(() => {});
             totals.removedFiles += 1;
           } catch {
             // Fallback to copy + remove across filesystems
             try {
               await Deno.copyFile(filePath, trashTarget);
               await Deno.remove(filePath);
+              const now = new Date();
+              await Deno.utime(trashTarget, now, now).catch(() => {});
               totals.removedFiles += 1;
             } catch {
               // Ignore errors backing up file
@@ -524,13 +326,20 @@ export async function deleteEmptyFolders(
       }
     }
     if (subDirs.length > 0) {
-      await Promise.all(subDirs.map((d) => deleteEmptyFolders(d, false)));
+      const CONCURRENCY = 16;
+      for (let i = 0; i < subDirs.length; i += CONCURRENCY) {
+        await Promise.all(
+          subDirs.slice(i, i + CONCURRENCY).map((d) =>
+            deleteEmptyFolders(d, false)
+          ),
+        );
+      }
     }
 
     // Try to remove directory if not root. Deno.remove throws if not empty.
     if (!isRoot) {
       await Deno.remove(folder);
-      ensuredDirs.delete(resolve(folder));
+      forgetEnsuredDir(folder);
     }
   } catch (_err) {
     // Suppress expected errors when directory is not empty
@@ -576,6 +385,11 @@ async function runUnzipPipe(
   epubPath: string,
   entryPath: string,
 ): Promise<Uint8Array | undefined> {
+  // Pure-Deno ZIP reader first (no subprocess, cross-platform)
+  const nativeBytes = await readZipEntry(epubPath, entryPath);
+  if (nativeBytes && nativeBytes.byteLength > 0) {
+    return nativeBytes;
+  }
   try {
     const { success, stdout } = await new Deno.Command("unzip", {
       args: ["-p", epubPath, entryPath],
@@ -787,6 +601,21 @@ async function readPdfEmbeddedAuthor(
 async function listArchiveFirstCoverEntry(
   cbzPath: string,
 ): Promise<{ entryPath: string; ext: string } | undefined> {
+  const selectFirstCover = (rawEntries: string[]) => {
+    const entries = rawEntries
+      .map((l) => l.trim())
+      .filter((l) => l && !l.endsWith("/") && !l.startsWith("__MACOSX/"))
+      .filter((l) => COVER_EXTENSIONS.includes(extname(l).toLowerCase()))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    if (entries.length === 0) return undefined;
+    return { entryPath: entries[0], ext: extname(entries[0]).toLowerCase() };
+  };
+
+  // Pure-Deno ZIP Central Directory listing first (no subprocess)
+  const nativeEntries = await listZipEntries(cbzPath);
+  if (nativeEntries) {
+    return selectFirstCover(nativeEntries);
+  }
   try {
     const { success, stdout } = await new Deno.Command("unzip", {
       args: ["-Z1", cbzPath],
@@ -794,14 +623,7 @@ async function listArchiveFirstCoverEntry(
       stderr: "null",
     }).output();
     if (!success) return undefined;
-    const entries = new TextDecoder().decode(stdout)
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l && !l.endsWith("/") && !l.startsWith("__MACOSX/"))
-      .filter((l) => COVER_EXTENSIONS.includes(extname(l).toLowerCase()))
-      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-    if (entries.length === 0) return undefined;
-    return { entryPath: entries[0], ext: extname(entries[0]).toLowerCase() };
+    return selectFirstCover(new TextDecoder().decode(stdout).split(/\r?\n/));
   } catch {
     return undefined;
   }
@@ -819,12 +641,23 @@ export function downloadCoverArt(
     if (!isEpub && !isCbz) {
       return Promise.resolve(undefined);
     }
-    const dedupKey = `embedded:${lowerPath}`;
+    const dedupKey = `embedded:${stripFileExtension(lowerPath)}`;
     const existing = inFlightCovers.get(dedupKey);
     if (existing) return existing;
 
     const task = (async (): Promise<string | undefined> => {
       if (signal?.aborted) return undefined;
+      // Fast path on incremental runs: check existing cover sidecars on disk before reading the archive
+      if (!overwrite) {
+        for (const ext of COVER_EXTENSIONS) {
+          const existingCover = resolve(
+            replaceFileExtension(download.filePath, ext),
+          );
+          if (await fileExistsAndNonEmpty(existingCover)) {
+            return existingCover;
+          }
+        }
+      }
       let entryPath: string | undefined;
       let coverExt: string | undefined;
       if (isEpub) {
@@ -847,7 +680,7 @@ export function downloadCoverArt(
       const imgBytes = await runUnzipPipe(download.filePath, entryPath);
       if (!imgBytes || signal?.aborted) return undefined;
       await ensureDirCached(download.downloadPath);
-      const tmpPath = `${coverPath}.tmp`;
+      const tmpPath = `${coverPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
       try {
         await Deno.writeFile(tmpPath, imgBytes);
         await Deno.rename(tmpPath, coverPath);
@@ -882,7 +715,8 @@ export function downloadCoverArt(
       }
     }
 
-    const tmpPath = `${coverPath}.tmp`;
+    const tmpPath = `${coverPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+    let outFile: Deno.FsFile | undefined;
     try {
       const resp = await fetchWithRetry(download.icon!, { signal });
       if (!resp.ok || !resp.body) {
@@ -890,15 +724,23 @@ export function downloadCoverArt(
         return undefined;
       }
       await ensureDirCached(download.downloadPath);
-      const outFile = await Deno.open(tmpPath, {
+      outFile = await Deno.open(tmpPath, {
         write: true,
         create: true,
         truncate: true,
       });
       await resp.body.pipeTo(outFile.writable);
+      outFile = undefined;
       await Deno.rename(tmpPath, coverPath);
       return coverPath;
     } catch {
+      if (outFile) {
+        try {
+          outFile.close();
+        } catch {
+          // Already closed
+        }
+      }
       await Deno.remove(tmpPath).catch(() => {});
       return undefined;
     } finally {
@@ -910,79 +752,7 @@ export function downloadCoverArt(
   return task;
 }
 
-const EXTRACTABLE_ARCHIVE_RE = /\.(zip|tar\.gz|tgz|tar\.bz2|tar\.xz)$/i;
-
-/**
- * Checks whether a file path is an extractable archive (`.zip`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`).
- */
-export function isExtractableArchive(filePath: string): boolean {
-  return EXTRACTABLE_ARCHIVE_RE.test(filePath);
-}
-
-/**
- * Returns the target directory path where an archive will be extracted.
- */
-export function getExtractedDirPath(filePath: string): string {
-  return resolve(filePath.replace(EXTRACTABLE_ARCHIVE_RE, ""));
-}
-
-/**
- * Extracts a `.zip` or `.tar.*` / `.tgz` archive into `<downloadPath>/<archiveStem>/`
- * if not already extracted.
- */
-export async function extractArchive(
-  filePath: string,
-  overwrite = false,
-  progress?: MultiBarWrapper,
-): Promise<boolean> {
-  if (!isExtractableArchive(filePath)) return false;
-  const destDir = getExtractedDirPath(filePath);
-
-  let dirExistedBefore = false;
-  try {
-    const st = await Deno.stat(destDir);
-    if (!st.isDirectory) {
-      return false;
-    }
-    if (!overwrite) return true;
-    dirExistedBefore = true;
-  } catch {
-    // Directory does not exist yet
-  }
-
-  await ensureDirCached(destDir);
-  const lower = filePath.toLowerCase();
-  const cmd = lower.endsWith(".zip")
-    ? new Deno.Command("unzip", {
-      args: ["-q", "-o", resolve(filePath), "-d", destDir],
-      stdout: "null",
-      stderr: "null",
-    })
-    : new Deno.Command("tar", {
-      args: ["-xf", resolve(filePath), "-C", destDir],
-      stdout: "null",
-      stderr: "null",
-    });
-
-  try {
-    const { success } = await cmd.output();
-    if (success) {
-      progress?.debug?.(`Extracted archive: ${filePath} -> ${destDir}`);
-    } else if (!dirExistedBefore) {
-      ensuredDirs.delete(resolve(destDir));
-      await Deno.remove(destDir, { recursive: true }).catch(() => {});
-    }
-    return success;
-  } catch {
-    if (!dirExistedBefore) {
-      ensuredDirs.delete(resolve(destDir));
-      await Deno.remove(destDir, { recursive: true }).catch(() => {});
-    }
-    return false;
-  }
-}
-
-const AUDIO_EXT_RE = /\.(mp3|flac|ogg|wav|m4a|aac|opus)$/i;
+const AUDIO_EXT_RE = /\.(mp3|flac|alac|ogg|wav|aiff?|m4a|m4b|aac|opus)$/i;
 const VIDEO_EXT_RE = /\.(mp4|mkv|webm|mov|avi|m4v)$/i;
 const AUDIO_STRUCT_RE = /\b(flac|alac|wav|aiff|ogg|opus|aac|mp3|audio)\b/i;
 
@@ -1218,9 +988,48 @@ export async function writeNfoSidecar(
   await Deno.writeTextFile(nfoPath, nfoXml);
 }
 
+const COMIC_EXT_RE = /\.(cbz|cbr|cb7|cbt|cba)$/i;
+
+/**
+ * Generates a Komga/Kavita/Mylar-compatible ComicInfo XML sidecar (`<stem>.xml`)
+ * alongside `.cbz`/`.cbr`/`.cb7`/`.cbt`/`.cba` comic downloads.
+ */
+export async function writeComicInfoSidecar(
+  download: DownloadInfo,
+  overwrite = true,
+): Promise<void> {
+  if (!COMIC_EXT_RE.test(download.fileName)) return;
+  const xmlPath = resolve(replaceFileExtension(download.filePath, ".xml"));
+  if (!overwrite && (await fileExistsAndNonEmpty(xmlPath))) return;
+
+  const meta = buildSidecarMetadata(download);
+  const isoParts = meta.dateStr.split("-");
+  const year = isoParts[0] ?? "";
+  const month = isoParts[1] ? String(Number(isoParts[1])) : "";
+  const day = isoParts[2] ? String(Number(isoParts[2])) : "";
+  const numberTag = meta.seriesIndex
+    ? `\n  <Number>${escapeXml(meta.seriesIndex)}</Number>`
+    : "";
+
+  const comicXml = `<?xml version="1.0" encoding="utf-8"?>
+<ComicInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <Title>${meta.title}</Title>
+  <Series>${meta.series}</Series>${numberTag}
+  <Publisher>${meta.creator}</Publisher>
+  <Year>${escapeXml(year)}</Year>
+  <Month>${escapeXml(month)}</Month>
+  <Day>${escapeXml(day)}</Day>
+  <Notes>Humble Bundle (${meta.identifier})</Notes>
+</ComicInfo>
+`;
+  await ensureDirCached(download.downloadPath);
+  await Deno.writeTextFile(xmlPath, comicXml);
+}
+
 /**
  * Prunes files from `<downloadFolder>/.trash/` (all files if `maxAgeDays` is omitted,
- * or files older than `maxAgeDays` days) and removes empty subdirectories inside `.trash/`.
+ * or files older than `maxAgeDays` days) and removes empty subdirectories inside `.trash/`,
+ * plus stale `.part` files across `downloadFolder`.
  */
 export async function pruneTrash(
   downloadFolder: string,
@@ -1229,48 +1038,51 @@ export async function pruneTrash(
   progress?: MultiBarWrapper,
 ): Promise<number> {
   const trashRoot = resolve(downloadFolder, ".trash");
-  try {
-    const st = await Deno.stat(trashRoot);
-    if (!st.isDirectory) return 0;
-  } catch {
-    return 0;
-  }
-
   const cutoffMs = maxAgeDays !== undefined && maxAgeDays >= 0
     ? Date.now() - maxAgeDays * 86_400_000
     : undefined;
   let removed = 0;
 
-  for await (
-    const entry of walk(trashRoot, {
-      includeDirs: false,
-      includeSymlinks: false,
-    })
-  ) {
-    let shouldDelete = cutoffMs === undefined;
-    if (!shouldDelete && cutoffMs !== undefined) {
-      try {
-        const st = await Deno.stat(entry.path);
-        const mtimeMs = st.mtime?.getTime() ?? 0;
-        shouldDelete = mtimeMs <= cutoffMs;
-      } catch {
-        shouldDelete = false;
-      }
-    }
-    if (shouldDelete) {
-      removed++;
-      if (dryRun) {
-        progress?.log(
-          `[Dry Run] Would permanently delete from .trash: ${entry.path}`,
-        );
-      } else {
-        await Deno.remove(entry.path).catch(() => {});
-      }
-    }
+  let trashExists = false;
+  try {
+    const st = await Deno.stat(trashRoot);
+    trashExists = st.isDirectory;
+  } catch {
+    trashExists = false;
   }
 
-  if (!dryRun) {
-    await deleteEmptyFolders(trashRoot, false);
+  if (trashExists) {
+    for await (
+      const entry of walk(trashRoot, {
+        includeDirs: false,
+        includeSymlinks: false,
+      })
+    ) {
+      let shouldDelete = cutoffMs === undefined;
+      if (!shouldDelete && cutoffMs !== undefined) {
+        try {
+          const st = await Deno.stat(entry.path);
+          const mtimeMs = st.mtime?.getTime() ?? 0;
+          shouldDelete = mtimeMs <= cutoffMs;
+        } catch {
+          shouldDelete = false;
+        }
+      }
+      if (shouldDelete) {
+        removed++;
+        if (dryRun) {
+          progress?.log(
+            `[Dry Run] Would permanently delete from .trash: ${entry.path}`,
+          );
+        } else {
+          await Deno.remove(entry.path).catch(() => {});
+        }
+      }
+    }
+
+    if (!dryRun) {
+      await deleteEmptyFolders(trashRoot, false);
+    }
   }
 
   // Also prune orphaned .part files older than maxAgeDays across downloadFolder
@@ -1596,15 +1408,12 @@ export async function printLibraryStats(
   console.log("");
 }
 
-const UUID_GAMEKEY_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 /**
  * Returns true if a bundle comes from Humble's pre-migration legacy key format
  * (non-UUID gamekey, retained from `bundles.json` / `bundles.legacy.json`).
  */
 export function isUnmigratedLegacyBundle(bundle: Bundle): boolean {
-  return Boolean(bundle.gamekey) && !UUID_GAMEKEY_RE.test(bundle.gamekey);
+  return Boolean(bundle.gamekey) && !isMigratedPlatformKey(bundle.gamekey);
 }
 
 /**
@@ -1914,6 +1723,7 @@ export interface DiffReport {
   newDownloads: { bundle: string; fileName: string; filePath: string }[];
   changedDownloads: { bundle: string; fileName: string; filePath: string }[];
   removedFiles: string[];
+  pendingBytes?: number;
 }
 
 /**
@@ -1959,6 +1769,7 @@ export async function computeAndPrintDiff(
   const changedDownloads: DiffReport["changedDownloads"] = [];
   const missingCacheChecks: DownloadInfo[] = [];
 
+  let pendingBytes = 0;
   for (const item of filteredBundles) {
     const cacheKey = getChecksumCacheKey(
       item.filePath,
@@ -1968,10 +1779,19 @@ export async function computeAndPrintDiff(
     const cached = checksums[cacheKey] ?? checksums[item.fileName];
     if (cached) {
       const hasExpectedHash = Boolean(item.sha1 || item.md5);
+      const expectedFp = `${item.sha1?.trim().toLowerCase() ?? ""}|${
+        item.md5?.trim().toLowerCase() ?? ""
+      }`;
+      const skipRecordedMismatch = Boolean(
+        cached.hashErrors &&
+          cached.hashErrors > 0 &&
+          (!cached.failedApiHash || cached.failedApiHash === expectedFp),
+      );
       const hashChanged = hasExpectedHash &&
-        !(cached.hashErrors && cached.hashErrors > 0) &&
+        !skipRecordedMismatch &&
         !isHashVerified(item, cached);
       if (hashChanged) {
+        pendingBytes += item.file_size ?? 0;
         changedDownloads.push({
           bundle: item.bundle,
           fileName: item.fileName,
@@ -1987,6 +1807,7 @@ export async function computeAndPrintDiff(
   for (let i = 0; i < missingCacheChecks.length; i++) {
     if (!existingItems[i]) {
       const item = missingCacheChecks[i];
+      pendingBytes += item.file_size ?? 0;
       newDownloads.push({
         bundle: item.bundle,
         fileName: item.fileName,
@@ -2022,6 +1843,7 @@ export async function computeAndPrintDiff(
     newDownloads,
     changedDownloads,
     removedFiles,
+    pendingBytes,
   };
 
   const log = (msg: string) => progressLog(progress, msg);
@@ -2047,7 +1869,12 @@ export async function computeAndPrintDiff(
     log(`  ~ ${b.date} | ${b.gameKey} | ${b.name}`);
   }
 
-  log(`New Files to Download:  ${green(newDownloads.length.toString())}`);
+  const pendingSizeStr = pendingBytes > 0 ? ` (${format(pendingBytes)})` : "";
+  log(
+    `New Files to Download:  ${
+      green(newDownloads.length.toString())
+    }${pendingSizeStr}`,
+  );
   log(`Changed Hashes/Files:   ${yellow(changedDownloads.length.toString())}`);
   for (const c of changedDownloads.slice(0, 10)) {
     log(`  ! ${c.fileName} (${c.bundle})`);
@@ -2088,11 +1915,21 @@ export function printRunSummary(totals: Totals, jsonOutput = false): void {
       green(totals.checksumsLoaded.toString())
     } (computed ${totals.checksums} new)`,
   );
+  const queuedBytesStr = totals.queuedBytes && totals.queuedBytes > 0
+    ? ` (${format(totals.queuedBytes)})`
+    : "";
   console.log(
-    `Downloads Queued:    ${yellow(totals.downloads.toString())} (${
+    `Downloads Queued:    ${
+      yellow(totals.downloads.toString())
+    }${queuedBytesStr} (${
       green(totals.doneDownloads.toString())
     } completed/verified)`,
   );
+  if (totals.downloadedBytes && totals.downloadedBytes > 0) {
+    console.log(
+      `Data Transferred:    ${green(format(totals.downloadedBytes))}`,
+    );
+  }
   if (totals.movedFiles) {
     console.log(
       `Files Relocated:     ${green(totals.movedFiles.toString())}`,

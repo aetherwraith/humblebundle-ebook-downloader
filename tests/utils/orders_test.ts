@@ -1285,3 +1285,88 @@ Deno.test("filterEbooks - dedup picks single struct when duplicate same-format s
   assertEquals(res.length, 1);
   assertEquals(res[0].fileName, "The Mocking Dead.cbz");
 });
+
+Deno.test("filterEbooks - newer bundle edition replaces older edition at the same filePath (--no-bundle-folders)", () => {
+  const bundles: Bundle[] = [
+    {
+      gamekey: "gk_old",
+      created: "2023-01-01T00:00:00Z",
+      product: { human_name: "Old Bundle", machine_name: "old_bundle" },
+      subproducts: [
+        {
+          human_name: "Same Book",
+          machine_name: "same_book",
+          url: "",
+          downloads: [
+            {
+              platform: Platform.Ebook,
+              machine_name: "same_book_dl",
+              download_struct: [
+                {
+                  name: "EPUB",
+                  sha1: "oldhash",
+                  file_size: 100,
+                  url: { web: "https://dl.humble.com/same_book.epub" },
+                },
+              ],
+            } as unknown as Bundle["subproducts"][0]["downloads"][0],
+          ],
+        } as unknown as Bundle["subproducts"][0],
+      ],
+    } as unknown as Bundle,
+    {
+      gamekey: "gk_new",
+      created: "2026-01-01T00:00:00Z",
+      product: { human_name: "New Bundle", machine_name: "new_bundle" },
+      subproducts: [
+        {
+          human_name: "Same Book",
+          machine_name: "same_book",
+          url: "",
+          downloads: [
+            {
+              platform: Platform.Ebook,
+              machine_name: "same_book_dl",
+              download_struct: [
+                {
+                  name: "EPUB",
+                  sha1: "newhash",
+                  file_size: 200,
+                  url: { web: "https://dl.humble.com/same_book.epub" },
+                },
+              ],
+            } as unknown as Bundle["subproducts"][0]["downloads"][0],
+          ],
+        } as unknown as Bundle["subproducts"][0],
+      ],
+    } as unknown as Bundle,
+  ];
+  const totals: Totals = {
+    bundles: 0,
+    checksums: 0,
+    checksumsLoaded: 0,
+    hashErrors: 0,
+    preFilteredDownloads: 0,
+    filteredDownloads: 0,
+    removedFiles: 0,
+    removedChecksums: 0,
+    downloads: 0,
+    doneDownloads: 0,
+  };
+  const res = filterEbooks(
+    bundles,
+    {
+      downloadFolder: "/tmp",
+      dedup: true,
+      bundleFolders: false,
+      productFolders: false,
+      humanFileNames: true,
+      format: ["epub"],
+    } as Options,
+    totals,
+    mockProgress,
+  );
+  assertEquals(res.length, 1);
+  assertEquals(res[0].sha1, "newhash");
+  assertEquals(res[0].gameKey, "gk_new");
+});

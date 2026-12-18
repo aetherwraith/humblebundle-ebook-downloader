@@ -5,14 +5,22 @@ import {
   progressDebug,
   SingleBarWrapper,
 } from "./progressWrapper.ts";
-import { COMMANDS, retryOptions, userAgent } from "./constants.ts";
-import { readJsonFile, writeJsonFile } from "./fileUtils.ts";
 import {
+  COMMAND_SCHEMA,
+  COMMANDS,
+  retryOptions,
+  userAgent,
+} from "./constants.ts";
+import { readJsonFile, writeJsonFile } from "./fsStore.ts";
+import {
+  isMigratedPlatformKey,
   normalizeBundleKey,
   parseBundleKeys,
   parseCookieInput,
   safeDecodeURIComponent,
 } from "./generic.ts";
+
+export { isMigratedPlatformKey };
 
 import { DownloadInfo, Options, Queues, Totals } from "../types/general.ts";
 import { Download as TroveDownload, Trove } from "../types/trove.ts";
@@ -152,31 +160,48 @@ export function resolveFlightRefs(
   rows: Map<string, unknown>,
   depth = 0,
   memo = new Map<string, unknown>(),
+  visiting = new Set<string>(),
 ): unknown {
   if (depth > 16) return val;
   if (typeof val === "string") {
     if (val === "$undefined") return undefined;
-    if (val.startsWith("$") && !val.startsWith("$$")) {
+    if (val.startsWith("$$")) return val.slice(1);
+    if (val.startsWith("$D") && val.length > 2) return val.slice(2);
+    if (val.startsWith("$")) {
       const refId = val.slice(1).replace(/^[L@]/, "");
       if (memo.has(refId)) return memo.get(refId);
+      if (visiting.has(refId)) return undefined;
       if (rows.has(refId)) {
-        const rawRef = rows.get(refId);
-        const resolved = resolveFlightRefs(rawRef, rows, depth + 1, memo);
-        if (depth < 16) {
-          memo.set(refId, resolved);
+        visiting.add(refId);
+        try {
+          const rawRef = rows.get(refId);
+          const resolved = resolveFlightRefs(
+            rawRef,
+            rows,
+            depth + 1,
+            memo,
+            visiting,
+          );
+          if (depth < 12) {
+            memo.set(refId, resolved);
+          }
+          return resolved;
+        } finally {
+          visiting.delete(refId);
         }
-        return resolved;
       }
     }
     return val;
   }
   if (Array.isArray(val)) {
-    return val.map((v) => resolveFlightRefs(v, rows, depth + 1, memo));
+    return val.map((v) =>
+      resolveFlightRefs(v, rows, depth + 1, memo, visiting)
+    );
   }
   if (val && typeof val === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      out[k] = resolveFlightRefs(v, rows, depth + 1, memo);
+      out[k] = resolveFlightRefs(v, rows, depth + 1, memo, visiting);
     }
     return out;
   }
@@ -385,16 +410,12 @@ async function resolveNextActionId(
   if (inFlight) return inFlight;
 
   const lookupPromise = (async () => {
-    const escapedName = actionName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const actionRe = new RegExp(
-      `createServerReference\\)\\("([a-f0-9]+)"[^)]*?"${escapedName}"\\)`,
-    );
-
     const startGen = actionCacheGeneration;
     const scanChunks = async (
       paths: string[],
     ): Promise<string | undefined> => {
       const BATCH_SIZE = 6;
+      let discoveredNew = false;
       for (let i = 0; i < paths.length; i += BATCH_SIZE) {
         if (actionCacheGeneration !== startGen) return undefined;
         const batch = paths.slice(i, i + BATCH_SIZE);
@@ -404,7 +425,15 @@ async function resolveNextActionId(
             if (!p) {
               p = fetchWithRetry(`${BASE_URL}${chPath}`, {
                 headers: { "User-Agent": userAgent },
-              }).then((r) => (r.ok ? r.text() : "")).catch(() => "");
+              }).then(async (r) => {
+                if (r.ok) return await r.text();
+                await r.body?.cancel().catch(() => {});
+                chunkTextCache.delete(chPath);
+                return "";
+              }).catch(() => {
+                chunkTextCache.delete(chPath);
+                return "";
+              });
               chunkTextCache.set(chPath, p);
             }
             return p;
@@ -412,7 +441,6 @@ async function resolveNextActionId(
         );
         if (actionCacheGeneration !== startGen) return undefined;
 
-        let discoveredNew = false;
         for (const js of texts) {
           for (
             const m of js.matchAll(
@@ -426,19 +454,14 @@ async function resolveNextActionId(
           }
           const cachedAfterScan = nextActionIdCache.get(actionName);
           if (cachedAfterScan) {
-            await persistActionIds(options);
+            if (discoveredNew) await persistActionIds(options);
+            chunkTextCache.clear();
             return cachedAfterScan;
           }
-          const match = js.match(actionRe);
-          if (match?.[1]) {
-            nextActionIdCache.set(actionName, match[1]);
-            await persistActionIds(options);
-            return match[1];
-          }
         }
-        if (discoveredNew) {
-          await persistActionIds(options);
-        }
+      }
+      if (discoveredNew) {
+        await persistActionIds(options);
       }
       return nextActionIdCache.get(actionName);
     };
@@ -489,7 +512,20 @@ function normalizeApiPlatform(raw?: string): Platform {
 let inFlight409Invalidation: Promise<void> | undefined;
 let actionCacheGeneration = 0;
 
-function invalidateActionCachesOn409(options: Options): Promise<void> {
+function invalidateActionCachesOn409(
+  options: Options,
+  actionName?: string,
+  staleActionId?: string,
+): Promise<void> {
+  // Skip invalidation if another concurrent worker already refreshed this action ID
+  if (
+    actionName &&
+    staleActionId &&
+    nextActionIdCache.has(actionName) &&
+    nextActionIdCache.get(actionName) !== staleActionId
+  ) {
+    return Promise.resolve();
+  }
   if (inFlight409Invalidation) return inFlight409Invalidation;
   actionCacheGeneration++;
   inFlight409Invalidation = (async () => {
@@ -536,7 +572,7 @@ async function executeServerActionRsc(
 
     if (resp.status === 409 && attempt === 0) {
       await resp.body?.cancel().catch(() => {});
-      await invalidateActionCachesOn409(options);
+      await invalidateActionCachesOn409(options, actionName, actionId);
       continue;
     }
 
@@ -648,15 +684,6 @@ interface RawLibraryItem {
     keys?: RawKeyEntitlement[];
     downloads?: RawDownloadEntitlement[];
   };
-}
-
-/**
- * Returns true if `gameKey` is a UUID (or `group/<uuid>`) from Humble's migrated Next.js platform,
- * rather than a legacy 12–16 character Tornado order gamekey.
- */
-export function isMigratedPlatformKey(gameKey: string): boolean {
-  return /^(?:group\/)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-    .test(gameKey.trim());
 }
 
 function encodeLibraryKeyPath(gameKey: string): string {
@@ -890,6 +917,25 @@ export function convertLibraryItemToBundle(
       });
     }
 
+    // Surface external-link-only items even when rawDownloads itself is empty
+    if (mappedDownloads.length === 0 && ent.customCtaUrl) {
+      mappedDownloads.push({
+        desktop_app_only: false,
+        machine_name: derivedSubProductMachine,
+        download_struct: [
+          {
+            name: ent.customCtaLabel || "External Link",
+            human_size: "",
+            external_link: ent.customCtaUrl,
+          },
+        ],
+        options_dict: null,
+        download_identifier: null,
+        platform: Platform.Other,
+        download_version_number: null,
+      });
+    }
+
     const pubName = ent.publisher || inferredPublisher || "";
     subproducts.push({
       entitlement_id: ent.id,
@@ -1055,7 +1101,6 @@ const pendingEntitlementBatches = new Map<string, PendingSignedBatch>();
 
 function flushSignedBatch(
   batch: PendingSignedBatch,
-  cache: Map<string, Promise<CachedSignedMap>>,
   actionName: string,
   pagePath: string,
   formatError: (res?: SignedUrlActionResult) => string,
@@ -1083,7 +1128,6 @@ function flushSignedBatch(
       }
     })
     .catch((err) => {
-      for (const id of ids) cache.delete(id);
       for (const callbacks of batch.items.values()) {
         for (const cb of callbacks) cb.reject(err);
       }
@@ -1132,6 +1176,11 @@ function getOrRefreshCachedSignedMap(
   }
   const promise = startFetch();
   cache.set(key, promise);
+  promise.catch(() => {
+    if (cache.get(key) === promise) {
+      cache.delete(key);
+    }
+  });
   return promise;
 }
 
@@ -1152,7 +1201,6 @@ function fetchEntitlementSignedMap(
             pendingEntitlementBatches.delete(gameKey);
             flushSignedBatch(
               b,
-              entitlementSignedUrlsCache,
               "getSignedUrlsForEntitlements",
               encodeLibraryKeyPath(gameKey),
               (res) =>
@@ -1227,10 +1275,14 @@ function lookupSignedUrlInMap(
     }
   }
 
-  // 3. Fallback scan only when the response contains a single subproduct (e.g. single-item sign)
+  // 3. Fallback scan across returned subproducts by exact relative filename
   const entries = Object.values(signedUrls);
   if (entries.length === 1) {
     return tryDownloadGroup(entries[0]);
+  }
+  for (const dlGroup of entries) {
+    const matched = tryDownloadGroup(dlGroup);
+    if (matched) return matched;
   }
   return undefined;
 }
@@ -1242,13 +1294,18 @@ function lookupSignedUrlInMap(
  * @param download Target download item
  * @param options Runtime options containing authToken
  * @param forceRefresh Bypass any cached signed URL
+ * @param signal Optional AbortSignal to bail immediately on cancellation
  * @returns Fresh signed URL
  */
 export async function refreshDownloadUrl(
   download: DownloadInfo,
   options: Options,
   forceRefresh = false,
+  signal?: AbortSignal,
 ): Promise<URL> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
   const relFile = download.webFilename ?? download.fileName;
 
   if (download.entitlementId) {
@@ -1271,12 +1328,14 @@ export async function refreshDownloadUrl(
 
   let bundlePromise = refreshedBundlesCache.get(download.gameKey);
   if (!bundlePromise || forceRefresh) {
-    bundlePromise = fetchBundleDetails(
+    const created = fetchBundleDetails(
       BASE_URL,
       download.gameKey,
       getRequestHeaders(options),
     ).catch((err) => {
-      refreshedBundlesCache.delete(download.gameKey);
+      if (refreshedBundlesCache.get(download.gameKey) === created) {
+        refreshedBundlesCache.delete(download.gameKey);
+      }
       if (
         !isMigratedPlatformKey(download.gameKey) &&
         err instanceof Error &&
@@ -1288,6 +1347,7 @@ export async function refreshDownloadUrl(
       }
       throw err;
     });
+    bundlePromise = created;
     refreshedBundlesCache.set(download.gameKey, bundlePromise);
   }
 
@@ -1296,7 +1356,10 @@ export async function refreshDownloadUrl(
   let fallbackUrl: URL | undefined;
   for (const subProduct of bundleDetails.subproducts) {
     if (subProduct.machine_name === download.machineName) {
-      if (subProduct.entitlement_id) {
+      if (
+        subProduct.entitlement_id &&
+        subProduct.entitlement_id !== download.entitlementId
+      ) {
         const cachedMap = await fetchEntitlementSignedMap(
           subProduct.entitlement_id,
           download.gameKey,
@@ -1426,14 +1489,31 @@ async function fetchAllLibraryItems(
 
   const allItems: RawLibraryItem[] = [...firstPage.results];
   const CONCURRENCY = 5;
+  const failedPages: number[] = [];
   for (let p = 2; p <= totalPages; p += CONCURRENCY) {
-    const batch: Promise<FilterUserLibraryResponse>[] = [];
+    const pageNums: number[] = [];
     for (let j = p; j < p + CONCURRENCY && j <= totalPages; j++) {
-      batch.push(fetchFilteredLibraryPage(j, options));
+      pageNums.push(j);
     }
-    const responses = await Promise.all(batch);
-    for (const r of responses) {
-      if (r.results) allItems.push(...r.results);
+    const settled = await Promise.allSettled(
+      pageNums.map((pageNum) => fetchFilteredLibraryPage(pageNum, options)),
+    );
+    for (let idx = 0; idx < settled.length; idx++) {
+      const res = settled[idx];
+      if (res.status === "fulfilled" && res.value.results) {
+        allItems.push(...res.value.results);
+      } else {
+        failedPages.push(pageNums[idx]);
+      }
+    }
+  }
+  // Retry any transiently failed pages once so partial glitches don't truncate the library
+  for (const pageNum of failedPages) {
+    try {
+      const retried = await fetchFilteredLibraryPage(pageNum, options);
+      if (retried.results) allItems.push(...retried.results);
+    } catch {
+      // Keep the items we already gathered
     }
   }
   return allItems;
@@ -1573,19 +1653,11 @@ function enrichMigratedBundlesFromLegacy(
   }
 }
 
-const OFFLINE_CACHEABLE_COMMANDS = new Set<string>([
-  COMMANDS.bundles,
-  COMMANDS.unclaimed,
-  COMMANDS.stats,
-  COMMANDS.list,
-  COMMANDS.export,
-  COMMANDS.verify,
-  COMMANDS.cleanup,
-  COMMANDS.cleanupAudio,
-  COMMANDS.cleanupEbooks,
-  COMMANDS.cleanupTrove,
-  COMMANDS.cleanupVideos,
-]);
+const OFFLINE_CACHEABLE_COMMANDS = new Set<string>(
+  Object.entries(COMMAND_SCHEMA)
+    .filter(([, s]) => s.offlineCacheable)
+    .map(([cmd]) => cmd),
+);
 
 /**
  * Fetches all purchased bundles from the Humble Bundle account (`/home/library` + `filterUserLibrary`).
@@ -1649,10 +1721,13 @@ export async function getAllBundles(
       b.gamekey && targetBundleKeys.has(b.gamekey.toLowerCase())
     )
     : existingDiskBundles;
+  const hasAllRequestedOffline = !targetBundleKeys ||
+    offlineBundles.length >= targetBundleKeys.size;
   if (
     !options.update &&
     !options.forceUpdate &&
     offlineBundles.length > 0 &&
+    hasAllRequestedOffline &&
     (!options.authToken || OFFLINE_CACHEABLE_COMMANDS.has(cmd))
   ) {
     totals.bundles = offlineBundles.length;
@@ -1664,12 +1739,7 @@ export async function getAllBundles(
   }
   const rawRequestedKeys = (options.bundleKey ?? [])
     .flatMap((entry) => entry.split(","))
-    .map((part) => {
-      const trimmed = part.trim();
-      const libMatch = trimmed.match(/\/home\/library\/((?:group\/)?[^/?#]+)/i);
-      if (libMatch?.[1]) return libMatch[1].trim();
-      return normalizeBundleKey(trimmed);
-    })
+    .map((part) => normalizeBundleKey(part))
     .filter(Boolean);
   const allTargetsAreExplicitUuids = rawRequestedKeys.length > 0 &&
     rawRequestedKeys.every((k) => isMigratedPlatformKey(k));
@@ -1723,15 +1793,15 @@ export async function getAllBundles(
       try {
         libProps = await fetchUserLibraryProps(options);
       } catch (err) {
-        if (existingDiskBundles.length > 0 && !options.update) {
+        if (offlineBundles.length > 0 && !options.update) {
           progressDebug(
             progress,
             `Network error fetching library (${
               err instanceof Error ? err.message : String(err)
             }); falling back to cached bundles.json`,
           );
-          totals.bundles = existingDiskBundles.length;
-          return sortBundlesByCreatedDesc(existingDiskBundles);
+          totals.bundles = offlineBundles.length;
+          return sortBundlesByCreatedDesc(offlineBundles);
         }
         throw err;
       }
@@ -1768,7 +1838,8 @@ export async function getAllBundles(
   }
 
   const needsKeyOnlyBundles = cmd === COMMANDS.bundles ||
-    cmd === COMMANDS.unclaimed;
+    cmd === COMMANDS.unclaimed ||
+    Boolean(options.externalLinks);
   const cachedKeysLower = new Set(
     cachedBundles.map((b) => b.gamekey.toLowerCase()),
   );
@@ -1889,7 +1960,7 @@ export async function getAllBundles(
     if (targetBundleKeys) {
       const mergedMap = new Map<string, Bundle>();
       for (const b of existingDiskBundles) {
-        if (isMigratedPlatformKey(b.gamekey)) {
+        if (b.gamekey) {
           mergedMap.set(b.gamekey.toLowerCase(), b);
         }
       }
@@ -2014,7 +2085,7 @@ export function convertVaultItemsToTroves(
  * @returns Array of Trove items
  */
 export async function getAllTroves(options: Options): Promise<Trove[]> {
-  if (!options.update) {
+  if (!options.update && !options.forceUpdate) {
     const cachedTroves = await readJsonFile<Trove[]>(
       options.downloadFolder,
       "troves.json",
@@ -2062,7 +2133,6 @@ function fetchVaultSignedMapBatched(
             if (idx !== -1) pendingVaultBatches.splice(idx, 1);
             flushSignedBatch(
               b,
-              vaultSignedUrlsCache,
               "getVaultSignedUrls",
               LIBRARY_PATH,
               (res) =>
@@ -2138,6 +2208,7 @@ export async function sendCompletionWebhook(
   command: string,
   totals: Totals,
   progress?: MultiBarWrapper,
+  customHeaders?: string[],
 ): Promise<boolean> {
   try {
     const payload = JSON.stringify({
@@ -2146,14 +2217,23 @@ export async function sendCompletionWebhook(
       timestamp: new Date().toISOString(),
       totals,
     });
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "User-Agent": userAgent,
+    };
+    for (const raw of customHeaders ?? []) {
+      const idx = raw.indexOf(":");
+      if (idx > 0) {
+        const name = raw.slice(0, idx).trim();
+        const val = raw.slice(idx + 1).trim();
+        if (name) headers[name] = val;
+      }
+    }
     const resp = await fetchWithRetry(
       webhookUrl,
       {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "User-Agent": userAgent,
-        },
+        headers,
         body: payload,
       },
       2,

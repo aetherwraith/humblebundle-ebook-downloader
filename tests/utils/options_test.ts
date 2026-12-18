@@ -2,7 +2,9 @@ import { assert, assertEquals } from "@std/assert";
 import {
   applyConfigAndEnv,
   findClosestCliFlag,
+  findClosestCommand,
   generateShellCompletion,
+  handleUnknownCliArg,
   initializeOptionsToSave,
   isOptionExplicitlySet,
   isOptionValueEqual,
@@ -271,4 +273,42 @@ Deno.test("isOptionExplicitlySet - ignores attached short values and flag argume
   assertEquals(isOptionExplicitlySet("platform", ["-d/tmp/out"]), false);
   assertEquals(isOptionExplicitlySet("dryRun", ["--filter", "-n"]), false);
   assertEquals(findClosestCliFlag("--dryrun"), "--dry-run");
+  assertEquals(findClosestCommand("eboks"), "ebooks");
+  assertEquals(handleUnknownCliArg("--help"), true);
+  assertEquals(handleUnknownCliArg("-h"), true);
+  assertEquals(handleUnknownCliArg("--retries"), true);
+  assertEquals(handleUnknownCliArg("--limit"), true);
+});
+
+Deno.test("applyConfigAndEnv - resolves named profile from config.profiles", () => {
+  const options: Options = {
+    _: [],
+    downloadFolder: "",
+    authToken: "",
+    dedup: true,
+    bundleFolders: true,
+    productFolders: true,
+    humanFileNames: false,
+    parallel: 5,
+    format: ["epub"],
+    platform: ["ebook"],
+    videoQuality: ["best"],
+    profile: "comics",
+  };
+  applyConfigAndEnv(options, ["--profile", "comics"], {}, {
+    parallel: 3,
+    profiles: {
+      comics: {
+        command: "ebooks",
+        downloadFolder: "/tmp/comics",
+        format: ["cbz", "cbr"],
+        comicInfo: true,
+      },
+    },
+  });
+  assertEquals(options.downloadFolder, "/tmp/comics");
+  assertEquals(options.format, ["cbz", "cbr"]);
+  assertEquals(options.comicInfo, true);
+  assertEquals(options.parallel, 3);
+  assertEquals(options._, ["ebooks"]);
 });

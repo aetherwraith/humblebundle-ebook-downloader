@@ -8,6 +8,7 @@ export interface Checksums {
   hashErrors?: number;
   verifiedSize?: number;
   verifiedMtime?: number;
+  failedApiHash?: string;
 }
 
 export interface Bundle {

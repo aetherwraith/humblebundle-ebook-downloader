@@ -40,6 +40,11 @@ export class BandwidthLimiter {
         }, waitMs);
         const onAbort = () => {
           clearTimeout(timer);
+          // Refund this worker's unused reservation without wiping sibling reservations
+          this.nextAvailableMs = Math.max(
+            Date.now(),
+            this.nextAvailableMs - durationMs,
+          );
           reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
         };
         signal?.addEventListener("abort", onAbort, { once: true });
@@ -50,9 +55,16 @@ export class BandwidthLimiter {
 
 export const globalBandwidthLimiter = new BandwidthLimiter(0);
 
+export interface StreamProgressOptions {
+  onBytes?: (bytes: number) => void;
+  stallTimeoutMs?: number;
+  onStall?: () => void;
+}
+
 /**
  * TransformStream that passes through Uint8Array chunks while tracking
- * bytes transferred on an active progress bar and optionally applying bandwidth rate limiting.
+ * bytes transferred on an active progress bar, optionally applying bandwidth rate limiting
+ * and an inactivity stall watchdog.
  */
 export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
   constructor(
@@ -63,9 +75,35 @@ export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
     colour: (str: string) => string,
     limiter?: BandwidthLimiter,
     signal?: AbortSignal,
+    opts?: StreamProgressOptions,
   ) {
     let progressBar: SingleBarWrapper | undefined;
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearStallTimer = () => {
+      if (stallTimer !== undefined) {
+        clearTimeout(stallTimer);
+        stallTimer = undefined;
+      }
+    };
+
+    const armStallTimer = () => {
+      clearStallTimer();
+      if (opts?.stallTimeoutMs && opts.stallTimeoutMs > 0 && opts.onStall) {
+        stallTimer = setTimeout(() => {
+          stallTimer = undefined;
+          opts.onStall?.();
+        }, opts.stallTimeoutMs);
+        try {
+          Deno.unrefTimer(stallTimer as unknown as number);
+        } catch {
+          // Ignore if unrefTimer unavailable
+        }
+      }
+    };
+
     const cleanupBar = () => {
+      clearStallTimer();
       if (progressBar) {
         progress.remove(progressBar);
         progressBar = undefined;
@@ -78,16 +116,19 @@ export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
           file: colour(`${operation}: ${basename(file)}`),
           type: "bytes",
         });
+        armStallTimer();
       },
       async transform(
         chunk: Uint8Array,
         controller: TransformStreamDefaultController<Uint8Array>,
       ) {
         try {
+          armStallTimer();
           if (limiter) {
             await limiter.consume(chunk.byteLength, signal);
           }
           progressBar?.increment(chunk.byteLength);
+          opts?.onBytes?.(chunk.byteLength);
           controller.enqueue(chunk);
         } catch (err) {
           cleanupBar();
