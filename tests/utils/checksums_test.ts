@@ -198,7 +198,7 @@ Deno.test("checkSignatureMatch - tracks hashErrors and prevents re-downloading w
     } as unknown as MultiBarWrapper;
     const totals = { checksums: 0, hashErrors: 0 } as Totals;
 
-    // 1st check: file is not in checksums.json yet, hashes disk file, sees mismatch against API -> records hashErrors = 1, returns false
+    // 1st check: pre-existing corrupt local file fails checkSignatureMatch -> records hashErrors = 1 with acceptedApiMismatch = false
     const firstCheck = await checkSignatureMatch(
       download,
       checksums,
@@ -209,21 +209,49 @@ Deno.test("checkSignatureMatch - tracks hashErrors and prevents re-downloading w
     assertEquals(totals.hashErrors, 1);
     assertEquals(checksums["mismatched_api_book.epub"]?.hashErrors, 1);
     assertEquals(
+      checksums["mismatched_api_book.epub"]?.acceptedApiMismatch,
+      false,
+    );
+    assertEquals(
       checksums["mismatched_api_book.epub"]?.verifiedSize,
       stat.size,
     );
 
-    // 2nd check (next run, or if same file on disk): sees hashErrors > 0 and file on disk still matches cached hash, size & mtime -> returns true (zero-read fast path!)
-    const checksumsBeforeSecond = totals.checksums;
-    const secondCheck = await checkSignatureMatch(
+    // 2nd check before a fresh download completes: MUST NOT skip pre-existing corrupt local file!
+    const stillCorruptCheck = await checkSignatureMatch(
       download,
       checksums,
       progress,
       totals,
     );
-    assertEquals(secondCheck, true);
-    assertEquals(totals.hashErrors, 1); // Did not increment again
-    assertEquals(totals.checksums, checksumsBeforeSecond); // Fast path skipped re-hashing from disk!
+    assertEquals(stillCorruptCheck, false);
+
+    // Simulate a fresh complete CDN download completing with the same API hash mismatch (`acceptedApiMismatch: true`)
+    checksums["mismatched_api_book.epub"].acceptedApiMismatch = true;
+    const checksumsBeforeThird = totals.checksums;
+    const errorsBeforeThird = totals.hashErrors;
+    const thirdCheck = await checkSignatureMatch(
+      download,
+      checksums,
+      progress,
+      totals,
+    );
+    assertEquals(thirdCheck, true);
+    assertEquals(totals.hashErrors, errorsBeforeThird); // Did not increment again
+    assertEquals(totals.checksums, checksumsBeforeThird); // Zero-read fast path skipped re-hashing!
+
+    // If Humble later updates the API expected hash, the recorded mismatch MUST be invalidated!
+    const updatedDownload: DownloadInfo = {
+      ...download,
+      sha1: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    };
+    const updatedCheck = await checkSignatureMatch(
+      updatedDownload,
+      checksums,
+      progress,
+      totals,
+    );
+    assertEquals(updatedCheck, false);
   } finally {
     await Deno.remove(tempFile).catch(() => {});
   }
@@ -431,9 +459,9 @@ Deno.test("validateFileStructure - validates PDF and ZIP/EPUB headers and traile
     await Deno.writeFile(zipNoCd, noCdBytes);
     assertEquals((await validateFileStructure(zipNoCd)).valid, false);
 
-    // Valid ZIP with PK\x03\x04 + PK\x01\x02 + PK\x05\x06
+    // Valid ZIP with PK\x03\x04 + PK\x01\x02 + PK\x05\x06 (exact 22-byte EOCD at end)
     const zipWithCd = `${tempDir}/with_cd.zip`;
-    const withCdBytes = new Uint8Array(64);
+    const withCdBytes = new Uint8Array(62);
     withCdBytes.set([0x50, 0x4b, 0x03, 0x04], 0);
     withCdBytes.set([0x50, 0x4b, 0x01, 0x02], 20);
     withCdBytes.set([0x50, 0x4b, 0x05, 0x06], 40);
@@ -442,6 +470,20 @@ Deno.test("validateFileStructure - validates PDF and ZIP/EPUB headers and traile
     withCdView.setUint32(40 + 16, 20, true);
     await Deno.writeFile(zipWithCd, withCdBytes);
     assertEquals((await validateFileStructure(zipWithCd)).valid, true);
+
+    // Empty 22-byte .epub MUST fail under deepArchiveCheck=true (missing META-INF/container.xml)
+    const emptyEpub = `${tempDir}/empty.epub`;
+    const emptyEpubBytes = new Uint8Array(22);
+    emptyEpubBytes.set([0x50, 0x4b, 0x05, 0x06], 0);
+    await Deno.writeFile(emptyEpub, emptyEpubBytes);
+    assertEquals((await validateFileStructure(emptyEpub, true)).valid, false);
+
+    // Invalid CBR magic PK\x03\x06 must fail
+    const badCbr = `${tempDir}/bad.cbr`;
+    const badCbrBytes = new Uint8Array(24);
+    badCbrBytes.set([0x50, 0x4b, 0x03, 0x06], 0);
+    await Deno.writeFile(badCbr, badCbrBytes);
+    assertEquals((await validateFileStructure(badCbr)).valid, false);
   } finally {
     await Deno.remove(tempDir, { recursive: true }).catch(() => {});
   }

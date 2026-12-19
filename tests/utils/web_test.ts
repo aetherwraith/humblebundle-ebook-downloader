@@ -1,5 +1,6 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import {
+  buildWebhookRequest,
   convertLibraryItemToBundle,
   convertVaultItemsToTroves,
   encodeRfc3986Path,
@@ -335,4 +336,51 @@ Deno.test("resolveFlightRefs - unescapes $$ prefixes, decodes $D dates, and guar
   assertEquals(resolved.title, "$100 Startup");
   assertEquals(resolved.date, "2026-01-15T00:00:00Z");
   assertEquals(resolved.self, undefined);
+});
+
+Deno.test("parseRscStream - parses primitive JSON values and trims CRLF", () => {
+  const raw = new TextEncoder().encode("1:true\r\n2:null\r\n3:42\r\n");
+  const rows = parseRscStream(raw);
+  assertEquals(rows.get("1"), true);
+  assertEquals(rows.get("2"), null);
+  assertEquals(rows.get("3"), 42);
+});
+
+Deno.test("buildWebhookRequest - formats discord/slack/ntfy/gotify payloads and overrides headers case-insensitively", () => {
+  const totals = {
+    bundles: 5,
+    checksums: 0,
+    checksumsLoaded: 0,
+    hashErrors: 0,
+    preFilteredDownloads: 10,
+    filteredDownloads: 10,
+    removedFiles: 0,
+    removedChecksums: 0,
+    downloads: 3,
+    doneDownloads: 3,
+    downloadedBytes: 2048,
+    failedDownloads: [],
+  };
+
+  const discord = buildWebhookRequest("ebooks", totals, "discord", [
+    "content-type: application/vnd.custom+json",
+    "X-API-Key: secret",
+  ]);
+  assertEquals(
+    discord.headers.get("Content-Type"),
+    "application/vnd.custom+json",
+  );
+  assertEquals(discord.headers.get("X-API-Key"), "secret");
+  const discordJson = JSON.parse(discord.body);
+  assertEquals(Array.isArray(discordJson.embeds), true);
+
+  const slack = buildWebhookRequest("ebooks", totals, "slack");
+  assertEquals(typeof JSON.parse(slack.body).text, "string");
+
+  const ntfy = buildWebhookRequest("ebooks", totals, "ntfy");
+  assertEquals(ntfy.headers.get("Title"), "Humble Bundle Sync (ebooks)");
+  assertEquals(ntfy.body.includes("3/3 downloaded"), true);
+
+  const gotify = buildWebhookRequest("ebooks", totals, "gotify");
+  assertEquals(JSON.parse(gotify.body).priority, 4);
 });

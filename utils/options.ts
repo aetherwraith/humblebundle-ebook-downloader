@@ -1,6 +1,6 @@
 import { cyan, green, red, yellow } from "@std/fmt/colors";
 import { exists } from "@std/fs/exists";
-import { basename, dirname, resolve } from "@std/path";
+import { resolve } from "@std/path";
 import {
   CookieExpiryInfo,
   normalizeAudioFormat,
@@ -30,9 +30,10 @@ import {
   SUPPORTED_AUDIO_FORMATS,
   SUPPORTED_FORMATS,
   SUPPORTED_VIDEO_QUALITIES,
+  SUPPORTED_WEBHOOK_FORMATS,
   version,
 } from "./constants.ts";
-import { readJsonFile, writeJsonFile } from "./fsStore.ts";
+import { readJsonFile, readJsonFileStrict, writeJsonFile } from "./fsStore.ts";
 
 import { Options } from "../types/general.ts";
 import { Platform } from "../types/bundle.ts";
@@ -168,8 +169,15 @@ export function findClosestCliFlag(arg: string): string | undefined {
   const flag = arg.split("=")[0];
   let best: string | undefined;
   let bestDist = Infinity;
+  const isSingleDashLongTypo = flag.startsWith("-") && !flag.startsWith("--") &&
+    flag.length > 2;
   for (const candidate of SUGGESTABLE_CLI_FLAGS) {
-    if (flag.startsWith("--") !== candidate.startsWith("--")) continue;
+    if (
+      !isSingleDashLongTypo &&
+      flag.startsWith("--") !== candidate.startsWith("--")
+    ) {
+      continue;
+    }
     const d = levenshtein(flag, candidate);
     if (d < bestDist) {
       bestDist = d;
@@ -217,6 +225,22 @@ function kebabToCamelCase(key: string): string {
   return key.replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
 }
 
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+function normalizeConfigKeys(
+  raw: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [rawKey, value] of Object.entries(raw)) {
+    if (rawKey === "profiles") continue;
+    const key = rawKey.includes("-") ? kebabToCamelCase(rawKey) : rawKey;
+    out[key] = value;
+  }
+  return out;
+}
+
 /**
  * Applies settings from `.humblerc.json` and `HUMBLE_*` environment variables
  * for any option not explicitly provided via CLI flags.
@@ -234,50 +258,99 @@ export function applyConfigAndEnv(
   const explicitFlags = passedFlags ?? buildExplicitFlagSet(args);
   const configuredKeys = new Set<string>();
 
-  // Resolve optional named profile (`--profile <name>` or `HUMBLE_PROFILE`)
-  const profileName = options.profile?.trim() || env.HUMBLE_PROFILE?.trim();
-  let effectiveConfig: Record<string, unknown> = { ...configObj };
+  // Resolve optional named profile (`--profile <name>`, `HUMBLE_PROFILE`, or base config `profile`)
+  const baseProfile = typeof configObj.profile === "string"
+    ? configObj.profile.trim()
+    : "";
+  const profileName = options.profile?.trim() || env.HUMBLE_PROFILE?.trim() ||
+    baseProfile;
+  let effectiveConfig: Record<string, unknown> = normalizeConfigKeys(
+    configObj as Record<string, unknown>,
+  );
   if (profileName) {
     const profilesMap = configObj.profiles;
     if (
-      !profilesMap ||
-      typeof profilesMap !== "object" ||
+      !isPlainObject(profilesMap) ||
       !Object.hasOwn(profilesMap, profileName)
     ) {
-      const available = profilesMap && typeof profilesMap === "object"
+      const available = isPlainObject(profilesMap)
         ? Object.keys(profilesMap).join(", ")
         : "none";
       optionError(
         `Config profile "${profileName}" not found (available: ${available})`,
       );
     } else {
-      effectiveConfig = { ...effectiveConfig, ...profilesMap[profileName] };
+      const selectedProfile = profilesMap[profileName];
+      if (!isPlainObject(selectedProfile)) {
+        optionError(
+          `Config profile "${profileName}" must be a JSON object`,
+        );
+      } else {
+        effectiveConfig = {
+          ...effectiveConfig,
+          ...normalizeConfigKeys(selectedProfile),
+        };
+      }
     }
   }
 
   // 1. Apply .humblerc.json (and selected profile) values if not explicitly set on CLI
-  for (const [rawKey, value] of Object.entries(effectiveConfig)) {
-    if (rawKey === "profiles") continue;
-    if (rawKey === "command" && typeof value === "string") {
+  for (const [key, value] of Object.entries(effectiveConfig)) {
+    if (key === "command" && typeof value === "string") {
       if (!options._ || options._.length === 0) {
         options._ = [value];
       }
       continue;
     }
-    const key = rawKey.includes("-") ? kebabToCamelCase(rawKey) : rawKey;
     const schema = OPTION_SCHEMA[key];
     if (!schema && !options.json) {
       console.warn(
         yellow(
-          `Warning: Unrecognized config key "${rawKey}" in .humblerc.json`,
+          `Warning: Unrecognized config key "${key}" in .humblerc.json`,
         ),
       );
     }
     if (
       value !== undefined && !isOptionExplicitlySet(key, args, explicitFlags)
     ) {
-      if (schema?.type === "string[]" && typeof value === "string") {
-        options[key] = value.split(",").map((s) => s.trim()).filter(Boolean);
+      if (schema?.type === "string[]") {
+        if (Array.isArray(value)) {
+          options[key] = value.map((v) => String(v));
+        } else if (typeof value === "string") {
+          options[key] = key === "webhookHeader"
+            ? (value.trim() ? [value.trim()] : [])
+            : value.split(",").map((s) => s.trim()).filter(Boolean);
+        } else {
+          optionError(`Invalid config value for "${key}": expected string[]`);
+        }
+      } else if (schema?.type === "boolean") {
+        if (typeof value === "boolean") {
+          options[key] = value;
+        } else if (typeof value === "string") {
+          const lower = value.trim().toLowerCase();
+          if (lower === "true" || lower === "1" || lower === "yes") {
+            options[key] = true;
+          } else if (lower === "false" || lower === "0" || lower === "no") {
+            options[key] = false;
+          } else {
+            optionError(
+              `Invalid boolean config value for "${key}": "${value}"`,
+            );
+          }
+        } else {
+          optionError(`Invalid boolean config value for "${key}"`);
+        }
+      } else if (schema?.type === "number") {
+        const num = typeof value === "number" ? value : Number(value);
+        if (!Number.isFinite(num)) {
+          optionError(`Invalid numeric config value for "${key}": "${value}"`);
+        }
+        options[key] = num;
+      } else if (schema?.type === "string") {
+        if (typeof value !== "string") {
+          optionError(`Invalid string config value for "${key}"`);
+        }
+        options[key] = value;
       } else {
         options[key] = value;
       }
@@ -301,10 +374,11 @@ export function applyConfigAndEnv(
       options[optKey] = lower === "true" || lower === "1" || lower === "yes";
       configuredKeys.add(optKey);
     } else if (schema.type === "string[]") {
-      options[optKey] = rawVal
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
+      // HTTP headers may legitimately contain commas (e.g. `Accept: text/html, application/json`);
+      // split HUMBLE_WEBHOOK_HEADER on newlines instead of commas.
+      options[optKey] = optKey === "webhookHeader"
+        ? rawVal.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+        : rawVal.split(",").map((s) => s.trim()).filter(Boolean);
       configuredKeys.add(optKey);
     } else if (schema.type === "number") {
       const num = Number(rawVal);
@@ -344,9 +418,13 @@ export async function checkOptions(options: Options): Promise<void> {
     Deno.exit(0);
   }
 
-  // Fast-path `completions` before touching .humblerc.json, env, or cookie.txt
+  // Fast-path `completions` (and `completion` alias) before touching .humblerc.json, env, or cookie.txt
   const firstPositional = options._?.[0]?.toString().toLowerCase();
-  if (firstPositional === COMMANDS.completions) {
+  if (
+    firstPositional === COMMANDS.completions ||
+    (firstPositional &&
+      COMMAND_ALIASES[firstPositional] === COMMANDS.completions)
+  ) {
     validateInitialOptions(options);
     return;
   }
@@ -360,16 +438,26 @@ export async function checkOptions(options: Options): Promise<void> {
     // Ignore if --allow-env is not granted
   }
   const explicitConfigPath = options.config || envConfigPath;
-  if (explicitConfigPath) {
-    if (!(await exists(explicitConfigPath))) {
-      optionError(`Config file not found: "${explicitConfigPath}"`);
+  const loadStrictConfig = async (
+    cfgPath: string,
+  ): Promise<Partial<Options>> => {
+    const res = await readJsonFileStrict<unknown>(cfgPath);
+    if (!res.exists) {
+      optionError(`Config file not found: "${cfgPath}"`);
     }
-    rcConfig = await readJsonFile<Partial<Options>>(
-      dirname(resolve(explicitConfigPath)),
-      basename(explicitConfigPath),
-    );
+    if (res.error) {
+      optionError(`Failed to parse config file "${cfgPath}": ${res.error}`);
+    }
+    if (!isPlainObject(res.data)) {
+      optionError(`Config file "${cfgPath}" must contain a JSON object`);
+    }
+    return res.data as Partial<Options>;
+  };
+
+  if (explicitConfigPath) {
+    rcConfig = await loadStrictConfig(resolve(explicitConfigPath));
   } else if (await exists(".humblerc.json")) {
-    rcConfig = await readJsonFile<Partial<Options>>(".", ".humblerc.json");
+    rcConfig = await loadStrictConfig(resolve(".humblerc.json"));
   } else {
     try {
       const configBase = Deno.env.get("XDG_CONFIG_HOME") ||
@@ -380,15 +468,13 @@ export async function checkOptions(options: Options): Promise<void> {
           ? resolve(Deno.env.get("USERPROFILE")!, ".config")
           : "");
       if (configBase) {
-        const globalCfgDir = resolve(
+        const globalCfgPath = resolve(
           configBase,
           "humblebundle-ebook-downloader",
+          "config.json",
         );
-        if (await exists(resolve(globalCfgDir, "config.json"))) {
-          rcConfig = await readJsonFile<Partial<Options>>(
-            globalCfgDir,
-            "config.json",
-          );
+        if (await exists(globalCfgPath)) {
+          rcConfig = await loadStrictConfig(globalCfgPath);
         }
       }
     } catch {
@@ -444,10 +530,14 @@ export async function checkOptions(options: Options): Promise<void> {
     }
     for (const candidate of cookieCandidates) {
       if (await exists(candidate)) {
-        const cookieContent = await Deno.readTextFile(candidate);
-        detectedCookieExpiry = parseCookieExpiry(cookieContent);
-        options.authToken = parseCookieInput(cookieContent);
-        if (options.authToken) break;
+        try {
+          const cookieContent = await Deno.readTextFile(candidate);
+          detectedCookieExpiry = parseCookieExpiry(cookieContent);
+          options.authToken = parseCookieInput(cookieContent);
+          if (options.authToken) break;
+        } catch {
+          // Ignore unreadable or directory cookie.txt candidates
+        }
       }
     }
   }
@@ -594,11 +684,42 @@ export function initializeOptionsToSave(): Partial<Options> {
   return saved;
 }
 
-function splitCommaValues(values?: string[]): string[] {
-  return (values ?? [])
-    .flatMap((v) => String(v).split(","))
-    .map((v) => v.trim())
-    .filter(Boolean);
+function splitCommaValues(values?: unknown): string[] {
+  const arr = Array.isArray(values)
+    ? values
+    : values !== undefined && values !== null
+    ? [values]
+    : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of arr) {
+    for (const part of String(item).split(",")) {
+      const trimmed = part.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeArrayOption(key: string, values?: unknown): string[] {
+  const raw = splitCommaValues(values);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const v of raw) {
+    const norm = key === "audioFormat"
+      ? normalizeAudioFormat(v)
+      : key === "videoQuality"
+      ? normalizeVideoQuality(v)
+      : v.toLowerCase();
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
 }
 
 function validateNumericOption(
@@ -606,20 +727,24 @@ function validateNumericOption(
   flagName: string,
   minValue: number,
   exclusive = false,
+  integer = false,
 ): void {
   if (
     typeof val !== "number" ||
     !Number.isFinite(val) ||
+    (integer && !Number.isInteger(val)) ||
     (exclusive ? val <= minValue : val < minValue)
   ) {
     optionError(`Invalid ${flagName} value: "${val}"`);
   }
 }
 
+const VALID_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9a-zA-Z]+$/;
+
 /**
  * Validates option values against supported constraints and handles saved differences.
  */
-function processOptions(
+export function processOptions(
   options: Options,
   savedOptions: Options,
   optionsToSave: Partial<Options>,
@@ -628,7 +753,7 @@ function processOptions(
 ): void {
   const passedFlags = existingPassedFlags ?? buildExplicitFlagSet(Deno.args);
 
-  validateNumericOption(options.parallel, "--parallel", 0, true);
+  validateNumericOption(options.parallel, "--parallel", 1, false, true);
   if (options.trashMaxAge !== undefined) {
     validateNumericOption(options.trashMaxAge, "--trash-max-age", 0);
   }
@@ -639,16 +764,28 @@ function processOptions(
     validateNumericOption(options.stallTimeout, "--stall-timeout", 0);
   }
   if (options.retries !== undefined) {
-    validateNumericOption(options.retries, "--retries", 1);
+    validateNumericOption(options.retries, "--retries", 1, false, true);
   }
   if (options.limit !== undefined) {
-    validateNumericOption(options.limit, "--limit", 0, true);
+    validateNumericOption(options.limit, "--limit", 1, false, true);
   }
-  if (options.maxBytes && parseSize(options.maxBytes) === undefined) {
-    optionError(`Invalid --max-bytes value: "${options.maxBytes}"`);
+  if (options.maxBytes !== undefined && options.maxBytes !== "") {
+    const parsed = parseSize(options.maxBytes);
+    if (parsed === undefined || parsed <= 0) {
+      optionError(`Invalid --max-bytes value: "${options.maxBytes}"`);
+    }
   }
-  if (options.rateLimit && parseSize(options.rateLimit) === undefined) {
-    optionError(`Invalid --rate-limit value: "${options.rateLimit}"`);
+  if (options.minFreeSpace !== undefined && options.minFreeSpace !== "") {
+    const parsed = parseSize(options.minFreeSpace);
+    if (parsed === undefined || parsed <= 0) {
+      optionError(`Invalid --min-free-space value: "${options.minFreeSpace}"`);
+    }
+  }
+  if (options.rateLimit !== undefined && options.rateLimit !== "") {
+    const parsed = parseSize(options.rateLimit);
+    if (parsed === undefined || parsed <= 0) {
+      optionError(`Invalid --rate-limit value: "${options.rateLimit}"`);
+    }
   }
   if (options.webhook) {
     try {
@@ -663,10 +800,32 @@ function processOptions(
       optionError(`Invalid --webhook URL: "${options.webhook}"`);
     }
   }
+  if (options.webhookFormat !== undefined) {
+    options.webhookFormat = options.webhookFormat
+      .trim()
+      .toLowerCase() as Options["webhookFormat"];
+    if (
+      !(SUPPORTED_WEBHOOK_FORMATS as readonly string[]).includes(
+        options.webhookFormat ?? "",
+      )
+    ) {
+      optionError(
+        `Invalid --webhook-format value: "${options.webhookFormat}" (expected ${
+          SUPPORTED_WEBHOOK_FORMATS.join(", ")
+        })`,
+      );
+    }
+  }
   if (options.webhookHeader && options.webhookHeader.length > 0) {
     for (const h of options.webhookHeader) {
       const colonIdx = h.indexOf(":");
-      if (colonIdx <= 0 || !h.slice(0, colonIdx).trim()) {
+      const headerName = colonIdx > 0 ? h.slice(0, colonIdx).trim() : "";
+      const headerValue = colonIdx > 0 ? h.slice(colonIdx + 1) : "";
+      if (
+        colonIdx <= 0 ||
+        !VALID_HEADER_NAME_RE.test(headerName) ||
+        /[\r\n]/.test(headerValue)
+      ) {
         optionError(
           `Invalid --webhook-header value: "${h}" (expected "Name: Value")`,
         );
@@ -686,39 +845,58 @@ function processOptions(
     }
   }
 
-  if (options.minSize && parseSize(options.minSize) === undefined) {
+  const parsedMinSize = options.minSize
+    ? parseSize(options.minSize)
+    : undefined;
+  if (options.minSize && parsedMinSize === undefined) {
     optionError(`Invalid --min-size value: "${options.minSize}"`);
   }
-  if (options.maxSize && parseSize(options.maxSize) === undefined) {
+  const parsedMaxSize = options.maxSize
+    ? parseSize(options.maxSize)
+    : undefined;
+  if (options.maxSize && parsedMaxSize === undefined) {
     optionError(`Invalid --max-size value: "${options.maxSize}"`);
   }
-  if (options.since && parseDateOption(options.since, false) === undefined) {
+  if (
+    parsedMinSize !== undefined &&
+    parsedMaxSize !== undefined &&
+    parsedMinSize > parsedMaxSize
+  ) {
+    optionError(
+      `--min-size (${options.minSize}) cannot be greater than --max-size (${options.maxSize})`,
+    );
+  }
+  const parsedSince = options.since
+    ? parseDateOption(options.since, false)
+    : undefined;
+  if (options.since && parsedSince === undefined) {
     optionError(`Invalid --since date: "${options.since}"`);
   }
-  if (options.before && parseDateOption(options.before, true) === undefined) {
+  const parsedBefore = options.before
+    ? parseDateOption(options.before, true)
+    : undefined;
+  if (options.before && parsedBefore === undefined) {
     optionError(`Invalid --before date: "${options.before}"`);
   }
+  if (parsedSince && parsedBefore && parsedSince > parsedBefore) {
+    optionError(
+      `--since (${options.since}) cannot be after --before (${options.before})`,
+    );
+  }
+
+  const normalizedArrayKeys = new Set([
+    "format",
+    "audioFormat",
+    "videoQuality",
+    "platform",
+  ]);
+  const isTroveCmd = options.command === COMMANDS.trove ||
+    options.command === COMMANDS.cleanupTrove;
 
   for (const key of Object.keys(OPTION_SCHEMA)) {
-    const isTroveCmd = options.command === COMMANDS.trove ||
-      options.command === COMMANDS.cleanupTrove;
     // Normalize current CLI/env values before diffing against options.json
-    if (key === "format") {
-      options.format = splitCommaValues(options.format).map((f) =>
-        f.toLowerCase()
-      );
-    } else if (key === "audioFormat") {
-      options.audioFormat = splitCommaValues(options.audioFormat).map((f) =>
-        normalizeAudioFormat(f)
-      );
-    } else if (key === "videoQuality") {
-      options.videoQuality = splitCommaValues(options.videoQuality).map((q) =>
-        normalizeVideoQuality(q)
-      );
-    } else if (key === "platform") {
-      options.platform = splitCommaValues(options.platform).map((p) =>
-        p.toLowerCase()
-      );
+    if (normalizedArrayKeys.has(key)) {
+      options[key] = normalizeArrayOption(key, options[key]);
     }
 
     if (!OPTION_SCHEMA[key].noSave && !(key === "platform" && isTroveCmd)) {
@@ -732,34 +910,25 @@ function processOptions(
       );
     }
 
+    if (normalizedArrayKeys.has(key)) {
+      options[key] = normalizeArrayOption(key, options[key]);
+    }
+
     switch (key) {
       case "format":
-        options.format = splitCommaValues(options.format).map((f) =>
-          f.toLowerCase()
-        );
         checkArrayOption(options.format, SUPPORTED_FORMATS);
         break;
       case "audioFormat":
-        options.audioFormat = splitCommaValues(options.audioFormat).map((f) =>
-          normalizeAudioFormat(f)
-        );
-        checkArrayOption(options.audioFormat, SUPPORTED_AUDIO_FORMATS);
+        checkArrayOption(options.audioFormat ?? [], SUPPORTED_AUDIO_FORMATS);
         break;
       case "videoQuality":
-        options.videoQuality = splitCommaValues(options.videoQuality).map((q) =>
-          normalizeVideoQuality(q)
-        );
         checkArrayOption(options.videoQuality, SUPPORTED_VIDEO_QUALITIES);
         break;
       case "platform":
-        options.platform = splitCommaValues(options.platform).map((p) =>
-          p.toLowerCase()
-        );
         if (isTroveCmd) {
           const trovePlatforms = Object.values(TrovePlatform) as string[];
-          const hasOnlyValidTrovePlatforms = options.platform.every((p) =>
-            trovePlatforms.includes(p)
-          );
+          const hasOnlyValidTrovePlatforms = options.platform.length > 0 &&
+            options.platform.every((p) => trovePlatforms.includes(p));
           if (
             !isOptionExplicitlySet("platform", Deno.args, passedFlags) &&
             (!configuredKeys?.has("platform") || !hasOnlyValidTrovePlatforms)
@@ -831,35 +1000,41 @@ function handleOptionDifferences(
   if (options[key] !== undefined) {
     optionsToSave[key] = options[key];
   }
+  const isArrayKey = key === "format" ||
+    key === "audioFormat" ||
+    key === "videoQuality" ||
+    key === "platform";
+  const normalizedSaved = Object.hasOwn(savedOptions, key)
+    ? (isArrayKey && Array.isArray(savedOptions[key])
+      ? normalizeArrayOption(key, savedOptions[key])
+      : savedOptions[key])
+    : undefined;
+
   if (
     Object.hasOwn(savedOptions, key) &&
-    !isOptionValueEqual(savedOptions[key], options[key])
+    !isOptionValueEqual(normalizedSaved, options[key])
   ) {
     const isExplicitCli = isOptionExplicitlySet(key, Deno.args, passedFlags);
     const isConfigured = Boolean(configuredKeys?.has(key));
     if (!isExplicitCli && !isConfigured) {
       // If not explicitly passed on CLI or via env/.humblerc.json, use the previously saved option
-      const restored = savedOptions[key];
-      if (
-        (key === "format" ||
-          key === "audioFormat" ||
-          key === "videoQuality" ||
-          key === "platform") &&
-        Array.isArray(restored)
-      ) {
-        const normalized = restored.map((v) => String(v).toLowerCase());
-        options[key] = normalized;
-        optionsToSave[key] = normalized;
+      if (isArrayKey && Array.isArray(savedOptions[key])) {
+        const normalized = normalizedSaved as string[];
+        if (normalized.length > 0) {
+          options[key] = normalized;
+          optionsToSave[key] = normalized;
+        }
       } else if (
         key === "parallel" &&
-        (typeof restored !== "number" ||
-          !Number.isFinite(restored) ||
-          restored <= 0)
+        (typeof normalizedSaved !== "number" ||
+          !Number.isFinite(normalizedSaved) ||
+          !Number.isInteger(normalizedSaved) ||
+          normalizedSaved < 1)
       ) {
         // Ignore corrupt saved parallel value
       } else {
-        options[key] = restored;
-        optionsToSave[key] = restored;
+        options[key] = normalizedSaved;
+        optionsToSave[key] = normalizedSaved;
       }
     } else if (
       isExplicitCli &&
@@ -871,12 +1046,12 @@ function handleOptionDifferences(
       // Explicitly passed on CLI in interactive terminal, prompt to confirm override
       const useNewValue = promptOptionChange(
         key,
-        savedOptions[key],
+        normalizedSaved,
         options[key],
       );
       if (!useNewValue?.toLowerCase()?.includes("y")) {
-        options[key] = savedOptions[key];
-        optionsToSave[key] = savedOptions[key];
+        options[key] = normalizedSaved;
+        optionsToSave[key] = normalizedSaved;
       }
     }
   }
@@ -908,15 +1083,18 @@ function optionError(message: string): void {
 }
 
 /**
- * Validates that an array only contains allowed values.
+ * Validates that an array is non-empty and only contains allowed values.
  */
 function checkArrayOption(values: string[], validValues: string[]): void {
-  if (!values.every((value) => validValues.includes(value))) {
+  if (
+    values.length === 0 ||
+    !values.every((value) => validValues.includes(value))
+  ) {
     optionError(
-      `${values} contains one or more invalid value. Supported values are ${
-        validValues.join(
-          ",",
-        )
+      `${
+        values.length === 0 ? "(empty)" : values.join(",")
+      } contains one or more invalid value. Supported values are ${
+        validValues.join(",")
       }`,
     );
   }
@@ -952,7 +1130,7 @@ export function usage(): void {
     const reqBadge = argRequired.includes(key) ? `${red("(Required)")} ` : "";
     console.log(`  ${green(flagStr)} ${reqBadge}${desc}`);
   }
-  console.log(`  ${green("-h, --help".padEnd(38))} Show this help message\n`);
+  console.log("");
 }
 
 /**
@@ -964,17 +1142,17 @@ export function generateShellCompletion(
 ): string {
   const detected = (shell || "").trim().toLowerCase() || "bash";
   const commands = Object.values(COMMANDS);
-  const longFlags: string[] = ["--help"];
-  const shortFlags: string[] = ["-h"];
+  const longFlags = new Set<string>();
+  const shortFlags = new Set<string>();
 
   for (const key of Object.keys(argDescriptions)) {
     const kebab = toKebabCase(key);
-    longFlags.push(`--${kebab}`);
-    if (argBooleans.includes(key)) {
-      longFlags.push(`--no-${kebab}`);
+    longFlags.add(`--${kebab}`);
+    if (argBooleans.includes(key) && key !== "help") {
+      longFlags.add(`--no-${kebab}`);
     }
     for (const a of getAliasList(key)) {
-      if (a.length === 1) shortFlags.push(`-${a}`);
+      if (a.length === 1) shortFlags.add(`-${a}`);
     }
   }
 
@@ -989,6 +1167,7 @@ export function generateShellCompletion(
     ].join(" "),
     videoQuality: SUPPORTED_VIDEO_QUALITIES.join(" "),
     sort: "size date name",
+    webhookFormat: SUPPORTED_WEBHOOK_FORMATS.join(" "),
   };
   const fnName = `_${sanitizeProgramVar(programName)}`;
 
@@ -1022,7 +1201,7 @@ export function generateShellCompletion(
       lines.push(
         `complete -c ${programName}${shortPart} -l ${kebab}${valPart} -d '${desc}'`,
       );
-      if (OPTION_SCHEMA[key]?.type === "boolean") {
+      if (OPTION_SCHEMA[key]?.type === "boolean" && key !== "help") {
         lines.push(
           `complete -c ${programName} -l no-${kebab} -d 'Disable ${kebab}'`,
         );
@@ -1050,7 +1229,7 @@ export function generateShellCompletion(
         ? ":file:_files"
         : "";
       if (short) {
-        const prefix = repeatable ? "*" : `'(-${short} --${kebab})'`;
+        const prefix = repeatable ? `'*'` : `'(-${short} --${kebab})'`;
         flagEntries.push(
           `${prefix}{-${short},--${kebab}}'[${desc}]${action}'`,
         );
@@ -1087,7 +1266,6 @@ ${fnName}() {
       return 0
       ;;
     -f|--format)
-      local IFS=$'\\n'
       set -f
       COMPREPLY=( $(compgen -W "${valueCompletions.format}" -- "\${cur}") )
       set +f
@@ -1115,6 +1293,10 @@ ${fnName}() {
       ;;
     --sort)
       COMPREPLY=( $(compgen -W "size date name" -- "\${cur}") )
+      return 0
+      ;;
+    --webhook-format)
+      COMPREPLY=( $(compgen -W "${valueCompletions.webhookFormat}" -- "\${cur}") )
       return 0
       ;;
   esac

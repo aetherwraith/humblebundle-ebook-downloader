@@ -1370,3 +1370,133 @@ Deno.test("filterEbooks - newer bundle edition replaces older edition at the sam
   assertEquals(res[0].sha1, "newhash");
   assertEquals(res[0].gameKey, "gk_new");
 });
+
+Deno.test("filterVideos & filterAudio - omits orphan companions on unmatched quality and ranks untagged MP3 ahead of lower-priority FLAC", () => {
+  const videoBundles: Bundle[] = [
+    {
+      gamekey: "gk_vid",
+      created: "2026-01-01T00:00:00Z",
+      product: { human_name: "Comedy Bundle", machine_name: "comedy" },
+      subproducts: [
+        {
+          human_name: "Special",
+          machine_name: "special",
+          url: "",
+          downloads: [
+            {
+              platform: Platform.Video,
+              machine_name: "special_vid",
+              download_struct: [
+                {
+                  name: "720p",
+                  file_size: 500,
+                  url: { web: "https://dl.humble.com/special_720p.mp4" },
+                },
+                {
+                  name: "Subtitles",
+                  file_size: 10,
+                  url: { web: "https://dl.humble.com/special_subtitles.zip" },
+                },
+              ],
+            } as unknown as Bundle["subproducts"][0]["downloads"][0],
+          ],
+        } as unknown as Bundle["subproducts"][0],
+      ],
+    } as unknown as Bundle,
+  ];
+  const totals: Totals = {
+    bundles: 0,
+    checksums: 0,
+    checksumsLoaded: 0,
+    hashErrors: 0,
+    preFilteredDownloads: 0,
+    filteredDownloads: 0,
+    removedFiles: 0,
+    removedChecksums: 0,
+    downloads: 0,
+    doneDownloads: 0,
+  };
+  // Requesting 1080p on a 720p-only special must return [] (no orphan subtitles.zip)
+  const vidRes = filterVideos(
+    videoBundles,
+    {
+      downloadFolder: "/tmp",
+      dedup: true,
+      videoQuality: ["1080p"],
+    } as Options,
+    totals,
+    mockProgress,
+  );
+  assertEquals(vidRes.length, 0);
+
+  // Untagged MP3 (`ost.zip`) in Bundle 1 must beat FLAC in Bundle 2 when `-a mp3,flac`
+  const audioBundles: Bundle[] = [
+    {
+      gamekey: "gk_a1",
+      created: "2024-01-01T00:00:00Z",
+      product: { human_name: "Audio 1", machine_name: "a1" },
+      subproducts: [
+        {
+          human_name: "OST",
+          machine_name: "ost_item",
+          url: "",
+          downloads: [
+            {
+              platform: Platform.Audio,
+              machine_name: "ost_dl",
+              download_struct: [
+                {
+                  name: "ZIP",
+                  file_size: 100,
+                  url: { web: "https://dl.humble.com/ost.zip" },
+                },
+                {
+                  name: "FLAC",
+                  file_size: 500,
+                  url: { web: "https://dl.humble.com/ost_flac.zip" },
+                },
+              ],
+            } as unknown as Bundle["subproducts"][0]["downloads"][0],
+          ],
+        } as unknown as Bundle["subproducts"][0],
+      ],
+    } as unknown as Bundle,
+    {
+      gamekey: "gk_a2",
+      created: "2025-01-01T00:00:00Z",
+      product: { human_name: "Audio 2", machine_name: "a2" },
+      subproducts: [
+        {
+          human_name: "OST",
+          machine_name: "ost_item",
+          url: "",
+          downloads: [
+            {
+              platform: Platform.Audio,
+              machine_name: "ost_dl",
+              download_struct: [
+                {
+                  name: "FLAC",
+                  file_size: 500,
+                  url: { web: "https://dl.humble.com/ost_flac_v2.zip" },
+                },
+              ],
+            } as unknown as Bundle["subproducts"][0]["downloads"][0],
+          ],
+        } as unknown as Bundle["subproducts"][0],
+      ],
+    } as unknown as Bundle,
+  ];
+  const audioRes = filterAudio(
+    audioBundles,
+    {
+      downloadFolder: "/tmp",
+      dedup: true,
+      audioFormat: ["mp3", "flac"],
+    } as Options,
+    totals,
+    mockProgress,
+  );
+  assertEquals(audioRes.length, 1);
+  assertEquals(audioRes[0].fileName, "ost.zip");
+});

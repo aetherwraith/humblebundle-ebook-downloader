@@ -312,3 +312,43 @@ Deno.test("applyConfigAndEnv - resolves named profile from config.profiles", () 
   assertEquals(options.parallel, 3);
   assertEquals(options._, ["ebooks"]);
 });
+
+Deno.test("options - preserves comma in webhookHeader, omits comicInfo from saved defaults, and quotes zsh completions", () => {
+  const saved = initializeOptionsToSave();
+  assertEquals("comicInfo" in saved, false);
+
+  const options: Options = {
+    _: [],
+    downloadFolder: "/tmp/out",
+    authToken: "",
+    dedup: true,
+    bundleFolders: true,
+    productFolders: true,
+    humanFileNames: false,
+    parallel: 5,
+    format: ["epub"],
+    platform: ["ebook"],
+    videoQuality: ["best"],
+  };
+  applyConfigAndEnv(
+    options,
+    [],
+    { HUMBLE_WEBHOOK_HEADER: "Accept: text/html, application/json" },
+    {},
+  );
+  assertEquals(options.webhookHeader, ["Accept: text/html, application/json"]);
+
+  const zsh = generateShellCompletion("zsh");
+  assertEquals(zsh.includes("'*'{-f,--format}"), true);
+  assertEquals(zsh.includes("*{ -f"), false);
+  assertEquals(zsh.includes(" *{-f"), false);
+
+  const bash = generateShellCompletion("bash");
+  assertEquals(bash.includes("--no-help"), false);
+  assertEquals(bash.includes("--webhook-format"), true);
+
+  const fish = generateShellCompletion("fish");
+  assertEquals(fish.includes("-l no-help"), false);
+
+  assertEquals(findClosestCliFlag("-dry-run"), "--dry-run");
+});

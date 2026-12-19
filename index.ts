@@ -3,13 +3,14 @@ import { parseArgs } from "@std/cli/parse-args";
 import { WalkEntry } from "@std/fs/walk";
 import { resolve } from "@std/path";
 
-import { MultiBarWrapper } from "./utils/progressWrapper.ts";
+import { MultiBarWrapper, writeRawStdout } from "./utils/progressWrapper.ts";
 import {
   checksum,
   getChecksumCacheKey,
   pruneMissingChecksums,
 } from "./utils/checksums.ts";
 import {
+  AuthError,
   cacheFileName,
   COMMAND_SCHEMA,
   COMMANDS,
@@ -39,16 +40,20 @@ import {
   printRunSummary,
   printUnclaimedReport,
   pruneTrash,
+  runDoctorDiagnostics,
   walkExistingFiles,
   writeExternalLinkSidecars,
 } from "./utils/fileUtils.ts";
 import {
+  acquireDownloadLock,
+  DownloadLockHandle,
   isChecksumCacheDirty,
   loadChecksumCache,
   readJsonFile,
   writeJsonFile,
   writeJsonFileSync,
 } from "./utils/fsStore.ts";
+import { compileItemFilters } from "./utils/generic.ts";
 import {
   checkOptions,
   generateShellCompletion,
@@ -67,6 +72,7 @@ import {
   getAllBundles,
   getAllTroves,
   sendCompletionWebhook,
+  setDefaultHttpRetries,
   setDefaultHttpTimeoutSeconds,
 } from "./utils/web.ts";
 import {
@@ -78,6 +84,25 @@ import {
 import { Bundle, Checksums } from "./types/bundle.ts";
 import { Trove } from "./types/trove.ts";
 import { filterTroves } from "./utils/troves.ts";
+
+let activeProgress: MultiBarWrapper | undefined;
+let activeLock: DownloadLockHandle | undefined;
+
+function getFailedEntryMatchKey(
+  item: Pick<FailedDownload, "bundle" | "fileName" | "gameKey" | "machineName">,
+): string {
+  if (item.gameKey && item.machineName) {
+    return `${item.gameKey}::${item.machineName}::${item.fileName}`
+      .toLowerCase();
+  }
+  return `${item.bundle}::${item.fileName}`.toLowerCase();
+}
+
+function getFailedLegacyMatchKey(
+  item: Pick<FailedDownload, "bundle" | "fileName">,
+): string {
+  return `${item.bundle}::${item.fileName}`.toLowerCase();
+}
 
 async function main(): Promise<void> {
   // Parse and check options
@@ -92,7 +117,11 @@ async function main(): Promise<void> {
     let detectedShell = options._?.[1]?.toString();
     if (!detectedShell) {
       try {
-        detectedShell = Deno.env.get("SHELL")?.split("/").pop();
+        detectedShell = Deno.env
+          .get("SHELL")
+          ?.split(/[/\\]/)
+          .pop()
+          ?.replace(/\.exe$/i, "");
       } catch {
         // Ignore if --allow-env is not granted
       }
@@ -106,9 +135,7 @@ async function main(): Promise<void> {
       );
       Deno.exit(EXIT_CODES.CLI_ERROR);
     }
-    Deno.stdout.writeSync(
-      new TextEncoder().encode(generateShellCompletion(detectedShell)),
-    );
+    writeRawStdout(generateShellCompletion(detectedShell));
     Deno.exit(EXIT_CODES.OK);
   }
 
@@ -122,13 +149,23 @@ async function main(): Promise<void> {
   };
 
   setDefaultHttpTimeoutSeconds(options.httpTimeout);
+  setDefaultHttpRetries(options.retries);
 
   const cookieExpiry = getDetectedCookieExpiry();
-  const authExpiresAt = cookieExpiry?.earliestAuthExpiresAt ??
-    cookieExpiry?.earliestExpiresAt;
+  const authCookieAlreadyExpired = Boolean(
+    cookieExpiry?.hasExpiredAuthCookie && !cookieExpiry.earliestAuthExpiresAt,
+  );
+  const authExpiresAt = authCookieAlreadyExpired
+    ? undefined
+    : (cookieExpiry?.earliestAuthExpiresAt ?? cookieExpiry?.earliestExpiresAt);
   const expiresSoon = Boolean(
     authExpiresAt && authExpiresAt.getTime() - Date.now() < 48 * 3600_000,
   );
+
+  if (command === COMMANDS.doctor) {
+    const report = await runDoctorDiagnostics(options, cookieExpiry);
+    Deno.exit(report.healthy ? EXIT_CODES.OK : EXIT_CODES.PARTIAL_FAILURE);
+  }
 
   if (options.checkAuth) {
     const status = options.authToken
@@ -136,11 +173,12 @@ async function main(): Promise<void> {
       : { authenticated: false, reason: "No authentication token found" };
     const enrichedStatus = {
       ...status,
+      ...(authCookieAlreadyExpired ? { expired: true } : {}),
       ...(authExpiresAt ? { expiresAt: authExpiresAt.toISOString() } : {}),
       ...(expiresSoon ? { expiresSoon: true } : {}),
     };
     if (options.json) {
-      console.log(JSON.stringify(enrichedStatus, null, 2));
+      writeRawStdout(`${JSON.stringify(enrichedStatus, null, 2)}\n`);
     } else {
       console.log(
         status.authenticated
@@ -149,7 +187,11 @@ async function main(): Promise<void> {
             status.reason ?? "invalid or expired session"
           }`,
       );
-      if (authExpiresAt) {
+      if (authCookieAlreadyExpired) {
+        console.warn(
+          "Warning: Auth cookie in cookie.txt has already expired — export fresh cookies.",
+        );
+      } else if (authExpiresAt) {
         const hrsLeft = Math.max(
           0,
           Math.round((authExpiresAt.getTime() - Date.now()) / 3600_000),
@@ -162,7 +204,11 @@ async function main(): Promise<void> {
     Deno.exit(status.authenticated ? EXIT_CODES.OK : EXIT_CODES.AUTH_ERROR);
   }
 
-  if (expiresSoon && authExpiresAt && !options.json) {
+  if (authCookieAlreadyExpired && !options.json) {
+    console.warn(
+      "Warning: Humble Bundle auth cookie in cookie.txt has already expired. Export fresh cookies if API calls fail.",
+    );
+  } else if (expiresSoon && authExpiresAt && !options.json) {
     const hrsLeft = Math.max(
       0,
       Math.round((authExpiresAt.getTime() - Date.now()) / 3600_000),
@@ -170,6 +216,16 @@ async function main(): Promise<void> {
     console.warn(
       `Warning: Humble Bundle session cookie expires in ~${hrsLeft}h (${authExpiresAt.toISOString()}). Export fresh cookies soon.`,
     );
+  }
+
+  // Acquire advisory lockfile for mutating runs to prevent overlapping cron jobs from corrupting state
+  const needsLock = !options.dryRun &&
+    (!behavior.readOnly ||
+      command === COMMANDS.repair ||
+      command === COMMANDS.checksums ||
+      command === COMMANDS.cleanupTrash);
+  if (needsLock && options.downloadFolder) {
+    activeLock = await acquireDownloadLock(options.downloadFolder, command);
   }
 
   const totals: Totals = {
@@ -198,6 +254,7 @@ async function main(): Promise<void> {
     logFilePath: resolvedLogFile,
     quietTerminal: Boolean(options.json),
   });
+  activeProgress = progress;
 
   // Load checksum cache when needed by the command
   const checksums: Record<string, Checksums> = behavior.skipChecksumLoad
@@ -212,9 +269,10 @@ async function main(): Promise<void> {
   const signal = abortController.signal;
   let shuttingDown = false;
 
-  const shutdown = async () => {
+  const createShutdownHandler = (exitCode: number) => async () => {
     if (shuttingDown) {
-      Deno.exit(130);
+      activeLock?.release();
+      Deno.exit(exitCode);
     }
     shuttingDown = true;
     abortController.abort();
@@ -243,457 +301,572 @@ async function main(): Promise<void> {
       }
     }
     progress.stop();
+    activeProgress = undefined;
+    activeLock?.release();
+    activeLock = undefined;
     printRunSummary(totals, Boolean(options.json));
-    Deno.exit(130);
+    Deno.exit(exitCode);
   };
 
-  Deno.addSignalListener("SIGINT", shutdown);
+  const onSigint = createShutdownHandler(EXIT_CODES.SIGINT);
+  const onSigterm = createShutdownHandler(EXIT_CODES.SIGTERM);
+  Deno.addSignalListener("SIGINT", onSigint);
   if (Deno.build.os !== "windows") {
-    Deno.addSignalListener("SIGTERM", shutdown);
+    Deno.addSignalListener("SIGTERM", onSigterm);
   }
 
   let filteredBundles: DownloadInfo[] = [];
   let allBundles: Bundle[] = [];
+  let printedJson = false;
+  let loadedFailedEntries: FailedDownload[] = [];
+  const attemptedFailedKeys = new Set<string>();
 
-  if (command === COMMANDS.cleanupTrash) {
-    const removed = await pruneTrash(
-      options.downloadFolder,
-      options.trashMaxAge,
-      Boolean(options.dryRun),
-      progress,
-    );
-    totals.removedFiles += removed;
-    progress.log(
-      `${
-        options.dryRun ? "[Dry Run] Would remove" : "Removed"
-      } ${removed} file(s) from .trash`,
-    );
-  } else if (command === COMMANDS.checksums) {
-    progress.log(
-      `Calculating checksums of all files in ${options.downloadFolder}`,
-    );
-    const checksumProgress = progress.create(0, 0, { file: "File Hash Queue" });
-    const maybeFlushChecksums = createChecksumFlusher(options, checksums);
-
-    const seenCacheKeys = new Set<string>();
-    const processFile = (file: WalkEntry) => {
-      checksumProgress.setTotal(checksumProgress.getTotal() + 1);
-      const cacheKey = getChecksumCacheKey(
-        file.path,
-        file.name,
+  try {
+    if (command === COMMANDS.cleanupTrash) {
+      const removed = await pruneTrash(
         options.downloadFolder,
-      );
-      queues.fileCheck.add(async () => {
-        try {
-          if (signal.aborted) return;
-          const existing = checksums[cacheKey] ?? checksums[file.name];
-          const st = await Deno.stat(file.path);
-          seenCacheKeys.add(cacheKey);
-          if (cacheKey !== file.name) {
-            seenCacheKeys.add(file.name);
-          }
-          if (
-            !options.update &&
-            existing?.sha1 &&
-            existing?.md5 &&
-            (existing.verifiedSize === undefined ||
-              existing.verifiedSize === st.size) &&
-            (existing.verifiedMtime === undefined ||
-              !st.mtime ||
-              existing.verifiedMtime === st.mtime.getTime())
-          ) {
-            if (
-              (cacheKey !== file.name && !checksums[cacheKey]) ||
-              existing.verifiedSize === undefined ||
-              (existing.verifiedMtime === undefined && st.mtime)
-            ) {
-              checksums[cacheKey] = {
-                ...existing,
-                verifiedSize: st.size,
-                ...(st.mtime ? { verifiedMtime: st.mtime.getTime() } : {}),
-              };
-            }
-            return;
-          }
-
-          const computed = await checksum(file.path, progress, st.size);
-          checksums[cacheKey] = {
-            ...existing,
-            ...computed,
-            verifiedSize: st.size,
-            verifiedMtime: st.mtime?.getTime(),
-          };
-          totals.checksums++;
-          await maybeFlushChecksums();
-        } catch (err) {
-          progress.debug(
-            `Skipping checksum for ${file.path}: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          );
-        } finally {
-          checksumProgress.increment();
-        }
-      });
-    };
-
-    for await (const file of walkExistingFiles(options)) {
-      processFile(file);
-    }
-
-    if (options.prune) {
-      await queues.fileCheck.done();
-      const pruned = await pruneMissingChecksums(
-        checksums,
-        options.downloadFolder,
+        options.trashMaxAge,
         Boolean(options.dryRun),
         progress,
-        seenCacheKeys,
       );
-      totals.removedChecksums += pruned;
+      totals.removedFiles += removed;
       progress.log(
         `${
-          options.dryRun ? "[Dry Run] Would prune" : "Pruned"
-        } ${pruned} stale checksum entry(ies)`,
+          options.dryRun ? "[Dry Run] Would remove" : "Removed"
+        } ${removed} file(s) from .trash`,
       );
-    }
-  } else {
-    let printedDiffJson = false;
-    if (command === COMMANDS.trove || command === COMMANDS.cleanupTrove) {
-      const rawPrevTroves = !options.dryRun || options.diff
-        ? await readJsonFile<Trove[]>(options.downloadFolder, "troves.json")
-        : undefined;
-      const previousTroves = Array.isArray(rawPrevTroves) ? rawPrevTroves : [];
-      const troves = await getAllTroves(options);
-      totals.bundles = troves.length;
-
-      const currSet = new Set(troves.map((t) => t.machine_name));
-      const retired = previousTroves.filter(
-        (t) => !currSet.has(t.machine_name),
+    } else if (command === COMMANDS.checksums) {
+      progress.log(
+        `Calculating checksums of all files in ${options.downloadFolder}`,
       );
+      const checksumProgress = progress.create(0, 0, {
+        file: "File Hash Queue",
+      });
+      const maybeFlushChecksums = createChecksumFlusher(options, checksums);
 
-      if (options.diff) {
-        const prevSet = new Set(previousTroves.map((t) => t.machine_name));
-        const added = troves.filter((t) => !prevSet.has(t.machine_name));
-        if (options.json) {
-          console.log(
-            JSON.stringify(
-              {
-                added: added.map((t) => t["human-name"]),
-                retired: retired.map((t) => t["human-name"]),
-              },
-              null,
-              2,
-            ),
+      const seenCacheKeys = new Set<string>();
+      const processFile = (file: WalkEntry) => {
+        checksumProgress.setTotal(checksumProgress.getTotal() + 1);
+        const cacheKey = getChecksumCacheKey(
+          file.path,
+          file.name,
+          options.downloadFolder,
+        );
+        queues.fileCheck.add(async () => {
+          try {
+            if (signal.aborted) return;
+            const existing = checksums[cacheKey] ?? checksums[file.name];
+            const st = await Deno.stat(file.path);
+            seenCacheKeys.add(cacheKey);
+            if (cacheKey !== file.name) {
+              seenCacheKeys.add(file.name);
+            }
+            if (
+              !options.update &&
+              existing?.sha1 &&
+              existing?.md5 &&
+              (existing.verifiedSize === undefined ||
+                existing.verifiedSize === st.size) &&
+              (existing.verifiedMtime === undefined ||
+                !st.mtime ||
+                existing.verifiedMtime === st.mtime.getTime())
+            ) {
+              if (
+                (cacheKey !== file.name && !checksums[cacheKey]) ||
+                existing.verifiedSize === undefined ||
+                (existing.verifiedMtime === undefined && st.mtime)
+              ) {
+                checksums[cacheKey] = {
+                  ...existing,
+                  verifiedSize: st.size,
+                  ...(st.mtime ? { verifiedMtime: st.mtime.getTime() } : {}),
+                };
+              }
+              return;
+            }
+
+            const computed = await checksum(file.path, progress, st.size);
+            checksums[cacheKey] = {
+              ...existing,
+              ...computed,
+              verifiedSize: st.size,
+              verifiedMtime: st.mtime?.getTime(),
+            };
+            totals.checksums++;
+            await maybeFlushChecksums();
+          } catch (err) {
+            progress.debug(
+              `Skipping checksum for ${file.path}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+          } finally {
+            checksumProgress.increment();
+          }
+        });
+      };
+
+      for await (const file of walkExistingFiles(options)) {
+        if (signal.aborted) break;
+        processFile(file);
+      }
+
+      if (options.prune && !signal.aborted) {
+        await queues.fileCheck.done();
+        if (!signal.aborted) {
+          const pruned = await pruneMissingChecksums(
+            checksums,
+            options.downloadFolder,
+            Boolean(options.dryRun),
+            progress,
+            seenCacheKeys,
           );
-          printedDiffJson = true;
-        } else {
+          totals.removedChecksums += pruned;
           progress.log(
-            `Trove diff: +${added.length} new, -${retired.length} retired`,
+            `${
+              options.dryRun ? "[Dry Run] Would prune" : "Pruned"
+            } ${pruned} stale checksum entry(ies)`,
           );
-          for (const t of added) progress.log(`  + ${t["human-name"]}`);
-          for (const t of retired) progress.log(`  - ${t["human-name"]}`);
         }
       }
-      if (
-        !options.dryRun &&
-        command === COMMANDS.trove &&
-        troves.length > 0
-      ) {
-        if (retired.length > 0) {
-          const existingArchive = await readJsonFile<Trove[]>(
-            options.downloadFolder,
-            "troves.archive.json",
-          );
-          const archiveMap = new Map<string, Trove>();
-          if (Array.isArray(existingArchive)) {
-            for (const item of existingArchive) {
+    } else {
+      let printedDiffJson = false;
+      let previousBundlesForDiff: Bundle[] = [];
+
+      if (command === COMMANDS.trove || command === COMMANDS.cleanupTrove) {
+        const rawPrevTroves = !options.dryRun || options.diff
+          ? await readJsonFile<Trove[]>(options.downloadFolder, "troves.json")
+          : undefined;
+        const previousTroves = Array.isArray(rawPrevTroves)
+          ? rawPrevTroves
+          : [];
+        const troves = await getAllTroves(options);
+        totals.bundles = troves.length;
+
+        const currSet = new Set(troves.map((t) => t.machine_name));
+        const retired = previousTroves.filter(
+          (t) => !currSet.has(t.machine_name),
+        );
+
+        if (options.diff) {
+          const prevSet = new Set(previousTroves.map((t) => t.machine_name));
+          const added = troves.filter((t) => !prevSet.has(t.machine_name));
+          if (options.json) {
+            writeRawStdout(
+              `${
+                JSON.stringify(
+                  {
+                    added: added.map((t) => t["human-name"]),
+                    retired: retired.map((t) => t["human-name"]),
+                  },
+                  null,
+                  2,
+                )
+              }\n`,
+            );
+            printedDiffJson = true;
+            printedJson = true;
+          } else {
+            progress.log(
+              `Trove diff: +${added.length} new, -${retired.length} retired`,
+            );
+            for (const t of added) progress.log(`  + ${t["human-name"]}`);
+            for (const t of retired) progress.log(`  - ${t["human-name"]}`);
+          }
+        }
+        if (
+          !options.dryRun &&
+          command === COMMANDS.trove &&
+          troves.length > 0
+        ) {
+          if (retired.length > 0) {
+            const existingArchive = await readJsonFile<Trove[]>(
+              options.downloadFolder,
+              "troves.archive.json",
+            );
+            const archiveMap = new Map<string, Trove>();
+            if (Array.isArray(existingArchive)) {
+              for (const item of existingArchive) {
+                archiveMap.set(item.machine_name, item);
+              }
+            }
+            for (const item of retired) {
               archiveMap.set(item.machine_name, item);
             }
+            await writeJsonFile(
+              options.downloadFolder,
+              "troves.archive.json",
+              Array.from(archiveMap.values()),
+            );
           }
-          for (const item of retired) {
-            archiveMap.set(item.machine_name, item);
-          }
-          await writeJsonFile(
-            options.downloadFolder,
-            "troves.archive.json",
-            Array.from(archiveMap.values()),
-          );
+          await writeJsonFile(options.downloadFolder, "troves.json", troves);
         }
-        await writeJsonFile(options.downloadFolder, "troves.json", troves);
-      }
-      filteredBundles = filterTroves(
-        troves,
-        options,
-        totals,
-        progress,
-      );
-    } else {
-      const rawPrevDiff = options.diff
-        ? await readJsonFile<Bundle[]>(options.downloadFolder, "bundles.json")
-        : undefined;
-      const previousBundlesForDiff = Array.isArray(rawPrevDiff)
-        ? rawPrevDiff
-        : [];
-      allBundles = await getAllBundles(options, totals, queues, progress);
-      if (command !== COMMANDS.unclaimed) {
-        if (command === COMMANDS.ebooks || command === COMMANDS.cleanupEbooks) {
-          filteredBundles = filterEbooks(allBundles, options, totals, progress);
-        } else if (
-          command === COMMANDS.audio ||
-          command === COMMANDS.cleanupAudio
-        ) {
-          filteredBundles = filterAudio(allBundles, options, totals, progress);
-        } else if (
-          command === COMMANDS.videos ||
-          command === COMMANDS.cleanupVideos
-        ) {
-          filteredBundles = filterVideos(allBundles, options, totals, progress);
-        } else {
-          filteredBundles = filterBundles(
-            allBundles,
-            options,
-            totals,
-            progress,
-          );
-        }
-        if (options.diff) {
-          await computeAndPrintDiff(
-            previousBundlesForDiff,
-            allBundles,
-            filteredBundles,
-            checksums,
-            options,
-            progress,
-          );
-          if (options.json) {
-            printedDiffJson = true;
-          }
-        }
-      }
-    }
-
-    // Optional `--retry-failed`: restrict download/verify set to previously failed items in `failed.json`
-    if (options.retryFailed) {
-      const rawFailed = await readJsonFile<FailedDownload[]>(
-        options.downloadFolder,
-        "failed.json",
-      );
-      if (Array.isArray(rawFailed) && rawFailed.length > 0) {
-        const failedKeys = new Set(
-          rawFailed.map((f) => `${f.bundle}::${f.fileName}`.toLowerCase()),
-        );
-        filteredBundles = filteredBundles.filter((d) =>
-          failedKeys.has(`${d.bundle}::${d.fileName}`.toLowerCase())
-        );
-        totals.filteredDownloads = filteredBundles.length;
-        progress.log(
-          `Retrying ${filteredBundles.length} previously failed item(s) from failed.json`,
+        filteredBundles = filterTroves(
+          troves,
+          options,
+          totals,
+          progress,
         );
       } else {
-        filteredBundles = [];
-        totals.filteredDownloads = 0;
-        progress.log("No failed items recorded in failed.json");
+        const rawPrevDiff = options.diff
+          ? await readJsonFile<Bundle[]>(options.downloadFolder, "bundles.json")
+          : undefined;
+        previousBundlesForDiff = Array.isArray(rawPrevDiff) ? rawPrevDiff : [];
+        allBundles = await getAllBundles(options, totals, queues, progress);
+        if (command !== COMMANDS.unclaimed) {
+          if (
+            command === COMMANDS.ebooks || command === COMMANDS.cleanupEbooks
+          ) {
+            filteredBundles = filterEbooks(
+              allBundles,
+              options,
+              totals,
+              progress,
+            );
+          } else if (
+            command === COMMANDS.audio ||
+            command === COMMANDS.cleanupAudio
+          ) {
+            filteredBundles = filterAudio(
+              allBundles,
+              options,
+              totals,
+              progress,
+            );
+          } else if (
+            command === COMMANDS.videos ||
+            command === COMMANDS.cleanupVideos
+          ) {
+            filteredBundles = filterVideos(
+              allBundles,
+              options,
+              totals,
+              progress,
+            );
+          } else {
+            filteredBundles = filterBundles(
+              allBundles,
+              options,
+              totals,
+              progress,
+            );
+          }
+        }
       }
-    }
 
-    if (command === COMMANDS.export) {
-      await exportCatalog(filteredBundles, options.downloadFolder);
-      progress.log(
-        `Exported ${filteredBundles.length} items to catalog.json and catalog.csv in ${options.downloadFolder}`,
-      );
-    } else if (command === COMMANDS.stats || command === COMMANDS.list) {
-      progress.stop();
-      if (!printedDiffJson) {
-        await printLibraryStats(
-          filteredBundles,
-          checksums,
+      // Apply `--retry-failed` BEFORE `--diff` so `--diff --retry-failed` inspects the retry subset
+      if (options.retryFailed) {
+        const rawFailed = await readJsonFile<FailedDownload[]>(
           options.downloadFolder,
-          totals.bundles,
-          Boolean(options.json),
+          "failed.json",
         );
+        if (Array.isArray(rawFailed) && rawFailed.length > 0) {
+          loadedFailedEntries = rawFailed;
+          const strictKeys = new Set(
+            rawFailed
+              .filter((f) => f.gameKey && f.machineName)
+              .map((f) => getFailedEntryMatchKey(f)),
+          );
+          const legacyKeys = new Set(
+            rawFailed.map((f) => getFailedLegacyMatchKey(f)),
+          );
+          filteredBundles = filteredBundles.filter((d) => {
+            const strict = getFailedEntryMatchKey(d);
+            const legacy = getFailedLegacyMatchKey(d);
+            if (strictKeys.has(strict) || legacyKeys.has(legacy)) {
+              attemptedFailedKeys.add(strict);
+              attemptedFailedKeys.add(legacy);
+              return true;
+            }
+            return false;
+          });
+          totals.filteredDownloads = filteredBundles.length;
+          progress.log(
+            `Retrying ${filteredBundles.length} previously failed item(s) from failed.json`,
+          );
+        } else {
+          filteredBundles = [];
+          totals.filteredDownloads = 0;
+          progress.log("No failed items recorded in failed.json");
+        }
       }
-    } else if (command === COMMANDS.bundles) {
-      progress.stop();
-      if (!printedDiffJson) {
-        await printBundlesList(
+
+      if (
+        options.diff &&
+        command !== COMMANDS.trove &&
+        command !== COMMANDS.cleanupTrove &&
+        command !== COMMANDS.unclaimed
+      ) {
+        await computeAndPrintDiff(
+          previousBundlesForDiff,
           allBundles,
           filteredBundles,
           checksums,
-          options.downloadFolder,
-          Boolean(options.json),
+          options,
+          progress,
+        );
+        if (options.json) {
+          printedDiffJson = true;
+          printedJson = true;
+        }
+      }
+
+      if (command === COMMANDS.export) {
+        await exportCatalog(filteredBundles, options.downloadFolder, {
+          opds: Boolean(options.opds),
+        });
+        progress.log(
+          `Exported ${filteredBundles.length} items to catalog.json, catalog.csv${
+            options.opds ? ", and opds.xml" : ""
+          } in ${options.downloadFolder}`,
+        );
+      } else if (command === COMMANDS.stats || command === COMMANDS.list) {
+        progress.stop();
+        if (!printedDiffJson) {
+          await printLibraryStats(
+            filteredBundles,
+            checksums,
+            options.downloadFolder,
+            totals.bundles,
+            Boolean(options.json),
+          );
+          if (options.json) printedJson = true;
+        }
+      } else if (command === COMMANDS.bundles) {
+        progress.stop();
+        if (!printedDiffJson) {
+          await printBundlesList(
+            allBundles,
+            filteredBundles,
+            checksums,
+            options.downloadFolder,
+            Boolean(options.json),
+            options,
+          );
+          if (options.json) printedJson = true;
+        }
+      } else if (command === COMMANDS.unclaimed) {
+        progress.stop();
+        if (!printedDiffJson) {
+          printUnclaimedReport(allBundles, Boolean(options.json), options);
+          if (options.json) printedJson = true;
+        }
+      } else if (command === COMMANDS.verify || command === COMMANDS.repair) {
+        verifyItems(
+          filteredBundles,
+          progress,
+          checksums,
+          queues,
+          totals,
+          signal,
+          options,
+          command === COMMANDS.repair,
+        );
+      } else if (!behavior.cleanupOnly) {
+        downloadItems(
+          filteredBundles,
+          progress,
+          checksums,
+          queues,
+          totals,
+          signal,
           options,
         );
       }
-    } else if (command === COMMANDS.unclaimed) {
+    }
+
+    // Wait for queues sequentially: fileCheck enqueues tasks into downloads,
+    // so fileCheck must drain completely before awaiting downloads.done()
+    await queues.orderInfo.done();
+    await queues.fileCheck.done();
+    await queues.downloads.done();
+    await waitForExtractions();
+    await waitForChecksumFlushes();
+
+    if (!behavior.printsJsonDirectly) {
       progress.stop();
-      if (!printedDiffJson) {
-        printUnclaimedReport(allBundles, Boolean(options.json), options);
-      }
-    } else if (command === COMMANDS.verify || command === COMMANDS.repair) {
-      verifyItems(
-        filteredBundles,
-        progress,
-        checksums,
-        queues,
-        totals,
-        signal,
-        options,
-        command === COMMANDS.repair,
-      );
-    } else if (!behavior.cleanupOnly) {
-      downloadItems(
-        filteredBundles,
-        progress,
-        checksums,
-        queues,
-        totals,
-        signal,
-        options,
-      );
     }
-  }
 
-  // Wait for queues sequentially: fileCheck enqueues tasks into downloads,
-  // so fileCheck must drain completely before awaiting downloads.done()
-  await queues.orderInfo.done();
-  await queues.fileCheck.done();
-  await queues.downloads.done();
-  await waitForExtractions();
-  await waitForChecksumFlushes();
+    const hasSubsetFilter = compileItemFilters(options).hasSubsetFilter;
 
-  if (!behavior.printsJsonDirectly) {
-    progress.stop();
-  }
-
-  if (!behavior.readOnly) {
-    if (options.playlists) {
-      const generated = await generateAudioPlaylists(
-        filteredBundles,
-        Boolean(options.dryRun),
-      );
-      if (generated.length > 0) {
-        progress.log(
-          `${
-            options.dryRun ? "[Dry Run] Would generate" : "Generated"
-          } ${generated.length} M3U8 playlist(s)`,
+    if (!behavior.readOnly) {
+      if (options.playlists && !hasSubsetFilter) {
+        const generated = await generateAudioPlaylists(
+          filteredBundles,
+          Boolean(options.dryRun),
+        );
+        if (generated.length > 0) {
+          progress.log(
+            `${
+              options.dryRun ? "[Dry Run] Would generate" : "Generated"
+            } ${generated.length} M3U8 playlist(s)`,
+          );
+        }
+      }
+      if (options.externalLinks && allBundles.length > 0) {
+        const linkCount = await writeExternalLinkSidecars(
+          allBundles,
+          options,
+          progress,
+        );
+        if (linkCount > 0) {
+          progress.log(
+            `${
+              options.dryRun ? "[Dry Run] Would write" : "Wrote"
+            } ${linkCount} external link (.url) sidecar(s)`,
+          );
+        }
+      }
+      if (!options.dryRun && !hasSubsetFilter) {
+        await writeJsonFile(
+          options.downloadFolder,
+          "filteredBundles.json",
+          filteredBundles,
+        );
+      }
+      // Preserve archived Trove/Vault titles that Humble rotated out of the active Vault unless `cleanuptrove` was explicitly requested
+      if (command !== COMMANDS.trove) {
+        await clean(
+          filteredBundles,
+          checksums,
+          options,
+          totals,
+          progress,
+          getActivePartFiles(),
         );
       }
     }
-    if (options.externalLinks && allBundles.length > 0) {
-      const linkCount = await writeExternalLinkSidecars(
-        allBundles,
-        options,
-        progress,
-      );
-      if (linkCount > 0) {
-        progress.log(
-          `${
-            options.dryRun ? "[Dry Run] Would write" : "Wrote"
-          } ${linkCount} external link (.url) sidecar(s)`,
-        );
+
+    if (canSaveChecksumCache) {
+      if (isChecksumCacheDirty(checksums)) {
+        await writeJsonFile(options.downloadFolder, cacheFileName, checksums);
+      }
+
+      if (!behavior.readOnly && !options.dryRun) {
+        // Clean up empty folders
+        await deleteEmptyFolders(options.downloadFolder);
       }
     }
-    if (!options.dryRun) {
-      await writeJsonFile(
-        options.downloadFolder,
-        "filteredBundles.json",
-        filteredBundles,
-      );
-    }
-    // Preserve archived Trove/Vault titles that Humble rotated out of the active Vault unless `cleanuptrove` was explicitly requested
-    if (command !== COMMANDS.trove) {
-      await clean(
-        filteredBundles,
-        checksums,
-        options,
-        totals,
-        progress,
-        getActivePartFiles(),
-      );
-    }
-  }
 
-  if (canSaveChecksumCache) {
-    if (isChecksumCacheDirty(checksums)) {
-      await writeJsonFile(options.downloadFolder, cacheFileName, checksums);
+    // Persist or clear failed.json without dropping un-attempted / budget-skipped failures
+    if (
+      !options.dryRun &&
+      (!behavior.readOnly ||
+        command === COMMANDS.verify ||
+        command === COMMANDS.repair)
+    ) {
+      const currentFailed = totals.failedDownloads ?? [];
+      if (options.retryFailed) {
+        // Retain any entries from loadedFailedEntries that were NOT attempted (e.g. filtered out)
+        // or if budget-skipped during retry, merge them with the new failures.
+        const hadSkipped = (totals.skippedDownloads ?? 0) > 0;
+        const retained = hadSkipped
+          ? loadedFailedEntries
+          : loadedFailedEntries.filter((f) => {
+            const strict = getFailedEntryMatchKey(f);
+            const legacy = getFailedLegacyMatchKey(f);
+            return !attemptedFailedKeys.has(strict) &&
+              !attemptedFailedKeys.has(legacy);
+          });
+        const mergedMap = new Map<string, FailedDownload>();
+        for (const f of retained) mergedMap.set(getFailedEntryMatchKey(f), f);
+        for (const f of currentFailed) {
+          mergedMap.set(getFailedEntryMatchKey(f), f);
+        }
+        const mergedFailed = [...mergedMap.values()];
+        if (mergedFailed.length > 0) {
+          await writeJsonFile(
+            options.downloadFolder,
+            "failed.json",
+            mergedFailed,
+          ).catch(() => {});
+        } else {
+          await Deno.remove(
+            resolve(options.downloadFolder, "failed.json"),
+          ).catch(() => {});
+        }
+      } else if (currentFailed.length > 0) {
+        await writeJsonFile(
+          options.downloadFolder,
+          "failed.json",
+          currentFailed,
+        ).catch(() => {});
+      } else if (!hasSubsetFilter && (totals.skippedDownloads ?? 0) === 0) {
+        // Clean up stale failed.json after a full, clean run
+        await Deno.remove(
+          resolve(options.downloadFolder, "failed.json"),
+        ).catch(() => {});
+      }
     }
 
-    if (!behavior.readOnly && !options.dryRun) {
-      // Clean up empty folders
-      await deleteEmptyFolders(options.downloadFolder);
-    }
-  }
-
-  if (
-    !options.dryRun &&
-    (!behavior.readOnly ||
-      command === COMMANDS.verify ||
-      command === COMMANDS.repair)
-  ) {
-    if ((totals.failedDownloads?.length ?? 0) > 0) {
-      await writeJsonFile(
-        options.downloadFolder,
-        "failed.json",
-        totals.failedDownloads,
-      ).catch(() => {});
-    } else if (options.retryFailed) {
-      await Deno.remove(resolve(options.downloadFolder, "failed.json")).catch(
-        () => {},
-      );
-    }
-  }
-
-  if (
-    options.webhook &&
-    !options.dryRun &&
-    (!behavior.readOnly || command === COMMANDS.repair)
-  ) {
-    await sendCompletionWebhook(
-      options.webhook,
-      command,
-      totals,
-      progress,
-      options.webhookHeader,
-    );
-  }
-
-  if (
-    options.postSync &&
-    !options.dryRun &&
-    (!behavior.readOnly || command === COMMANDS.repair)
-  ) {
-    await runShellHook(
-      options.postSync,
-      {
-        folder: resolve(options.downloadFolder),
-        downloaded: String(totals.doneDownloads),
-        failed: String(totals.failedDownloads?.length ?? 0),
+    if (
+      options.webhook &&
+      !options.dryRun &&
+      (!behavior.readOnly || command === COMMANDS.repair)
+    ) {
+      await sendCompletionWebhook(
+        options.webhook,
         command,
-      },
-      progress,
-    );
-  }
+        totals,
+        progress,
+        options.webhookHeader,
+        options.webhookFormat ?? "generic",
+      );
+    }
 
-  const alreadyPrintedJson = Boolean(
-    options.json &&
-      (behavior.printsJsonDirectly || options.diff),
-  );
+    if (
+      options.postSync &&
+      !options.dryRun &&
+      (!behavior.readOnly || command === COMMANDS.repair)
+    ) {
+      await runShellHook(
+        options.postSync,
+        {
+          folder: resolve(options.downloadFolder),
+          downloaded: String(totals.doneDownloads),
+          failed: String(totals.failedDownloads?.length ?? 0),
+          command,
+        },
+        progress,
+        signal,
+      );
+    }
 
-  if (!alreadyPrintedJson) {
-    printRunSummary(totals, Boolean(options.json));
-  }
+    if (!options.json || !printedJson) {
+      printRunSummary(totals, Boolean(options.json));
+    }
 
-  if ((totals.failedDownloads?.length ?? 0) > 0) {
-    Deno.exit(EXIT_CODES.PARTIAL_FAILURE);
+    if ((totals.failedDownloads?.length ?? 0) > 0) {
+      Deno.exit(EXIT_CODES.PARTIAL_FAILURE);
+    }
+  } finally {
+    progress.stop();
+    activeProgress = undefined;
+    activeLock?.release();
+    activeLock = undefined;
+    try {
+      Deno.removeSignalListener("SIGINT", onSigint);
+      if (Deno.build.os !== "windows") {
+        Deno.removeSignalListener("SIGTERM", onSigterm);
+      }
+    } catch {
+      // Ignore signal listener cleanup errors
+    }
   }
 }
 
 if (import.meta.main) {
   main().catch((err) => {
+    activeProgress?.stop();
+    activeProgress = undefined;
+    activeLock?.release();
+    activeLock = undefined;
     const msg = err instanceof Error ? err.message : String(err);
     console.error(msg);
-    const isAuthError = /anonymous|expired|auth|cookie|session/i.test(msg);
-    Deno.exit(isAuthError ? EXIT_CODES.AUTH_ERROR : EXIT_CODES.PARTIAL_FAILURE);
+    Deno.exit(
+      err instanceof AuthError
+        ? EXIT_CODES.AUTH_ERROR
+        : EXIT_CODES.PARTIAL_FAILURE,
+    );
   });
 }

@@ -4,6 +4,11 @@ export interface FailedDownload {
   fileName: string;
   bundle: string;
   error: string;
+  gameKey?: string;
+  machineName?: string;
+  filePath?: string;
+  statusCode?: number;
+  lastFailedAt?: string;
 }
 
 /**
@@ -38,7 +43,7 @@ export interface Totals {
  * Configuration options controlling downloader behavior and CLI parameters.
  */
 export interface Options extends Record<string, unknown> {
-  _?: string[];
+  _?: (string | number)[];
   dedup: boolean;
   bundleFolders: boolean;
   productFolders: boolean;
@@ -101,6 +106,9 @@ export interface Options extends Record<string, unknown> {
   postSync?: string;
   retryFailed?: boolean;
   comicInfo?: boolean;
+  minFreeSpace?: string;
+  opds?: boolean;
+  webhookFormat?: "generic" | "discord" | "slack" | "ntfy" | "gotify";
 }
 
 /**

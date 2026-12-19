@@ -9,13 +9,37 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - name: Verify tag matches deno.json version
+        shell: bash
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(deno eval 'import pkg from "./deno.json" with { type: "json" }; console.log(pkg.version);')"
+          if [[ "$TAG_VERSION" != "$PKG_VERSION" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match deno.json version $PKG_VERSION" >&2
+            exit 1
+          fi
+      - name: Run CI checks
+        run: deno task ci
+
   build:
+    needs: verify
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             asset: humble-dl-linux-x86_64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            asset: humble-dl-linux-arm64
           - target: x86_64-apple-darwin
             os: macos-latest
             asset: humble-dl-macos-x86_64
@@ -33,7 +57,26 @@ jobs:
           deno-version: v2.x
       - name: Compile binary
         run: deno compile -A --target ${{ matrix.target }} -o ${{ matrix.asset }} index.ts
-      - name: Upload release asset
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: sha256sum humble-dl-* > SHA256SUMS.txt
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.asset }}
+          files: dist/*

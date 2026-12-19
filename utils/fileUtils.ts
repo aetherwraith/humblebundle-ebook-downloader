@@ -3,54 +3,59 @@ import { format } from "@std/fmt/bytes";
 import { walk, WalkEntry } from "@std/fs/walk";
 import { basename, dirname, extname, relative, resolve } from "@std/path";
 import { normalize as posixNormalize } from "@std/path/posix/normalize";
-import {
-  extractArchive,
-  extractArchiveDetailed,
-  getExtractedDirPath,
-  isExtractableArchive,
-} from "./archives.ts";
+import { getExtractedDirPath, isExtractableArchive } from "./archives.ts";
 import {
   COVER_EXTENSIONS,
   getChecksumCacheKey,
+  getExpectedApiHashFingerprint,
+  hasExpectedHash,
   isHashVerified,
+  SIDECAR_EXTENSIONS,
 } from "./checksums.ts";
-import { logFileName } from "./constants.ts";
+import { cacheFileName, logFileName, optionsFileName } from "./constants.ts";
 import {
   ensureDirCached,
   forgetEnsuredDir,
-  getRawChecksumCache,
   isChecksumCacheDirty,
   loadChecksumCache,
-  markChecksumCacheClean,
+  LOCK_FILE_NAME,
   readJsonFile,
+  readJsonFileStrict,
+  writeFileAtomic,
   writeJsonFile,
   writeJsonFileSync,
 } from "./fsStore.ts";
 import {
   compileItemFilters,
+  CookieExpiryInfo,
   isMigratedPlatformKey,
+  parseSize,
   replaceFileExtension,
   safeDecodeURIComponent,
   sanitizeFilename,
   stripFileExtension,
 } from "./generic.ts";
-import { MultiBarWrapper, progressLog } from "./progressWrapper.ts";
+import {
+  MultiBarWrapper,
+  progressLog,
+  writeRawStdout,
+} from "./progressWrapper.ts";
 import { fetchWithRetry } from "./web.ts";
-import { listZipEntries, readZipEntry } from "./zipReader.ts";
+import {
+  listZipEntries,
+  readFileRange,
+  readZipEntry,
+  withZipArchive,
+} from "./zipReader.ts";
 
 import { DownloadInfo, Options, Totals } from "../types/general.ts";
 import { Bundle, Checksums } from "../types/bundle.ts";
 
 export {
-  ensureDirCached,
-  extractArchive,
-  extractArchiveDetailed,
   getExtractedDirPath,
-  getRawChecksumCache,
   isChecksumCacheDirty,
   isExtractableArchive,
   loadChecksumCache,
-  markChecksumCacheClean,
   readJsonFile,
   writeJsonFile,
   writeJsonFileSync,
@@ -62,8 +67,8 @@ export {
  * @param options Runtime options containing downloadFolder
  * @param includePartFiles Whether to include temporary .part files (true for clean(), false for checksums)
  */
-const SKIP_FILE_EXT_RE = /\.(?:json|log|tmp)$/i;
-const SKIP_FILE_WITH_PART_EXT_RE = /\.(?:json|log|tmp|part)$/i;
+const SKIP_FILE_EXT_RE = /\.(?:json|log|tmp|lock)$/i;
+const SKIP_FILE_WITH_PART_EXT_RE = /\.(?:json|log|tmp|lock|part)$/i;
 
 export async function* walkExistingFiles(
   options: Options,
@@ -76,13 +81,21 @@ export async function* walkExistingFiles(
   const rootDir = resolve(options.downloadFolder);
 
   async function* walkDir(dir: string): AsyncGenerator<WalkEntry> {
-    let entries: AsyncIterable<Deno.DirEntry>;
+    let iter: AsyncIterator<Deno.DirEntry>;
     try {
-      entries = Deno.readDir(dir);
+      iter = Deno.readDir(dir)[Symbol.asyncIterator]();
     } catch {
       return;
     }
-    for await (const entry of entries) {
+    while (true) {
+      let step: IteratorResult<Deno.DirEntry>;
+      try {
+        step = await iter.next();
+      } catch {
+        return;
+      }
+      if (step.done) break;
+      const entry = step.value;
       if (entry.isSymlink) continue;
       const fullPath = resolve(dir, entry.name);
       if (entry.isDirectory) {
@@ -92,7 +105,9 @@ export async function* walkExistingFiles(
         }
         yield* walkDir(fullPath);
       } else if (entry.isFile) {
-        if (extSkipRe.test(entry.name)) continue;
+        if (entry.name === LOCK_FILE_NAME || extSkipRe.test(entry.name)) {
+          continue;
+        }
         yield {
           path: fullPath,
           name: entry.name,
@@ -118,6 +133,12 @@ function buildAllowedCleanPaths(
   allowedPaths.add(
     resolve(options.downloadFolder, "catalog.csv").toLowerCase(),
   );
+  allowedPaths.add(
+    resolve(options.downloadFolder, "opds.xml").toLowerCase(),
+  );
+  allowedPaths.add(
+    resolve(options.downloadFolder, LOCK_FILE_NAME).toLowerCase(),
+  );
   if (options.logFile) {
     allowedPaths.add(resolve(options.logFile).toLowerCase());
   }
@@ -128,18 +149,9 @@ function buildAllowedCleanPaths(
   }
   for (const d of filteredBundles) {
     allowedPaths.add(resolve(d.filePath).toLowerCase());
-    // Protect existing .opf/.nfo metadata and cover art sidecars alongside valid library items
+    // Protect existing .opf/.nfo/.xml metadata and cover art sidecars alongside valid library items
     // (including when Humble's migrated API omits `icon` or when sidecar flags aren't re-passed)
-    allowedPaths.add(
-      resolve(replaceFileExtension(d.filePath, ".opf")).toLowerCase(),
-    );
-    allowedPaths.add(
-      resolve(replaceFileExtension(d.filePath, ".nfo")).toLowerCase(),
-    );
-    allowedPaths.add(
-      resolve(replaceFileExtension(d.filePath, ".xml")).toLowerCase(),
-    );
-    for (const ext of COVER_EXTENSIONS) {
+    for (const ext of SIDECAR_EXTENSIONS) {
       allowedPaths.add(
         resolve(replaceFileExtension(d.filePath, ext)).toLowerCase(),
       );
@@ -149,7 +161,9 @@ function buildAllowedCleanPaths(
         getPlaylistPathForFolder(d.downloadPath).toLowerCase(),
       );
     }
-    if (options.extract && isExtractableArchive(d.filePath)) {
+    // Always protect extracted archive folders belonging to active library archives,
+    // consistent with sidecars and playlists even when `--extract` is not re-passed.
+    if (isExtractableArchive(d.filePath)) {
       extractedDirs.add(getExtractedDirPath(d.filePath).toLowerCase());
     }
   }
@@ -211,7 +225,7 @@ export async function clean(
 
   if (compileItemFilters(options).hasSubsetFilter) {
     debugLog(
-      "Skipping cleanup of existing files because a subset filter (--bundle-key, --filter, --exclude, --since, --before, --max-size, or --min-size) is active.",
+      "Skipping cleanup of existing files because a subset filter (--bundle-key, --filter, --exclude, --since, --before, --max-size, --min-size, or --retry-failed) is active.",
     );
     return;
   }
@@ -320,9 +334,12 @@ export async function deleteEmptyFolders(
 ): Promise<void> {
   try {
     const subDirs: string[] = [];
+    let hasNonRemovableEntries = false;
     for await (const entry of Deno.readDir(folder)) {
       if (entry.isDirectory && entry.name.toLowerCase() !== ".trash") {
         subDirs.push(resolve(folder, entry.name));
+      } else {
+        hasNonRemovableEntries = true;
       }
     }
     if (subDirs.length > 0) {
@@ -336,8 +353,8 @@ export async function deleteEmptyFolders(
       }
     }
 
-    // Try to remove directory if not root. Deno.remove throws if not empty.
-    if (!isRoot) {
+    // Try to remove directory if not root and no non-subdir files were seen.
+    if (!isRoot && !hasNonRemovableEntries) {
       await Deno.remove(folder);
       forgetEnsuredDir(folder);
     }
@@ -346,8 +363,12 @@ export async function deleteEmptyFolders(
   }
 }
 
+// deno-lint-ignore no-control-regex
+const XML_ILLEGAL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g;
+
 function escapeXml(str: string): string {
   return str
+    .replace(XML_ILLEGAL_CHARS_RE, "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -402,22 +423,37 @@ async function runUnzipPipe(
   }
 }
 
+const XML_ENTITY_RE = /&(?:#x([0-9a-fA-F]+)|#(\d+)|(amp|lt|gt|quot|apos));/g;
+const NAMED_XML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+};
+
 function decodeXmlEntities(str: string): string {
-  const unwrapped = str.trim().replace(/^<!\[CDATA\[([\s\S]*?)\]\]>$/, "$1");
-  return unwrapped
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
-      const code = parseInt(hex, 16);
-      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _;
+  const trimmed = str.trim();
+  const cdataMatch = trimmed.match(/^<!\[CDATA\[([\s\S]*?)\]\]>$/);
+  if (cdataMatch) {
+    return cdataMatch[1].trim();
+  }
+  return trimmed
+    .replace(XML_ENTITY_RE, (full, hex, dec, named) => {
+      if (hex) {
+        const code = parseInt(hex, 16);
+        return code >= 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : full;
+      }
+      if (dec) {
+        const code = parseInt(dec, 10);
+        return code >= 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : full;
+      }
+      return NAMED_XML_ENTITIES[named] ?? full;
     })
-    .replace(/&#(\d+);/g, (_, dec) => {
-      const code = parseInt(dec, 10);
-      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _;
-    })
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
     .trim();
 }
 
@@ -428,6 +464,7 @@ interface EpubEmbeddedInfo {
   coverExt?: string;
 }
 
+const MAX_EPUB_INFO_CACHE_SIZE = 2000;
 const epubInfoCache = new Map<string, Promise<EpubEmbeddedInfo | undefined>>();
 
 function readEpubEmbeddedInfo(
@@ -440,19 +477,10 @@ function readEpubEmbeddedInfo(
   const cached = epubInfoCache.get(cacheKey);
   if (cached) return cached;
 
-  const promise = (async (): Promise<EpubEmbeddedInfo | undefined> => {
-    const containerBytes = await runUnzipPipe(
-      epubPath,
-      "META-INF/container.xml",
-    );
-    if (!containerBytes) return undefined;
-    const containerXml = new TextDecoder().decode(containerBytes);
-    const rootPathMatch = containerXml.match(/full-path=["']([^"']+)["']/i);
-    const opfEntryPath = rootPathMatch?.[1];
-    if (!opfEntryPath) return undefined;
-
-    const opfBytes = await runUnzipPipe(epubPath, opfEntryPath);
-    if (!opfBytes) return undefined;
+  const parseOpfXml = (
+    opfEntryPath: string,
+    opfBytes: Uint8Array,
+  ): EpubEmbeddedInfo => {
     const opfXml = new TextDecoder().decode(opfBytes);
 
     const creatorMatch = opfXml.match(
@@ -499,7 +527,7 @@ function readEpubEmbeddedInfo(
     let coverExt: string | undefined;
     if (coverHref) {
       const cleanHref = safeDecodeURIComponent(
-        coverHref.split("#")[0].split("?")[0],
+        decodeXmlEntities(coverHref).split("#")[0].split("?")[0],
       );
       const parsedExt = extname(cleanHref).toLowerCase();
       if (COVER_EXTENSIONS.includes(parsedExt)) {
@@ -528,32 +556,136 @@ function readEpubEmbeddedInfo(
       coverEntryPath,
       coverExt,
     };
-  })();
+  };
 
+  const promise = (async (): Promise<EpubEmbeddedInfo | undefined> => {
+    // Parse ZIP Central Directory once via withZipArchive when possible
+    const nativeInfo = await withZipArchive(epubPath, async (archive) => {
+      const containerBytes = await archive.readEntry("META-INF/container.xml");
+      if (!containerBytes) return undefined;
+      const containerXml = new TextDecoder().decode(containerBytes);
+      const rootPathMatch = containerXml.match(/full-path=["']([^"']+)["']/i);
+      const rawOpfPath = rootPathMatch?.[1];
+      if (!rawOpfPath) return undefined;
+      const opfEntryPath = safeDecodeURIComponent(
+        decodeXmlEntities(rawOpfPath),
+      );
+      const opfBytes = await archive.readEntry(opfEntryPath);
+      if (!opfBytes) return undefined;
+      return parseOpfXml(opfEntryPath, opfBytes);
+    });
+    if (nativeInfo) return nativeInfo;
+
+    // Fallback to external `unzip -p` (e.g. for ZIP64 archives)
+    const containerBytes = await runUnzipPipe(
+      epubPath,
+      "META-INF/container.xml",
+    );
+    if (!containerBytes) return undefined;
+    const containerXml = new TextDecoder().decode(containerBytes);
+    const rootPathMatch = containerXml.match(/full-path=["']([^"']+)["']/i);
+    const rawOpfPath = rootPathMatch?.[1];
+    if (!rawOpfPath) return undefined;
+    const opfEntryPath = safeDecodeURIComponent(decodeXmlEntities(rawOpfPath));
+
+    const opfBytes = await runUnzipPipe(epubPath, opfEntryPath);
+    if (!opfBytes) return undefined;
+    return parseOpfXml(opfEntryPath, opfBytes);
+  })().then((info) => {
+    // Do not permanently cache negative results from transient read errors
+    if (!info && epubInfoCache.get(cacheKey) === promise) {
+      epubInfoCache.delete(cacheKey);
+    }
+    return info;
+  });
+
+  if (epubInfoCache.size >= MAX_EPUB_INFO_CACHE_SIZE) {
+    const oldest = epubInfoCache.keys().next().value;
+    if (oldest) epubInfoCache.delete(oldest);
+  }
   epubInfoCache.set(cacheKey, promise);
   return promise;
 }
 
-function unescapePdfString(raw: string): string {
-  if (raw.startsWith("\xfe\xff")) {
-    // UTF-16BE encoded PDF text string
-    const bytes = new Uint8Array(Math.max(0, raw.length - 2));
-    for (let i = 2; i < raw.length; i++) {
-      bytes[i - 2] = raw.charCodeAt(i) & 0xff;
-    }
+function decodePdfBytes(bytes: Uint8Array): string {
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
     try {
-      return new TextDecoder("utf-16be").decode(bytes).replace(/\0/g, "")
+      return new TextDecoder("utf-16be")
+        .decode(bytes.subarray(2))
+        .replace(/\0/g, "")
         .trim();
     } catch {
-      // Fall back to ASCII/Latin1 unescaping below
+      // Fall through to latin1
     }
   }
-  return raw
-    .replace(/\\([()\\])/g, "$1")
-    .replace(/\\n/g, "\n")
-    .replace(/\\r/g, "\r")
-    .replace(/\\t/g, "\t")
-    .trim();
+  return new TextDecoder("latin1").decode(bytes).replace(/\0/g, "").trim();
+}
+
+function unescapePdfString(raw: string): string {
+  // Unescape PDF literal escapes (including octal `\ddd` and `\(`, `\)`, `\\`)
+  // into raw bytes BEFORE inspecting for UTF-16BE BOM (`0xFE 0xFF`).
+  const byteList: number[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "\\" && i + 1 < raw.length) {
+      const next = raw[i + 1];
+      if (next >= "0" && next <= "7") {
+        let octal = next;
+        let step = 1;
+        while (
+          step < 3 &&
+          i + 1 + step < raw.length &&
+          raw[i + 1 + step] >= "0" &&
+          raw[i + 1 + step] <= "7"
+        ) {
+          octal += raw[i + 1 + step];
+          step++;
+        }
+        byteList.push(parseInt(octal, 8) & 0xff);
+        i += step;
+        continue;
+      }
+      i++;
+      switch (next) {
+        case "n":
+          byteList.push(0x0a);
+          break;
+        case "r":
+          byteList.push(0x0d);
+          break;
+        case "t":
+          byteList.push(0x09);
+          break;
+        case "b":
+          byteList.push(0x08);
+          break;
+        case "f":
+          byteList.push(0x0c);
+          break;
+        case "\r":
+          if (raw[i + 1] === "\n") i++;
+          break;
+        case "\n":
+          break;
+        default:
+          byteList.push(next.charCodeAt(0) & 0xff);
+          break;
+      }
+    } else {
+      byteList.push(ch.charCodeAt(0) & 0xff);
+    }
+  }
+  return decodePdfBytes(new Uint8Array(byteList));
+}
+
+function decodePdfHexString(hexRaw: string): string {
+  const clean = hexRaw.replace(/\s+/g, "");
+  const padded = clean.length % 2 === 1 ? `${clean}0` : clean;
+  const bytes = new Uint8Array(padded.length / 2);
+  for (let i = 0; i < padded.length; i += 2) {
+    bytes[i / 2] = parseInt(padded.slice(i, i + 2), 16) & 0xff;
+  }
+  return decodePdfBytes(bytes);
 }
 
 async function readPdfEmbeddedAuthor(
@@ -564,28 +696,26 @@ async function readPdfEmbeddedAuthor(
     const f = await Deno.open(pdfPath, { read: true });
     try {
       const st = await f.stat();
-      const readSlice = async (offset: number, length: number) => {
-        await f.seek(offset, Deno.SeekMode.Start);
-        const buf = new Uint8Array(length);
-        let total = 0;
-        while (total < length) {
-          const n = await f.read(buf.subarray(total));
-          if (n === null) break;
-          total += n;
-        }
-        return new TextDecoder("latin1").decode(buf.subarray(0, total));
-      };
-
+      const latin1 = new TextDecoder("latin1");
       const chunkSize = Math.min(st.size, 65536);
-      const chunks = [await readSlice(0, chunkSize)];
+      const chunks = [latin1.decode(await readFileRange(f, 0, chunkSize))];
       if (st.size > 65536) {
-        chunks.push(await readSlice(Math.max(0, st.size - 65536), 65536));
+        chunks.push(
+          latin1.decode(
+            await readFileRange(f, Math.max(0, st.size - 65536), 65536),
+          ),
+        );
       }
 
       for (const text of chunks) {
         const m = text.match(/\/Author\s*\(((?:\\.|[^()\\]){1,240})\)/);
         if (m?.[1]) {
           const author = unescapePdfString(m[1]);
+          if (author) return author;
+        }
+        const hexMatch = text.match(/\/Author\s*<([0-9a-fA-F\s]{2,480})>/);
+        if (hexMatch?.[1]) {
+          const author = decodePdfHexString(hexMatch[1]);
           if (author) return author;
         }
       }
@@ -634,6 +764,10 @@ export function downloadCoverArt(
   overwrite = false,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
+  const stemKey = stripFileExtension(resolve(download.filePath).toLowerCase());
+  const existingTask = inFlightCovers.get(stemKey);
+  if (existingTask && !overwrite) return existingTask;
+
   if (!download.icon) {
     const lowerPath = download.filePath.toLowerCase();
     const isEpub = lowerPath.endsWith(".epub");
@@ -641,9 +775,6 @@ export function downloadCoverArt(
     if (!isEpub && !isCbz) {
       return Promise.resolve(undefined);
     }
-    const dedupKey = `embedded:${stripFileExtension(lowerPath)}`;
-    const existing = inFlightCovers.get(dedupKey);
-    if (existing) return existing;
 
     const task = (async (): Promise<string | undefined> => {
       if (signal?.aborted) return undefined;
@@ -678,52 +809,48 @@ export function downloadCoverArt(
         return coverPath;
       }
       const imgBytes = await runUnzipPipe(download.filePath, entryPath);
-      if (!imgBytes || signal?.aborted) return undefined;
-      await ensureDirCached(download.downloadPath);
-      const tmpPath = `${coverPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
-      try {
-        await Deno.writeFile(tmpPath, imgBytes);
-        await Deno.rename(tmpPath, coverPath);
-        return coverPath;
-      } catch (err) {
-        await Deno.remove(tmpPath).catch(() => {});
-        throw err;
+      if (!imgBytes || imgBytes.byteLength === 0 || signal?.aborted) {
+        return undefined;
       }
+      await writeFileAtomic(coverPath, imgBytes);
+      return coverPath;
     })()
       .catch(() => undefined)
       .finally(() => {
-        inFlightCovers.delete(dedupKey);
+        if (inFlightCovers.get(stemKey) === task) {
+          inFlightCovers.delete(stemKey);
+        }
       });
 
-    inFlightCovers.set(dedupKey, task);
+    inFlightCovers.set(stemKey, task);
     return task;
   }
+
   const coverPath = getCoverSidecarPath(download);
   if (!coverPath) return Promise.resolve(undefined);
 
-  const key = coverPath.toLowerCase();
-  const existingPromise = inFlightCovers.get(key);
-  if (existingPromise) return existingPromise;
-
   const task = (async (): Promise<string | undefined> => {
-    if (!overwrite) {
-      try {
-        const stat = await Deno.stat(coverPath);
-        if (stat.isFile && stat.size > 0) return coverPath;
-      } catch {
-        // Does not exist yet
-      }
+    if (!overwrite && (await fileExistsAndNonEmpty(coverPath))) {
+      return coverPath;
     }
 
     const tmpPath = `${coverPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
     let outFile: Deno.FsFile | undefined;
     try {
       const resp = await fetchWithRetry(download.icon!, { signal });
-      if (!resp.ok || !resp.body) {
+      const contentType = (resp.headers.get("content-type") ?? "")
+        .toLowerCase();
+      if (
+        !resp.ok ||
+        !resp.body ||
+        contentType.includes("text/html") ||
+        contentType.includes("application/json") ||
+        contentType.includes("text/xml")
+      ) {
         await resp.body?.cancel().catch(() => {});
         return undefined;
       }
-      await ensureDirCached(download.downloadPath);
+      await ensureDirCached(dirname(coverPath));
       outFile = await Deno.open(tmpPath, {
         write: true,
         create: true,
@@ -731,6 +858,11 @@ export function downloadCoverArt(
       });
       await resp.body.pipeTo(outFile.writable);
       outFile = undefined;
+      const st = await Deno.stat(tmpPath);
+      if (!st.isFile || st.size === 0) {
+        await Deno.remove(tmpPath).catch(() => {});
+        return undefined;
+      }
       await Deno.rename(tmpPath, coverPath);
       return coverPath;
     } catch {
@@ -743,12 +875,14 @@ export function downloadCoverArt(
       }
       await Deno.remove(tmpPath).catch(() => {});
       return undefined;
-    } finally {
-      inFlightCovers.delete(key);
     }
-  })();
+  })().finally(() => {
+    if (inFlightCovers.get(stemKey) === task) {
+      inFlightCovers.delete(stemKey);
+    }
+  });
 
-  inFlightCovers.set(key, task);
+  inFlightCovers.set(stemKey, task);
   return task;
 }
 
@@ -797,6 +931,14 @@ export async function generateAudioPlaylists(
 
   const createdPlaylists: string[] = [];
   const tasks: Array<() => Promise<void>> = [];
+  const allAudioItems: DownloadInfo[] = [];
+  for (const items of byFolder.values()) allAudioItems.push(...items);
+  const existingTrackSet = dryRun ? undefined : new Set(
+    (await statFilesInBatches(allAudioItems, (t) => t.filePath)).filter(
+      Boolean,
+    ),
+  );
+
   for (const [folder, items] of byFolder.entries()) {
     items.sort((a, b) =>
       a.fileName.localeCompare(b.fileName, undefined, {
@@ -808,11 +950,13 @@ export async function generateAudioPlaylists(
     const lines = ["#EXTM3U"];
     let includedTracks = 0;
     for (const track of items) {
-      if (!dryRun && !(await fileExistsAndNonEmpty(track.filePath))) {
+      if (existingTrackSet && !existingTrackSet.has(track)) {
         continue;
       }
-      const displayTitle = stripFileExtension(track.fileName);
-      lines.push(`#EXTINF:-1,${track.name} - ${displayTitle}`);
+      const displayTitle = stripFileExtension(track.fileName)
+        .replace(/[\r\n]+/g, " ");
+      const safeTrackName = track.name.replace(/[\r\n]+/g, " ");
+      lines.push(`#EXTINF:-1,${safeTrackName} - ${displayTitle}`);
       lines.push(track.fileName);
       includedTracks++;
     }
@@ -821,8 +965,7 @@ export async function generateAudioPlaylists(
     if (!dryRun) {
       const content = `${lines.join("\n")}\n`;
       tasks.push(async () => {
-        await ensureDirCached(folder);
-        await Deno.writeTextFile(playlistPath, content);
+        await writeFileAtomic(playlistPath, content);
       });
     }
   }
@@ -843,12 +986,13 @@ async function fileExistsAndNonEmpty(filePath: string): Promise<boolean> {
 }
 
 const SERIES_INDEX_RE =
-  /\b(?:vol(?:ume)?|book|part|issue|#)\s*\.?\s*(\d+(?:\.\d+)?)\b/i;
+  /(?:(?:\b(?:vol(?:ume)?|book|part|issue)\s*\.?\s*#?)|(?:^|[\s(\[-])#)\s*(\d+(?:\.\d+)?)\b/i;
 
 function buildSidecarMetadata(download: DownloadInfo) {
-  const isoDate = isNaN(download.date.getTime())
-    ? "1970-01-01"
-    : download.date.toISOString().split("T")[0];
+  const validDate = !isNaN(download.date.getTime());
+  const isoDate = validDate
+    ? download.date.toISOString().split("T")[0]
+    : undefined;
   const coverPath = getCoverSidecarPath(download);
   const seriesMatch = download.name.match(SERIES_INDEX_RE);
   return {
@@ -856,7 +1000,7 @@ function buildSidecarMetadata(download: DownloadInfo) {
     creator: escapeXml(download.publisher ?? "Humble Bundle"),
     series: escapeXml(download.bundle),
     dateStr: isoDate,
-    year: escapeXml(isoDate.slice(0, 4)),
+    year: isoDate ? escapeXml(isoDate.slice(0, 4)) : undefined,
     identifier: escapeXml(`${download.gameKey}:${download.machineName}`),
     format: escapeXml(
       download.structName || extname(download.fileName).replace(/^\./, ""),
@@ -864,6 +1008,18 @@ function buildSidecarMetadata(download: DownloadInfo) {
     seriesIndex: seriesMatch?.[1],
     coverFileName: coverPath ? escapeXml(basename(coverPath)) : undefined,
   };
+}
+
+async function findExistingLocalCoverName(
+  filePath: string,
+): Promise<string | undefined> {
+  for (const ext of COVER_EXTENSIONS) {
+    const candidate = resolve(replaceFileExtension(filePath, ext));
+    if (await fileExistsAndNonEmpty(candidate)) {
+      return escapeXml(basename(candidate));
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -905,13 +1061,7 @@ export async function writeOpfSidecar(
       basename(replaceFileExtension(download.filePath, epubInfo.coverExt)),
     );
   } else if (!coverFileName) {
-    for (const ext of COVER_EXTENSIONS) {
-      const candidate = resolve(replaceFileExtension(download.filePath, ext));
-      if (await fileExistsAndNonEmpty(candidate)) {
-        coverFileName = escapeXml(basename(candidate));
-        break;
-      }
-    }
+    coverFileName = await findExistingLocalCoverName(download.filePath);
   }
 
   const coverTag = coverFileName
@@ -920,22 +1070,23 @@ export async function writeOpfSidecar(
   const seriesIndexTag = meta.seriesIndex
     ? `\n    <meta name="calibre:series_index" content="${meta.seriesIndex}"/>`
     : "";
+  const dateTag = meta.dateStr
+    ? `\n    <dc:date>${meta.dateStr}</dc:date>`
+    : "";
 
   const opfXml = `<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="hb_id" version="2.0">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
     <dc:title>${meta.title}</dc:title>
     <dc:creator opf:role="aut">${creator}</dc:creator>
-    <dc:publisher>${publisher}</dc:publisher>
-    <dc:date>${meta.dateStr}</dc:date>
+    <dc:publisher>${publisher}</dc:publisher>${dateTag}
     <dc:format>${meta.format}</dc:format>
     <dc:identifier id="hb_id">${meta.identifier}</dc:identifier>
     <meta name="calibre:series" content="${meta.series}"/>${seriesIndexTag}${coverTag}
   </metadata>
 </package>
 `;
-  await ensureDirCached(download.downloadPath);
-  await Deno.writeTextFile(opfPath, opfXml);
+  await writeFileAtomic(opfPath, opfXml);
 }
 
 /**
@@ -956,8 +1107,14 @@ export async function writeNfoSidecar(
   if (!overwrite && (await fileExistsAndNonEmpty(nfoPath))) return;
 
   const meta = buildSidecarMetadata(download);
-  const thumbTag = meta.coverFileName
-    ? `\n  <thumb>${meta.coverFileName}</thumb>`
+  const coverFileName = meta.coverFileName ??
+    (await findExistingLocalCoverName(download.filePath));
+  const thumbTag = coverFileName ? `\n  <thumb>${coverFileName}</thumb>` : "";
+  const audioDateTags = meta.dateStr
+    ? `\n  <releasedate>${meta.dateStr}</releasedate>\n  <year>${meta.year}</year>`
+    : "";
+  const videoDateTags = meta.dateStr
+    ? `\n  <premiered>${meta.dateStr}</premiered>\n  <year>${meta.year}</year>`
     : "";
 
   const nfoXml = isAudio
@@ -965,9 +1122,7 @@ export async function writeNfoSidecar(
 <album>
   <title>${meta.title}</title>
   <artist>${meta.creator}</artist>
-  <label>${meta.creator}</label>
-  <releasedate>${meta.dateStr}</releasedate>
-  <year>${meta.year}</year>
+  <label>${meta.creator}</label>${audioDateTags}
   <uniqueid type="humble">${meta.identifier}</uniqueid>${thumbTag}
 </album>
 `
@@ -977,15 +1132,12 @@ export async function writeNfoSidecar(
   <set>
     <name>${meta.series}</name>
   </set>
-  <studio>${meta.creator}</studio>
-  <premiered>${meta.dateStr}</premiered>
-  <year>${meta.year}</year>
+  <studio>${meta.creator}</studio>${videoDateTags}
   <uniqueid type="humble">${meta.identifier}</uniqueid>${thumbTag}
 </movie>
 `;
 
-  await ensureDirCached(download.downloadPath);
-  await Deno.writeTextFile(nfoPath, nfoXml);
+  await writeFileAtomic(nfoPath, nfoXml);
 }
 
 const COMIC_EXT_RE = /\.(cbz|cbr|cb7|cbt|cba)$/i;
@@ -1003,27 +1155,32 @@ export async function writeComicInfoSidecar(
   if (!overwrite && (await fileExistsAndNonEmpty(xmlPath))) return;
 
   const meta = buildSidecarMetadata(download);
-  const isoParts = meta.dateStr.split("-");
-  const year = isoParts[0] ?? "";
-  const month = isoParts[1] ? String(Number(isoParts[1])) : "";
-  const day = isoParts[2] ? String(Number(isoParts[2])) : "";
   const numberTag = meta.seriesIndex
     ? `\n  <Number>${escapeXml(meta.seriesIndex)}</Number>`
+    : "";
+  let dateTags = "";
+  if (meta.dateStr) {
+    const isoParts = meta.dateStr.split("-");
+    const year = isoParts[0] ?? "";
+    const month = isoParts[1] ? String(Number(isoParts[1])) : "";
+    const day = isoParts[2] ? String(Number(isoParts[2])) : "";
+    dateTags = `\n  <Year>${escapeXml(year)}</Year>\n  <Month>${
+      escapeXml(month)
+    }</Month>\n  <Day>${escapeXml(day)}</Day>`;
+  }
+  const webTag = download.productUrl
+    ? `\n  <Web>${escapeXml(download.productUrl)}</Web>`
     : "";
 
   const comicXml = `<?xml version="1.0" encoding="utf-8"?>
 <ComicInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <Title>${meta.title}</Title>
   <Series>${meta.series}</Series>${numberTag}
-  <Publisher>${meta.creator}</Publisher>
-  <Year>${escapeXml(year)}</Year>
-  <Month>${escapeXml(month)}</Month>
-  <Day>${escapeXml(day)}</Day>
+  <Publisher>${meta.creator}</Publisher>${dateTags}${webTag}
   <Notes>Humble Bundle (${meta.identifier})</Notes>
 </ComicInfo>
 `;
-  await ensureDirCached(download.downloadPath);
-  await Deno.writeTextFile(xmlPath, comicXml);
+  await writeFileAtomic(xmlPath, comicXml);
 }
 
 /**
@@ -1069,13 +1226,18 @@ export async function pruneTrash(
         }
       }
       if (shouldDelete) {
-        removed++;
         if (dryRun) {
+          removed++;
           progress?.log(
             `[Dry Run] Would permanently delete from .trash: ${entry.path}`,
           );
         } else {
-          await Deno.remove(entry.path).catch(() => {});
+          try {
+            await Deno.remove(entry.path);
+            removed++;
+          } catch {
+            // Skip locked or permission-denied files without counting as removed
+          }
         }
       }
     }
@@ -1105,13 +1267,18 @@ export async function pruneTrash(
         }
       }
       if (shouldDelete) {
-        removed++;
         if (dryRun) {
+          removed++;
           progress?.log(
             `[Dry Run] Would delete stale .part file: ${entry.path}`,
           );
         } else {
-          await Deno.remove(entry.path).catch(() => {});
+          try {
+            await Deno.remove(entry.path);
+            removed++;
+          } catch {
+            // Skip locked or permission-denied .part files
+          }
         }
       }
     }
@@ -1131,28 +1298,41 @@ export async function writeExternalLinkSidecars(
   progress?: MultiBarWrapper,
 ): Promise<number> {
   const report = buildUnclaimedReport(bundles, options);
+  const seenPaths = new Set<string>();
+  const uniqueTasks: Array<{ urlPath: string; cleanUrl: string }> = [];
+  for (const ext of report.externalLinks) {
+    const folder = options.bundleFolders
+      ? resolve(options.downloadFolder, sanitizeFilename(ext.bundle))
+      : resolve(options.downloadFolder, "External Links");
+    const safeName = sanitizeFilename(`${ext.product} (${ext.label})`) ||
+      sanitizeFilename(ext.product) ||
+      "external_link";
+    let candidatePath = resolve(folder, `${safeName}.url`);
+    let suffix = 2;
+    while (seenPaths.has(candidatePath.toLowerCase())) {
+      candidatePath = resolve(folder, `${safeName} (${suffix++}).url`);
+    }
+    seenPaths.add(candidatePath.toLowerCase());
+    const cleanUrl = ext.url.replace(/[\r\n]+/g, "").trim();
+    if (cleanUrl) {
+      uniqueTasks.push({ urlPath: candidatePath, cleanUrl });
+    }
+  }
+
   let written = 0;
   const WRITE_BATCH = 16;
-  for (let i = 0; i < report.externalLinks.length; i += WRITE_BATCH) {
-    const batch = report.externalLinks.slice(i, i + WRITE_BATCH);
+  for (let i = 0; i < uniqueTasks.length; i += WRITE_BATCH) {
+    const batch = uniqueTasks.slice(i, i + WRITE_BATCH);
     const results = await Promise.all(
-      batch.map(async (ext) => {
-        const folder = options.bundleFolders
-          ? resolve(options.downloadFolder, sanitizeFilename(ext.bundle))
-          : resolve(options.downloadFolder, "External Links");
-        const safeName = sanitizeFilename(`${ext.product} (${ext.label})`) ||
-          sanitizeFilename(ext.product) ||
-          "external_link";
-        const urlPath = resolve(folder, `${safeName}.url`);
+      batch.map(async ({ urlPath, cleanUrl }) => {
         if (options.dryRun) {
           progress?.log(`[Dry Run] Would write external link: ${urlPath}`);
           return 1;
         }
         try {
-          await ensureDirCached(folder);
-          await Deno.writeTextFile(
+          await writeFileAtomic(
             urlPath,
-            `[InternetShortcut]\nURL=${ext.url}\n`,
+            `[InternetShortcut]\nURL=${cleanUrl}\n`,
           );
           return 1;
         } catch {
@@ -1165,13 +1345,102 @@ export async function writeExternalLinkSidecars(
   return written;
 }
 
+const OPDS_MIME_BY_EXT: Record<string, string> = {
+  ".epub": "application/epub+zip",
+  ".pdf": "application/pdf",
+  ".cbz": "application/vnd.comicbook+zip",
+  ".cbr": "application/vnd.comicbook-rar",
+  ".cb7": "application/x-cb7",
+  ".cbt": "application/x-cbt",
+  ".mobi": "application/x-mobipocket-ebook",
+  ".prc": "application/x-mobipocket-ebook",
+  ".mp3": "audio/mpeg",
+  ".flac": "audio/flac",
+  ".m4a": "audio/mp4",
+  ".m4b": "audio/mp4",
+  ".ogg": "audio/ogg",
+  ".opus": "audio/opus",
+  ".wav": "audio/wav",
+  ".mp4": "video/mp4",
+  ".mkv": "video/x-matroska",
+  ".webm": "video/webm",
+  ".zip": "application/zip",
+};
+
+function encodeRelativeHref(fromDir: string, targetPath: string): string {
+  const rel = relative(resolve(fromDir), resolve(targetPath))
+    .replaceAll("\\", "/");
+  return rel.split("/").map((seg) => encodeURIComponent(seg)).join("/");
+}
+
 /**
- * Exports a searchable catalog of all filtered items as both `catalog.json` and `catalog.csv`
- * in the download folder.
+ * Generates a static OPDS 1.2 Acquisition Feed (`opds.xml`) for static web servers
+ * and OPDS-compatible e-readers (KOReader, Moon+ Reader, Panels, PocketBook).
+ */
+export function buildOpdsFeedXml(
+  filteredBundles: DownloadInfo[],
+  downloadFolder: string,
+  title = "Humble Bundle Library",
+): string {
+  const updated = new Date().toISOString();
+  const entries = filteredBundles.map((d) => {
+    const ext = extname(d.fileName).toLowerCase();
+    const mime = OPDS_MIME_BY_EXT[ext] ?? "application/octet-stream";
+    const href = encodeRelativeHref(downloadFolder, d.filePath);
+    const entryUpdated = isNaN(d.date.getTime())
+      ? updated
+      : d.date.toISOString();
+    const extentAttr = d.file_size && d.file_size > 0
+      ? ` length="${d.file_size}"`
+      : "";
+    const coverLink = d.icon
+      ? `\n    <link rel="http://opds-spec.org/image" href="${
+        escapeXml(d.icon)
+      }" type="image/jpeg"/>`
+      : "";
+    const publisherTag = d.publisher
+      ? `\n    <dc:publisher>${escapeXml(d.publisher)}</dc:publisher>`
+      : "";
+
+    return `  <entry>
+    <id>urn:humble:${escapeXml(d.gameKey)}:${escapeXml(d.machineName)}:${
+      escapeXml(d.fileName)
+    }</id>
+    <title>${escapeXml(d.name)}</title>
+    <updated>${escapeXml(entryUpdated)}</updated>
+    <author><name>${
+      escapeXml(d.publisher ?? "Humble Bundle")
+    }</name></author>${publisherTag}
+    <category term="${escapeXml(d.bundle)}" label="${escapeXml(d.bundle)}"/>
+    <summary type="text">${escapeXml(d.bundle)} (${
+      escapeXml(d.structName || ext.replace(/^\./, ""))
+    })</summary>${coverLink}
+    <link rel="http://opds-spec.org/acquisition" href="${
+      escapeXml(href)
+    }" type="${mime}"${extentAttr}/>
+  </entry>`;
+  });
+
+  return `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/terms/" xmlns:opds="http://opds-spec.org/2010/catalog">
+  <id>urn:humble-dl:catalog</id>
+  <title>${escapeXml(title)}</title>
+  <updated>${escapeXml(updated)}</updated>
+  <author><name>humblebundle-ebook-downloader</name></author>
+  <link rel="self" href="opds.xml" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>
+${entries.join("\n")}
+</feed>
+`;
+}
+
+/**
+ * Exports a searchable catalog of all filtered items as `catalog.json`, `catalog.csv`,
+ * and optionally a static OPDS 1.2 feed (`opds.xml`) in the download folder.
  */
 export async function exportCatalog(
   filteredBundles: DownloadInfo[],
   downloadFolder: string,
+  exportOpts?: { opds?: boolean },
 ): Promise<void> {
   const catalogItems = filteredBundles.map((d) => ({
     title: d.name,
@@ -1226,16 +1495,20 @@ export async function exportCatalog(
 
   await ensureDirCached(downloadFolder);
   const csvPath = resolve(downloadFolder, "catalog.csv");
-  const tmpCsvPath = `${csvPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
-  await Promise.all([
+  const writes: Promise<void>[] = [
     writeJsonFile(downloadFolder, "catalog.json", catalogItems),
-    Deno.writeTextFile(tmpCsvPath, rows.join("\n"))
-      .then(() => Deno.rename(tmpCsvPath, csvPath))
-      .catch(async (err) => {
-        await Deno.remove(tmpCsvPath).catch(() => {});
-        throw err;
-      }),
-  ]);
+    writeFileAtomic(csvPath, rows.join("\n")),
+  ];
+  if (exportOpts?.opds) {
+    const opdsPath = resolve(downloadFolder, "opds.xml");
+    writes.push(
+      writeFileAtomic(
+        opdsPath,
+        buildOpdsFeedXml(filteredBundles, downloadFolder),
+      ),
+    );
+  }
+  await Promise.all(writes);
 }
 
 async function statFilesInBatches<T>(
@@ -1437,7 +1710,7 @@ export async function printBundlesList(
         filters.matchesText(
           b.product.human_name,
           b.product.machine_name,
-          ...b.subproducts.map((sp) => sp.human_name),
+          ...(b.subproducts ?? []).map((sp) => sp.human_name),
         ),
     )
     : bundles;
@@ -1561,7 +1834,11 @@ export function buildUnclaimedReport(
     if (filters && !filters.matchesDate(createdDate)) continue;
     if (
       filters &&
-      !filters.matchesText(b.product.human_name, b.product.machine_name)
+      !filters.matchesText(
+        b.product.human_name,
+        b.product.machine_name,
+        ...(b.subproducts ?? []).map((sp) => sp.human_name),
+      )
     ) {
       continue;
     }
@@ -1738,6 +2015,7 @@ export async function computeAndPrintDiff(
   options: Options,
   progress?: MultiBarWrapper,
 ): Promise<DiffReport> {
+  const filters = compileItemFilters(options);
   const prevKeys = new Set(previousBundles.map((b) => b.gamekey));
   const prevLegacyTitles = new Set(
     previousBundles
@@ -1751,6 +2029,17 @@ export async function computeAndPrintDiff(
   for (const b of currentBundles) {
     if (!b.gamekey || prevKeys.has(b.gamekey)) continue;
     const createdDate = new Date(b.created);
+    if (
+      !filters.matchesBundleKey(b.gamekey) ||
+      !filters.matchesDate(createdDate) ||
+      !filters.matchesText(
+        b.product.human_name,
+        b.product.machine_name,
+        ...(b.subproducts ?? []).map((sp) => sp.human_name),
+      )
+    ) {
+      continue;
+    }
     const date = isNaN(createdDate.getTime())
       ? ""
       : createdDate.toISOString().split("T")[0];
@@ -1767,28 +2056,38 @@ export async function computeAndPrintDiff(
 
   const newDownloads: DiffReport["newDownloads"] = [];
   const changedDownloads: DiffReport["changedDownloads"] = [];
-  const missingCacheChecks: DownloadInfo[] = [];
 
+  // Check disk presence for ALL filtered items so files deleted from disk while still in
+  // checksums.json are accurately reported as pending downloads.
+  const existingItems = await checkItemsExistOnDisk(filteredBundles);
   let pendingBytes = 0;
-  for (const item of filteredBundles) {
+  for (let i = 0; i < filteredBundles.length; i++) {
+    const item = filteredBundles[i];
+    if (!existingItems[i]) {
+      pendingBytes += item.file_size ?? 0;
+      newDownloads.push({
+        bundle: item.bundle,
+        fileName: item.fileName,
+        filePath: item.filePath,
+      });
+      continue;
+    }
+
     const cacheKey = getChecksumCacheKey(
       item.filePath,
       item.fileName,
       options.downloadFolder,
     );
     const cached = checksums[cacheKey] ?? checksums[item.fileName];
-    if (cached) {
-      const hasExpectedHash = Boolean(item.sha1 || item.md5);
-      const expectedFp = `${item.sha1?.trim().toLowerCase() ?? ""}|${
-        item.md5?.trim().toLowerCase() ?? ""
-      }`;
+    if (cached && hasExpectedHash(item)) {
+      const expectedFp = getExpectedApiHashFingerprint(item);
       const skipRecordedMismatch = Boolean(
         cached.hashErrors &&
           cached.hashErrors > 0 &&
+          cached.acceptedApiMismatch !== false &&
           (!cached.failedApiHash || cached.failedApiHash === expectedFp),
       );
-      const hashChanged = hasExpectedHash &&
-        !skipRecordedMismatch &&
+      const hashChanged = !skipRecordedMismatch &&
         !isHashVerified(item, cached);
       if (hashChanged) {
         pendingBytes += item.file_size ?? 0;
@@ -1798,26 +2097,11 @@ export async function computeAndPrintDiff(
           filePath: item.filePath,
         });
       }
-    } else {
-      missingCacheChecks.push(item);
-    }
-  }
-
-  const existingItems = await checkItemsExistOnDisk(missingCacheChecks);
-  for (let i = 0; i < missingCacheChecks.length; i++) {
-    if (!existingItems[i]) {
-      const item = missingCacheChecks[i];
-      pendingBytes += item.file_size ?? 0;
-      newDownloads.push({
-        bundle: item.bundle,
-        fileName: item.fileName,
-        filePath: item.filePath,
-      });
     }
   }
 
   const removedFiles: string[] = [];
-  if (!compileItemFilters(options).hasSubsetFilter) {
+  if (!filters.hasSubsetFilter) {
     const { allowedPaths, extractedDirs } = buildAllowedCleanPaths(
       filteredBundles,
       options,
@@ -1849,7 +2133,7 @@ export async function computeAndPrintDiff(
   const log = (msg: string) => progressLog(progress, msg);
 
   if (options.json) {
-    console.log(JSON.stringify(report, null, 2));
+    writeRawStdout(`${JSON.stringify(report, null, 2)}\n`);
     return report;
   }
 
@@ -1869,13 +2153,11 @@ export async function computeAndPrintDiff(
     log(`  ~ ${b.date} | ${b.gameKey} | ${b.name}`);
   }
 
-  const pendingSizeStr = pendingBytes > 0 ? ` (${format(pendingBytes)})` : "";
-  log(
-    `New Files to Download:  ${
-      green(newDownloads.length.toString())
-    }${pendingSizeStr}`,
-  );
+  log(`New Files to Download:  ${green(newDownloads.length.toString())}`);
   log(`Changed Hashes/Files:   ${yellow(changedDownloads.length.toString())}`);
+  if (pendingBytes > 0) {
+    log(`Pending Transfer Size:  ${cyan(format(pendingBytes))}`);
+  }
   for (const c of changedDownloads.slice(0, 10)) {
     log(`  ! ${c.fileName} (${c.bundle})`);
   }
@@ -1955,6 +2237,18 @@ export function printRunSummary(totals: Totals, jsonOutput = false): void {
       `API Hash Warnings:   ${yellow(totals.hashErrors.toString())}`,
     );
   }
+  if (totals.verifyBreakdown) {
+    const { missing, checksum, corrupt } = totals.verifyBreakdown;
+    if (missing > 0 || checksum > 0 || corrupt > 0) {
+      console.log(
+        `Verify Issues:       ${
+          yellow(
+            `${missing} missing, ${checksum} hash mismatch, ${corrupt} corrupt`,
+          )
+        }`,
+      );
+    }
+  }
   if (totals.removedFiles > 0 || totals.removedChecksums > 0) {
     console.log(
       `Cleaned Up:          ${totals.removedFiles} extra files, ${totals.removedChecksums} stale checksums`,
@@ -1972,4 +2266,353 @@ export function printRunSummary(totals: Totals, jsonOutput = false): void {
     }
   }
   console.log("");
+}
+
+/**
+ * Returns available free disk space (in bytes) for the filesystem containing `targetDir`,
+ * or `undefined` if it cannot be queried on the current platform.
+ */
+export async function getAvailableDiskSpaceBytes(
+  targetDir: string,
+): Promise<number | undefined> {
+  let probeDir = resolve(targetDir);
+  while (true) {
+    try {
+      const st = await Deno.stat(probeDir);
+      if (st.isDirectory) break;
+    } catch {
+      // Walk up to existing parent
+    }
+    const parent = dirname(probeDir);
+    if (parent === probeDir) break;
+    probeDir = parent;
+  }
+
+  if (Deno.build.os === "windows") {
+    try {
+      const driveMatch = probeDir.match(/^([a-zA-Z]):/);
+      const driveLetter = driveMatch?.[1];
+      if (!driveLetter) return undefined;
+      const { success, stdout } = await new Deno.Command("powershell", {
+        args: [
+          "-NoProfile",
+          "-Command",
+          `(Get-PSDrive -Name '${driveLetter}').Free`,
+        ],
+        stdout: "piped",
+        stderr: "null",
+      }).output();
+      if (!success) return undefined;
+      const free = Number(new TextDecoder().decode(stdout).trim());
+      return Number.isFinite(free) && free >= 0 ? free : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  try {
+    const { success, stdout } = await new Deno.Command("df", {
+      args: ["-kP", probeDir],
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!success) return undefined;
+    const lines = new TextDecoder().decode(stdout).trim().split(/\r?\n/);
+    if (lines.length < 2) return undefined;
+    const cols = lines[lines.length - 1].trim().split(/\s+/);
+    // POSIX `df -kP`: Filesystem 1024-blocks Used Available Capacity Mounted-on
+    const availKb = Number(cols[3]);
+    return Number.isFinite(availKb) && availKb >= 0
+      ? availKb * 1024
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface DoctorCheckItem {
+  name: string;
+  status: "ok" | "warn" | "error";
+  detail: string;
+}
+
+export interface DoctorReport {
+  healthy: boolean;
+  downloadFolder: string;
+  checks: DoctorCheckItem[];
+}
+
+/**
+ * Runs local health diagnostics for the `doctor` command: validates folder access,
+ * auth cookie presence & expiry, JSON cache integrity, orphaned `.part` / `.trash` files,
+ * advisory lockfile state, and available disk space.
+ */
+export async function runDoctorDiagnostics(
+  options: Options,
+  cookieExpiry?: CookieExpiryInfo,
+): Promise<DoctorReport> {
+  const checks: DoctorCheckItem[] = [];
+  const rootDir = resolve(options.downloadFolder);
+
+  // 1. Download folder existence & writability
+  try {
+    const st = await Deno.stat(rootDir);
+    if (!st.isDirectory) {
+      checks.push({
+        name: "downloadFolder",
+        status: "error",
+        detail: `${rootDir} exists but is not a directory`,
+      });
+    } else {
+      const probePath = resolve(
+        rootDir,
+        `.doctor-probe-${crypto.randomUUID().slice(0, 6)}.tmp`,
+      );
+      try {
+        await Deno.writeTextFile(probePath, "ok");
+        await Deno.remove(probePath);
+        checks.push({
+          name: "downloadFolder",
+          status: "ok",
+          detail: `${rootDir} is readable and writable`,
+        });
+      } catch (err) {
+        checks.push({
+          name: "downloadFolder",
+          status: "error",
+          detail: `Directory is not writable: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        });
+      }
+    }
+  } catch (err) {
+    if (err instanceof Deno.errors.NotFound) {
+      checks.push({
+        name: "downloadFolder",
+        status: "warn",
+        detail: `${rootDir} does not exist yet (will be created on sync)`,
+      });
+    } else {
+      checks.push({
+        name: "downloadFolder",
+        status: "error",
+        detail: `Cannot access ${rootDir}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      });
+    }
+  }
+
+  // 2. Authentication token & cookie expiry
+  if (!options.authToken) {
+    checks.push({
+      name: "authToken",
+      status: "warn",
+      detail: "No auth token or cookie.txt detected (offline commands only)",
+    });
+  } else if (
+    cookieExpiry?.hasExpiredAuthCookie && !cookieExpiry.earliestAuthExpiresAt
+  ) {
+    checks.push({
+      name: "authToken",
+      status: "error",
+      detail: "Auth cookie in cookie.txt is already expired — refresh cookies",
+    });
+  } else if (cookieExpiry?.earliestAuthExpiresAt) {
+    const hoursLeft = Math.round(
+      (cookieExpiry.earliestAuthExpiresAt.getTime() - Date.now()) / 3600_000,
+    );
+    checks.push({
+      name: "authToken",
+      status: hoursLeft <= 48 ? "warn" : "ok",
+      detail:
+        `Auth cookie valid (~${hoursLeft}h remaining, expires ${cookieExpiry.earliestAuthExpiresAt.toISOString()})`,
+    });
+  } else {
+    checks.push({
+      name: "authToken",
+      status: "ok",
+      detail:
+        "Auth cookie/token present (use --check-auth for live verification)",
+    });
+  }
+
+  // 3. JSON state files integrity
+  const jsonChecks: Array<{ file: string; expectArray?: boolean }> = [
+    { file: cacheFileName },
+    { file: "bundles.json", expectArray: true },
+    { file: optionsFileName },
+    { file: "failed.json", expectArray: true },
+  ];
+  for (const jc of jsonChecks) {
+    const filePath = resolve(rootDir, jc.file);
+    const res = await readJsonFileStrict<unknown>(filePath);
+    if (!res.exists) {
+      checks.push({
+        name: jc.file,
+        status: "ok",
+        detail: "Not present",
+      });
+    } else if (res.error) {
+      checks.push({
+        name: jc.file,
+        status: "error",
+        detail: `Corrupt JSON: ${res.error}`,
+      });
+    } else if (jc.expectArray && !Array.isArray(res.data)) {
+      checks.push({
+        name: jc.file,
+        status: "error",
+        detail: "Expected JSON array",
+      });
+    } else {
+      const count = Array.isArray(res.data)
+        ? res.data.length
+        : (res.data && typeof res.data === "object"
+          ? Object.keys(res.data).length
+          : 0);
+      const isFailedWarn = jc.file === "failed.json" && count > 0;
+      checks.push({
+        name: jc.file,
+        status: isFailedWarn ? "warn" : "ok",
+        detail: isFailedWarn
+          ? `${count} failed item(s) pending (run with --retry-failed)`
+          : `Valid JSON (${count} entries)`,
+      });
+    }
+  }
+
+  // 4. Advisory lockfile check
+  const lockPath = resolve(rootDir, LOCK_FILE_NAME);
+  const lockRes = await readJsonFileStrict<
+    { pid?: number; createdAt?: string }
+  >(
+    lockPath,
+  );
+  if (lockRes.exists) {
+    checks.push({
+      name: "lockfile",
+      status: "warn",
+      detail: `Active or stale lockfile present at ${lockPath} (PID ${
+        lockRes.data?.pid ?? "unknown"
+      })`,
+    });
+  } else {
+    checks.push({
+      name: "lockfile",
+      status: "ok",
+      detail: "No lockfile present",
+    });
+  }
+
+  // 5. Orphaned .part files and .trash usage
+  let partCount = 0;
+  let partBytes = 0;
+  let trashCount = 0;
+  let trashBytes = 0;
+  try {
+    for await (
+      const entry of walk(rootDir, {
+        includeDirs: false,
+        includeSymlinks: false,
+        exts: [".part"],
+        skip: [/[\\/]\.trash([\\/]|$)/i],
+      })
+    ) {
+      partCount++;
+      try {
+        partBytes += (await Deno.stat(entry.path)).size;
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // folder may not exist
+  }
+  checks.push({
+    name: "partFiles",
+    status: partCount > 0 ? "warn" : "ok",
+    detail: partCount > 0
+      ? `${partCount} incomplete .part file(s) (${format(partBytes)})`
+      : "No orphaned .part files",
+  });
+
+  try {
+    const trashRoot = resolve(rootDir, ".trash");
+    const st = await Deno.stat(trashRoot);
+    if (st.isDirectory) {
+      for await (
+        const entry of walk(trashRoot, {
+          includeDirs: false,
+          includeSymlinks: false,
+        })
+      ) {
+        trashCount++;
+        try {
+          trashBytes += (await Deno.stat(entry.path)).size;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // no .trash dir
+  }
+  checks.push({
+    name: "trash",
+    status: "ok",
+    detail: trashCount > 0
+      ? `${trashCount} trashed file(s) (${format(trashBytes)})`
+      : "Trash empty",
+  });
+
+  // 6. Free disk space check
+  const freeBytes = await getAvailableDiskSpaceBytes(rootDir);
+  const minFreeBytes = parseSize(options.minFreeSpace);
+  if (freeBytes === undefined) {
+    checks.push({
+      name: "diskSpace",
+      status: "warn",
+      detail: "Could not determine free disk space",
+    });
+  } else if (minFreeBytes !== undefined && freeBytes < minFreeBytes) {
+    checks.push({
+      name: "diskSpace",
+      status: "error",
+      detail: `${format(freeBytes)} free is below --min-free-space (${
+        format(minFreeBytes)
+      })`,
+    });
+  } else {
+    checks.push({
+      name: "diskSpace",
+      status: freeBytes < 100 * 1024 * 1024 ? "warn" : "ok",
+      detail: `${format(freeBytes)} available`,
+    });
+  }
+
+  const healthy = !checks.some((c) => c.status === "error");
+  const report: DoctorReport = {
+    healthy,
+    downloadFolder: rootDir,
+    checks,
+  };
+
+  if (options.json) {
+    writeRawStdout(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    console.log(`\n${cyan("=== Humble Bundle Downloader Diagnostics ===")}`);
+    for (const check of checks) {
+      const badge = check.status === "ok"
+        ? green("[OK]  ")
+        : check.status === "warn"
+        ? yellow("[WARN]")
+        : red("[ERR] ");
+      console.log(`  ${badge} ${check.name.padEnd(16)} ${check.detail}`);
+    }
+    console.log("");
+  }
+
+  return report;
 }

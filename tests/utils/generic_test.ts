@@ -1,5 +1,6 @@
 import { assertEquals } from "@std/assert";
 import {
+  compileItemFilters,
   createExcludeMatcher,
   detectAudioFormat,
   detectVideoQuality,
@@ -285,4 +286,45 @@ Deno.test("detectVideoQuality, parseCookieInput & resolveOutputTemplate - edge c
   assertEquals(tpl.fileName.endsWith(".epub"), true);
   assertEquals(tpl.fileName.endsWith(".ep.epub"), false);
   assertEquals(new TextEncoder().encode(tpl.fileName).length <= 255, true);
+
+  // Bare legacy _simpleauth_sess token with single `=` before `|` must wrap as _simpleauth_sess
+  assertEquals(
+    parseCookieInput("eyJ1c2VyX2lkIjoxfQ=|1700000000|deadbeef"),
+    '_simpleauth_sess="eyJ1c2VyX2lkIjoxfQ=|1700000000|deadbeef";',
+  );
+
+  // Huge/microsecond timestamp in cookies.txt must not produce Invalid Date
+  const hugeExpiry = parseCookieExpiry(
+    `.humblebundle.com\tTRUE\t/\tTRUE\t99999999999999\tory_session_abc\tval\n`,
+  );
+  assertEquals(hugeExpiry.earliestAuthExpiresAt, undefined);
+
+  // PDF (HD) with {filename} must not produce double .pdf.hd.pdf
+  const pdfHdTpl = resolveOutputTemplate("/tmp/dl", "{bundle}/{filename}", {
+    bundle: "Comics",
+    product: "Infidel",
+    format: "pdf_hd",
+    ext: ".hd.pdf",
+    year: "2026",
+    filename: "infidel_hd.pdf",
+  });
+  assertEquals(pdfHdTpl.fileName, "infidel_hd.hd.pdf");
+
+  // retryFailed must mark hasSubsetFilter=true so clean() never deletes the library
+  assertEquals(
+    compileItemFilters({ retryFailed: true }).hasSubsetFilter,
+    true,
+  );
+
+  // Audio false-positive guard (`Malac.zip` must not match `alac`)
+  assertEquals(detectAudioFormat("ZIP", "Malac.zip"), undefined);
+  assertEquals(detectAudioFormat("MP3", "album_flac_remaster.zip"), "mp3");
+
+  // parseSize overflow returns undefined instead of Infinity
+  assertEquals(
+    parseSize(
+      "9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999TB",
+    ),
+    undefined,
+  );
 });

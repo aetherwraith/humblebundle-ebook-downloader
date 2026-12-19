@@ -10,11 +10,15 @@ export class BandwidthLimiter {
   private nextAvailableMs = 0;
 
   constructor(bytesPerSecond = 0) {
-    this.bytesPerSecond = bytesPerSecond;
+    this.bytesPerSecond = Number.isFinite(bytesPerSecond) && bytesPerSecond > 0
+      ? bytesPerSecond
+      : 0;
   }
 
   setRate(bytesPerSecond = 0) {
-    this.bytesPerSecond = bytesPerSecond;
+    this.bytesPerSecond = Number.isFinite(bytesPerSecond) && bytesPerSecond > 0
+      ? bytesPerSecond
+      : 0;
     this.nextAvailableMs = 0;
   }
 
@@ -54,6 +58,59 @@ export class BandwidthLimiter {
 }
 
 export const globalBandwidthLimiter = new BandwidthLimiter(0);
+
+/**
+ * Coordinates global backoff pauses across all concurrent download and API workers
+ * when Humble Bundle / Cloudflare responds with HTTP 429 or 503, preventing
+ * thundering-herd retries.
+ */
+export class RateLimitCoordinator {
+  private pausedUntilMs = 0;
+
+  /**
+   * Extends the global pause window by `waitMs` (with small positive jitter up to 15%).
+   */
+  notifyRateLimited(waitMs: number): number {
+    if (!Number.isFinite(waitMs) || waitMs <= 0) return 0;
+    const jittered = Math.round(waitMs * (1 + Math.random() * 0.15));
+    const target = Date.now() + jittered;
+    if (target > this.pausedUntilMs) {
+      this.pausedUntilMs = target;
+    }
+    return Math.max(0, this.pausedUntilMs - Date.now());
+  }
+
+  getRemainingPauseMs(): number {
+    return Math.max(0, this.pausedUntilMs - Date.now());
+  }
+
+  reset(): void {
+    this.pausedUntilMs = 0;
+  }
+
+  async waitIfPaused(signal?: AbortSignal): Promise<void> {
+    while (true) {
+      if (signal?.aborted) {
+        throw signal.reason ?? new DOMException("Aborted", "AbortError");
+      }
+      const remaining = this.pausedUntilMs - Date.now();
+      if (remaining <= 0) return;
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, remaining);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+  }
+}
+
+export const globalRateLimitCoordinator = new RateLimitCoordinator();
 
 export interface StreamProgressOptions {
   onBytes?: (bytes: number) => void;
@@ -104,6 +161,7 @@ export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
 
     const cleanupBar = () => {
       clearStallTimer();
+      signal?.removeEventListener("abort", cleanupBar);
       if (progressBar) {
         progress.remove(progressBar);
         progressBar = undefined;
@@ -116,6 +174,11 @@ export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
           file: colour(`${operation}: ${basename(file)}`),
           type: "bytes",
         });
+        if (signal?.aborted) {
+          cleanupBar();
+          return;
+        }
+        signal?.addEventListener("abort", cleanupBar, { once: true });
         armStallTimer();
       },
       async transform(
@@ -123,13 +186,15 @@ export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
         controller: TransformStreamDefaultController<Uint8Array>,
       ) {
         try {
-          armStallTimer();
+          // Pause stall watchdog while intentionally sleeping in the bandwidth limiter
+          clearStallTimer();
           if (limiter) {
             await limiter.consume(chunk.byteLength, signal);
           }
           progressBar?.increment(chunk.byteLength);
           opts?.onBytes?.(chunk.byteLength);
           controller.enqueue(chunk);
+          armStallTimer();
         } catch (err) {
           cleanupBar();
           throw err;

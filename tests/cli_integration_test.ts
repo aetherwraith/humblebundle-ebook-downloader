@@ -1,0 +1,198 @@
+import { assertEquals, assertStringIncludes } from "@std/assert";
+import { join, resolve } from "@std/path";
+
+const ENTRYPOINT = resolve("index.ts");
+
+async function runCli(
+  args: string[],
+  env: Record<string, string> = {},
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const { code, stdout, stderr } = await new Deno.Command(Deno.execPath(), {
+    args: ["run", "-A", ENTRYPOINT, ...args],
+    env: { ...Deno.env.toObject(), ...env },
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  return {
+    code,
+    stdout: new TextDecoder().decode(stdout),
+    stderr: new TextDecoder().decode(stderr),
+  };
+}
+
+function makeMinimalCachedBundles() {
+  return [
+    {
+      amount_spent: 10,
+      gamekey: "11111111-1111-1111-1111-111111111111",
+      uid: "11111111-1111-1111-1111-111111111111",
+      created: "2026-01-15T00:00:00Z",
+      missed_credit: null,
+      total_choices: 0,
+      choices_remaining: 0,
+      currency: "USD",
+      is_giftee: false,
+      claimed: true,
+      total: 10,
+      path_ids: [],
+      product: {
+        category: "bundle",
+        machine_name: "test_bundle",
+        empty_tpkds: {},
+        post_purchase_text: "",
+        human_name: "Test Bundle",
+        partial_gift_enabled: false,
+      },
+      subproducts: [
+        {
+          machine_name: "book_one",
+          human_name: "Book One",
+          url: "https://example.com/book-one",
+          library_family_name: null,
+          payee: { human_name: "Test Pub", machine_name: "test_pub" },
+          custom_download_page_box_css: null,
+          custom_download_page_box_html: null,
+          icon: null,
+          downloads: [
+            {
+              desktop_app_only: false,
+              machine_name: "book_one_ebook",
+              options_dict: null,
+              download_identifier: null,
+              platform: "ebook",
+              download_version_number: 1,
+              download_struct: [
+                {
+                  name: "EPUB",
+                  human_size: "10 B",
+                  file_size: 10,
+                  sha1: "0a4d55a8d778e5022fab701977c5d840bbc486d0",
+                  url: { web: "https://example.com/book_one.epub" },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  ];
+}
+
+Deno.test("CLI integration - --diff --json prints valid single JSON object to stdout", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.writeTextFile(
+      join(dir, "bundles.json"),
+      JSON.stringify(makeMinimalCachedBundles()),
+    );
+    const res = await runCli([
+      "stats",
+      "-d",
+      dir,
+      "--diff",
+      "--json",
+    ]);
+    assertEquals(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assertEquals(Array.isArray(parsed.newDownloads), true);
+    assertEquals(parsed.newDownloads.length, 1);
+    assertEquals(parsed.newDownloads[0].fileName, "book_one.epub");
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("CLI integration - --retry-failed skips clean() and preserves existing library files", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.writeTextFile(
+      join(dir, "bundles.json"),
+      JSON.stringify(makeMinimalCachedBundles()),
+    );
+    const existingBookDir = join(dir, "Test Bundle", "Book One");
+    await Deno.mkdir(existingBookDir, { recursive: true });
+    const existingBookPath = join(existingBookDir, "book_one.epub");
+    await Deno.writeTextFile(existingBookPath, "Hello World");
+    await Deno.writeTextFile(join(dir, "failed.json"), JSON.stringify([]));
+
+    // Run ebooks --retry-failed against empty failed.json with a dummy token
+    const res = await runCli([
+      "ebooks",
+      "-d",
+      dir,
+      "-t",
+      "dummy_token",
+      "--retry-failed",
+      "--yes",
+    ]);
+    assertEquals(res.code, 0, res.stderr);
+    // Existing library file MUST NOT have been deleted by clean()!
+    assertEquals(await Deno.readTextFile(existingBookPath), "Hello World");
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("CLI integration - empty --format is rejected with CLI_ERROR (exit code 3)", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const res = await runCli([
+      "ebooks",
+      "-d",
+      dir,
+      "-t",
+      "dummy_token",
+      "-f",
+      ",",
+    ]);
+    assertEquals(res.code, 3);
+    assertStringIncludes(res.stderr, "invalid value");
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("CLI integration - doctor --json, export --opds, and --show-config --json redaction", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.writeTextFile(
+      join(dir, "bundles.json"),
+      JSON.stringify(makeMinimalCachedBundles()),
+    );
+
+    // 1. doctor --json
+    const docRes = await runCli(["doctor", "-d", dir, "--json"]);
+    assertEquals(docRes.code, 0, docRes.stderr);
+    const docJson = JSON.parse(docRes.stdout);
+    assertEquals(docJson.healthy, true);
+    assertEquals(Array.isArray(docJson.checks), true);
+
+    // 2. export --opds
+    const expRes = await runCli(["export", "-d", dir, "--opds"]);
+    assertEquals(expRes.code, 0, expRes.stderr);
+    const opdsXml = await Deno.readTextFile(join(dir, "opds.xml"));
+    assertStringIncludes(opdsXml, "http://opds-spec.org/acquisition");
+    assertStringIncludes(opdsXml, "Book One");
+
+    // 3. --show-config --json redacts authToken and webhookHeader
+    const cfgRes = await runCli([
+      "ebooks",
+      "-d",
+      dir,
+      "-t",
+      "TOP_SECRET_TOKEN",
+      "--webhook-header",
+      "Authorization: Bearer TOP_SECRET_KEY",
+      "--show-config",
+      "--json",
+    ]);
+    assertEquals(cfgRes.code, 0, cfgRes.stderr);
+    assertEquals(cfgRes.stdout.includes("TOP_SECRET_TOKEN"), false);
+    assertEquals(cfgRes.stdout.includes("TOP_SECRET_KEY"), false);
+    const cfgJson = JSON.parse(cfgRes.stdout);
+    assertEquals(cfgJson.authToken, "[REDACTED]");
+    assertEquals(cfgJson.webhookHeader, ["Authorization: [REDACTED]"]);
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
