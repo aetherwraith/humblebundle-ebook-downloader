@@ -1,16 +1,20 @@
+import { newQueue } from "@henrygd/queue";
 import { delay } from "@std/async/delay";
 import { basename } from "@std/path";
 import {
   MultiBarWrapper,
   progressDebug,
+  progressLog,
   SingleBarWrapper,
 } from "./progressWrapper.ts";
 import {
+  AuthError,
   COMMAND_SCHEMA,
   COMMANDS,
   retryOptions,
   userAgent,
 } from "./constants.ts";
+import { formatBytes } from "./formatNumbers.ts";
 import { readJsonFile, writeJsonFile } from "./fsStore.ts";
 import {
   isMigratedPlatformKey,
@@ -19,6 +23,7 @@ import {
   parseCookieInput,
   safeDecodeURIComponent,
 } from "./generic.ts";
+import { globalRateLimitCoordinator } from "./streamProgress.ts";
 
 export { isMigratedPlatformKey };
 
@@ -134,11 +139,21 @@ export function parseRscStream(bytes: Uint8Array): Map<string, unknown> {
 
     let nl = pos;
     while (nl < len && bytes[nl] !== 0x0a) nl++;
-    const rawVal = textDecoder.decode(bytes.subarray(pos, nl));
+    const rawVal = textDecoder
+      .decode(bytes.subarray(pos, nl))
+      .replace(/\r$/, "");
     pos = nl + 1;
 
     const fc = rawVal[0];
-    if (fc === "[" || fc === "{" || fc === '"') {
+    if (
+      fc === "[" ||
+      fc === "{" ||
+      fc === '"' ||
+      rawVal === "true" ||
+      rawVal === "false" ||
+      rawVal === "null" ||
+      /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(rawVal)
+    ) {
       try {
         rows.set(id, JSON.parse(rawVal));
       } catch {
@@ -161,8 +176,12 @@ export function resolveFlightRefs(
   depth = 0,
   memo = new Map<string, unknown>(),
   visiting = new Set<string>(),
+  state: { impure: boolean } = { impure: false },
 ): unknown {
-  if (depth > 16) return val;
+  if (depth > 16) {
+    state.impure = true;
+    return val;
+  }
   if (typeof val === "string") {
     if (val === "$undefined") return undefined;
     if (val.startsWith("$$")) return val.slice(1);
@@ -170,9 +189,13 @@ export function resolveFlightRefs(
     if (val.startsWith("$")) {
       const refId = val.slice(1).replace(/^[L@]/, "");
       if (memo.has(refId)) return memo.get(refId);
-      if (visiting.has(refId)) return undefined;
+      if (visiting.has(refId)) {
+        state.impure = true;
+        return undefined;
+      }
       if (rows.has(refId)) {
         visiting.add(refId);
+        const childState = { impure: false };
         try {
           const rawRef = rows.get(refId);
           const resolved = resolveFlightRefs(
@@ -181,8 +204,11 @@ export function resolveFlightRefs(
             depth + 1,
             memo,
             visiting,
+            childState,
           );
-          if (depth < 12) {
+          if (childState.impure) {
+            state.impure = true;
+          } else if (depth < 12) {
             memo.set(refId, resolved);
           }
           return resolved;
@@ -195,13 +221,13 @@ export function resolveFlightRefs(
   }
   if (Array.isArray(val)) {
     return val.map((v) =>
-      resolveFlightRefs(v, rows, depth + 1, memo, visiting)
+      resolveFlightRefs(v, rows, depth + 1, memo, visiting, state)
     );
   }
   if (val && typeof val === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      out[k] = resolveFlightRefs(v, rows, depth + 1, memo, visiting);
+      out[k] = resolveFlightRefs(v, rows, depth + 1, memo, visiting, state);
     }
     return out;
   }
@@ -233,10 +259,19 @@ function registerChunkPaths(routeKey: string, text: string): string[] {
 }
 
 let defaultHttpTimeoutMs = 30_000;
+let defaultHttpMaxAttempts = retryOptions.maxAttempts ?? 3;
 
 export function setDefaultHttpTimeoutSeconds(seconds?: number): void {
   if (seconds === undefined || isNaN(seconds)) return;
   defaultHttpTimeoutMs = seconds <= 0 ? 0 : Math.round(seconds * 1000);
+}
+
+export function setDefaultHttpRetries(retries?: number): void {
+  if (retries === undefined || !Number.isFinite(retries) || retries < 1) {
+    defaultHttpMaxAttempts = retryOptions.maxAttempts ?? 3;
+    return;
+  }
+  defaultHttpMaxAttempts = Math.max(1, Math.floor(retries));
 }
 
 export function parseRetryAfterMs(
@@ -245,29 +280,32 @@ export function parseRetryAfterMs(
   if (!headerVal) return undefined;
   const sec = Number(headerVal);
   if (!isNaN(sec) && sec > 0) {
-    return Math.min(sec * 1000, 10_000);
+    return Math.min(sec * 1000, 30_000);
   }
   const dateMs = Date.parse(headerVal);
   if (!isNaN(dateMs)) {
     const diff = dateMs - Date.now();
-    if (diff > 0) return Math.min(diff, 10_000);
+    if (diff > 0) return Math.min(diff, 30_000);
   }
   return undefined;
 }
 
 /**
  * Performs an HTTP fetch with automatic retries for transient network errors,
- * HTTP 429 Too Many Requests (respecting Retry-After), and 5xx server errors.
+ * HTTP 429 Too Many Requests (coordinated across workers via `globalRateLimitCoordinator`),
+ * and 5xx server errors.
  */
 export async function fetchWithRetry(
   url: string | URL,
   init?: RequestInit,
-  maxAttempts = retryOptions.maxAttempts ?? 3,
+  maxAttempts = defaultHttpMaxAttempts,
 ): Promise<Response> {
+  const attempts = Math.max(1, maxAttempts);
   let attempt = 0;
   let lastError: unknown;
-  while (attempt < maxAttempts) {
+  while (attempt < attempts) {
     attempt++;
+    await globalRateLimitCoordinator.waitIfPaused(init?.signal ?? undefined);
     try {
       const timeoutSignal = defaultHttpTimeoutMs > 0
         ? AbortSignal.timeout(defaultHttpTimeoutMs)
@@ -278,12 +316,25 @@ export async function fetchWithRetry(
       const response = await fetch(url, { ...init, signal });
       if (
         (response.status === 429 || response.status >= 500) &&
-        attempt < maxAttempts
+        attempt < attempts
       ) {
-        const waitMs = parseRetryAfterMs(response.headers.get("retry-after")) ??
-          (retryOptions.minTimeout ?? 10) * Math.pow(2, attempt - 1);
+        const retryAfter = parseRetryAfterMs(
+          response.headers.get("retry-after"),
+        );
+        const baseWait = retryAfter ??
+          Math.round(
+            (retryOptions.minTimeout ?? 500) * Math.pow(2, attempt - 1) *
+              (0.75 + Math.random() * 0.5),
+          );
         await response.body?.cancel().catch(() => {});
-        await delay(waitMs, { signal: init?.signal ?? undefined });
+        if (response.status === 429 || response.status === 503) {
+          globalRateLimitCoordinator.notifyRateLimited(baseWait);
+          await globalRateLimitCoordinator.waitIfPaused(
+            init?.signal ?? undefined,
+          );
+        } else {
+          await delay(baseWait, { signal: init?.signal ?? undefined });
+        }
         continue;
       }
       return response;
@@ -292,10 +343,13 @@ export async function fetchWithRetry(
         throw err;
       }
       lastError = err;
-      if (attempt >= maxAttempts) {
+      if (attempt >= attempts) {
         throw err;
       }
-      const waitMs = (retryOptions.minTimeout ?? 10) * Math.pow(2, attempt - 1);
+      const waitMs = Math.round(
+        (retryOptions.minTimeout ?? 500) * Math.pow(2, attempt - 1) *
+          (0.75 + Math.random() * 0.5),
+      );
       await delay(waitMs, { signal: init?.signal ?? undefined });
     }
   }
@@ -353,6 +407,7 @@ async function ensureActionIdsLoaded(options: Options): Promise<void> {
   if (
     !actionIdsLoadPromise || actionIdsLoadedFolder !== options.downloadFolder
   ) {
+    const loadGen = actionCacheGeneration;
     actionIdsLoadedFolder = options.downloadFolder;
     actionIdsLoadPromise = (async () => {
       try {
@@ -360,7 +415,12 @@ async function ensureActionIdsLoaded(options: Options): Promise<void> {
           options.downloadFolder,
           "actionIds.json",
         );
-        if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+        if (
+          actionCacheGeneration === loadGen &&
+          saved &&
+          typeof saved === "object" &&
+          !Array.isArray(saved)
+        ) {
           for (
             const [k, v] of Object.entries(saved as Record<string, unknown>)
           ) {
@@ -397,7 +457,11 @@ async function resolveNextActionId(
   actionName: string,
   pagePath: string,
   options: Options,
+  signal?: AbortSignal,
 ): Promise<string> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
   await ensureActionIdsLoaded(options);
   const cached = nextActionIdCache.get(actionName);
   if (cached) return cached;
@@ -410,92 +474,103 @@ async function resolveNextActionId(
   if (inFlight) return inFlight;
 
   const lookupPromise = (async () => {
-    const startGen = actionCacheGeneration;
-    const scanChunks = async (
-      paths: string[],
-    ): Promise<string | undefined> => {
-      const BATCH_SIZE = 6;
-      let discoveredNew = false;
-      for (let i = 0; i < paths.length; i += BATCH_SIZE) {
-        if (actionCacheGeneration !== startGen) return undefined;
-        const batch = paths.slice(i, i + BATCH_SIZE);
-        const texts = await Promise.all(
-          batch.map((chPath) => {
-            let p = chunkTextCache.get(chPath);
-            if (!p) {
-              p = fetchWithRetry(`${BASE_URL}${chPath}`, {
-                headers: { "User-Agent": userAgent },
-              }).then(async (r) => {
-                if (r.ok) return await r.text();
-                await r.body?.cancel().catch(() => {});
-                chunkTextCache.delete(chPath);
-                return "";
-              }).catch(() => {
-                chunkTextCache.delete(chPath);
-                return "";
-              });
-              chunkTextCache.set(chPath, p);
-            }
-            return p;
-          }),
-        );
-        if (actionCacheGeneration !== startGen) return undefined;
+    for (let genRetry = 0; genRetry < 2; genRetry++) {
+      const startGen = actionCacheGeneration;
+      const scanChunks = async (
+        paths: string[],
+      ): Promise<string | undefined> => {
+        const BATCH_SIZE = 6;
+        let discoveredNew = false;
+        for (let i = 0; i < paths.length; i += BATCH_SIZE) {
+          if (actionCacheGeneration !== startGen) return undefined;
+          const batch = paths.slice(i, i + BATCH_SIZE);
+          const texts = await Promise.all(
+            batch.map((chPath) => {
+              let p = chunkTextCache.get(chPath);
+              if (!p) {
+                p = fetchWithRetry(`${BASE_URL}${chPath}`, {
+                  headers: { "User-Agent": userAgent },
+                  signal,
+                }).then(async (r) => {
+                  if (r.ok) return await r.text();
+                  await r.body?.cancel().catch(() => {});
+                  chunkTextCache.delete(chPath);
+                  return "";
+                }).catch(() => {
+                  chunkTextCache.delete(chPath);
+                  return "";
+                });
+                chunkTextCache.set(chPath, p);
+              }
+              return p;
+            }),
+          );
+          if (actionCacheGeneration !== startGen) return undefined;
 
-        for (const js of texts) {
-          for (
-            const m of js.matchAll(
-              /createServerReference\)\("([a-f0-9]+)"[^)]*?"([^"]+)"\)/g,
-            )
-          ) {
-            if (nextActionIdCache.get(m[2]) !== m[1]) {
-              nextActionIdCache.set(m[2], m[1]);
-              discoveredNew = true;
+          for (const js of texts) {
+            for (
+              const m of js.matchAll(
+                /createServerReference\)?\(["']([a-f0-9]+)["'][^)]*?["']([^"']+)["']\)/g,
+              )
+            ) {
+              if (nextActionIdCache.get(m[2]) !== m[1]) {
+                nextActionIdCache.set(m[2], m[1]);
+                discoveredNew = true;
+              }
             }
-          }
-          const cachedAfterScan = nextActionIdCache.get(actionName);
-          if (cachedAfterScan) {
-            if (discoveredNew) await persistActionIds(options);
-            chunkTextCache.clear();
-            return cachedAfterScan;
+            const cachedAfterScan = nextActionIdCache.get(actionName);
+            if (cachedAfterScan) {
+              if (discoveredNew) await persistActionIds(options);
+              chunkTextCache.clear();
+              return cachedAfterScan;
+            }
           }
         }
-      }
-      if (discoveredNew) {
-        await persistActionIds(options);
-      }
-      return nextActionIdCache.get(actionName);
-    };
+        if (discoveredNew) {
+          await persistActionIds(options);
+        }
+        return nextActionIdCache.get(actionName);
+      };
 
-    const scanned = new Set<string>();
-    const initialPaths = knownChunkPathsByRoute.get(routeKey) ?? [];
-    if (initialPaths.length > 0) {
-      const found = await scanChunks(initialPaths);
-      if (found) return found;
-      for (const p of initialPaths) scanned.add(p);
-    }
+      const scanned = new Set<string>();
+      const initialPaths = knownChunkPathsByRoute.get(routeKey) ?? [];
+      if (initialPaths.length > 0) {
+        const found = await scanChunks(initialPaths);
+        if (found) return found;
+        if (actionCacheGeneration !== startGen) continue;
+        for (const p of initialPaths) scanned.add(p);
+      }
 
-    // Fallback to fetching full HTML once if chunks weren't cached yet or came from a partial RSC Flight payload
-    const pageResp = await fetchWithRetry(`${BASE_URL}${pagePath}`, {
-      headers: getHtmlHeaders(getRequestHeaders(options)),
-    });
-    if (!pageResp.ok) {
-      throw new Error(
-        `Failed to load ${pagePath} to discover ${actionName}: HTTP ${pageResp.status}`,
-      );
-    }
-    const html = await pageResp.text();
-    const allPaths = registerChunkPaths(routeKey, html);
-    const remainingPaths = allPaths.filter((p) => !scanned.has(p));
-    if (remainingPaths.length > 0) {
-      const found = await scanChunks(remainingPaths);
-      if (found) return found;
+      // Fallback to fetching full HTML once if chunks weren't cached yet or came from a partial RSC Flight payload
+      const pageResp = await fetchWithRetry(`${BASE_URL}${pagePath}`, {
+        headers: getHtmlHeaders(getRequestHeaders(options)),
+        signal,
+      });
+      if (!pageResp.ok) {
+        await pageResp.body?.cancel().catch(() => {});
+        throw new Error(
+          `Failed to load ${pagePath} to discover ${actionName}: HTTP ${pageResp.status}`,
+        );
+      }
+      const html = await pageResp.text();
+      if (actionCacheGeneration !== startGen) continue;
+      const allPaths = registerChunkPaths(routeKey, html);
+      const remainingPaths = allPaths.filter((p) => !scanned.has(p));
+      if (remainingPaths.length > 0) {
+        const found = await scanChunks(remainingPaths);
+        if (found) return found;
+        if (actionCacheGeneration !== startGen) continue;
+      }
+      break;
     }
 
     throw new Error(
       `Could not locate Next.js Server Action "${actionName}" in ${pagePath} client bundles`,
     );
   })().finally(() => {
-    inFlightActionIdLookups.delete(lookupKey);
+    if (inFlightActionIdLookups.get(lookupKey) === lookupPromise) {
+      inFlightActionIdLookups.delete(lookupKey);
+    }
   });
 
   inFlightActionIdLookups.set(lookupKey, lookupPromise);
@@ -511,22 +586,25 @@ function normalizeApiPlatform(raw?: string): Platform {
 
 let inFlight409Invalidation: Promise<void> | undefined;
 let actionCacheGeneration = 0;
+const invalidatedActionIds = new Set<string>();
 
 function invalidateActionCachesOn409(
   options: Options,
   actionName?: string,
   staleActionId?: string,
 ): Promise<void> {
-  // Skip invalidation if another concurrent worker already refreshed this action ID
+  // Skip invalidation if another concurrent worker already refreshed or invalidated this stale ID
   if (
-    actionName &&
     staleActionId &&
-    nextActionIdCache.has(actionName) &&
-    nextActionIdCache.get(actionName) !== staleActionId
+    (invalidatedActionIds.has(staleActionId) ||
+      (actionName &&
+        nextActionIdCache.has(actionName) &&
+        nextActionIdCache.get(actionName) !== staleActionId))
   ) {
-    return Promise.resolve();
+    return inFlight409Invalidation ?? Promise.resolve();
   }
   if (inFlight409Invalidation) return inFlight409Invalidation;
+  if (staleActionId) invalidatedActionIds.add(staleActionId);
   actionCacheGeneration++;
   inFlight409Invalidation = (async () => {
     try {
@@ -553,9 +631,15 @@ async function executeServerActionRsc(
   buildRequest: () => { body: BodyInit; contentType?: string },
   options: Options,
   errorLabel: string,
+  signal?: AbortSignal,
 ): Promise<Map<string, unknown>> {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const actionId = await resolveNextActionId(actionName, pagePath, options);
+    const actionId = await resolveNextActionId(
+      actionName,
+      pagePath,
+      options,
+      signal,
+    );
     const { body, contentType } = buildRequest();
     const headers = getRequestHeaders(options);
     headers.set("Accept", "text/x-component");
@@ -568,6 +652,7 @@ async function executeServerActionRsc(
       method: "POST",
       headers,
       body,
+      signal,
     });
 
     if (resp.status === 409 && attempt === 0) {
@@ -599,6 +684,7 @@ async function invokeNextServerAction<T = unknown>(
   pagePath: string,
   args: unknown[],
   options: Options,
+  signal?: AbortSignal,
 ): Promise<T> {
   const rows = await executeServerActionRsc(
     actionName,
@@ -609,6 +695,7 @@ async function invokeNextServerAction<T = unknown>(
     }),
     options,
     `Server Action ${actionName}`,
+    signal,
   );
   if (rows.has("1")) {
     return resolveFlightRefs(rows.get("1"), rows) as T;
@@ -749,6 +836,11 @@ async function fetchUserLibraryProps(
   });
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
+    if (response.status === 401 || response.status === 403) {
+      throw new AuthError(
+        `Failed to fetch Humble Library: HTTP ${response.status} ${response.statusText}. Please verify your cookie.txt / auth token.`,
+      );
+    }
     throw new Error(
       `Failed to fetch Humble Library: HTTP ${response.status} ${response.statusText}. Please verify your cookie.txt / auth token.`,
     );
@@ -772,7 +864,7 @@ async function fetchUserLibraryProps(
   if (statusResp?.ok) {
     const statusJson = await statusResp.json().catch(() => ({}));
     if (statusJson?.status === "anonymous") {
-      throw new Error(
+      throw new AuthError(
         "Humble Bundle session is anonymous or expired. Please log in at https://www.humblebundle.com/home/library and export fresh cookies to cookie.txt.",
       );
     }
@@ -780,7 +872,7 @@ async function fetchUserLibraryProps(
     await statusResp?.body?.cancel().catch(() => {});
   }
 
-  throw new Error(
+  throw new AuthError(
     "Unable to locate UserLibrary data on /home/library. Your session cookies may have expired.",
   );
 }
@@ -1013,6 +1105,7 @@ export async function fetchBundleDetails(
   baseUrl: string,
   gameKey: string,
   headers: Headers,
+  signal?: AbortSignal,
 ): Promise<Bundle> {
   const itemPath = encodeLibraryKeyPath(gameKey);
   const maxParseAttempts = 4;
@@ -1023,7 +1116,7 @@ export async function fetchBundleDetails(
       : getHtmlHeaders(headers);
     const response = await fetchWithRetry(
       `${baseUrl}${itemPath}`,
-      { headers: reqHeaders },
+      { headers: reqHeaders, signal },
     );
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
@@ -1044,7 +1137,7 @@ export async function fetchBundleDetails(
       /\/login\b/i.test(nextRedirect)
     ) {
       await response.body?.cancel().catch(() => {});
-      throw new Error(
+      throw new AuthError(
         `Session redirected to login while fetching ${itemPath}`,
       );
     }
@@ -1061,13 +1154,15 @@ export async function fetchBundleDetails(
         const resolvedItem = resolveFlightRefs(
           found.userLibraryItem,
           rows,
-        ) as RawLibraryItem;
-        return convertLibraryItemToBundle(gameKey, resolvedItem);
+        ) as RawLibraryItem | undefined;
+        if (resolvedItem && typeof resolvedItem === "object") {
+          return convertLibraryItemToBundle(gameKey, resolvedItem);
+        }
       }
     }
 
     if (attempt < maxParseAttempts) {
-      await delay(600 * Math.pow(2, attempt - 1));
+      await delay(600 * Math.pow(2, attempt - 1), { signal });
     }
   }
 
@@ -1116,12 +1211,16 @@ function flushSignedBatch(
       if (!res?.ok || !res.data?.signedUrls) {
         throw new Error(formatError(res));
       }
-      const expiresAtMs = res.data.expiresAt
+      const now = Date.now();
+      const parsedExp = res.data.expiresAt
         ? Date.parse(res.data.expiresAt)
-        : Date.now() + 3600_000;
+        : now + 3600_000;
+      const expiresAtMs = Number.isFinite(parsedExp)
+        ? Math.max(parsedExp, now + 6 * 60_000)
+        : now + 3600_000;
       const sharedMap: CachedSignedMap = {
         signedUrls: res.data.signedUrls,
-        expiresAtMs: isNaN(expiresAtMs) ? Date.now() + 3600_000 : expiresAtMs,
+        expiresAtMs,
       };
       for (const callbacks of batch.items.values()) {
         for (const cb of callbacks) cb.resolve(sharedMap);
@@ -1132,6 +1231,16 @@ function flushSignedBatch(
         for (const cb of callbacks) cb.reject(err);
       }
     });
+}
+
+function createBatchTimer(fn: () => void): ReturnType<typeof setTimeout> {
+  const timer = setTimeout(fn, 15);
+  try {
+    Deno.unrefTimer(timer as unknown as number);
+  } catch {
+    // Ignore if unrefTimer unavailable
+  }
+  return timer;
 }
 
 function enqueueSignedBatchItem(
@@ -1151,12 +1260,20 @@ function enqueueSignedBatchItem(
   }
 }
 
+const MAX_SIGNED_URL_CACHE_ENTRIES = 2000;
+
 function getOrRefreshCachedSignedMap(
   cache: Map<string, Promise<CachedSignedMap>>,
   key: string,
   forceRefresh: boolean,
   startFetch: () => Promise<CachedSignedMap>,
+  signal?: AbortSignal,
 ): Promise<CachedSignedMap> {
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason ?? new DOMException("Aborted", "AbortError"),
+    );
+  }
   if (forceRefresh) {
     cache.delete(key);
   } else {
@@ -1167,12 +1284,28 @@ function getOrRefreshCachedSignedMap(
           return cached;
         }
         if (cache.get(key) !== existing) {
-          return getOrRefreshCachedSignedMap(cache, key, false, startFetch);
+          return getOrRefreshCachedSignedMap(
+            cache,
+            key,
+            false,
+            startFetch,
+            signal,
+          );
         }
         cache.delete(key);
-        return getOrRefreshCachedSignedMap(cache, key, true, startFetch);
+        return getOrRefreshCachedSignedMap(
+          cache,
+          key,
+          true,
+          startFetch,
+          signal,
+        );
       });
     }
+  }
+  if (cache.size >= MAX_SIGNED_URL_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest) cache.delete(oldest);
   }
   const promise = startFetch();
   cache.set(key, promise);
@@ -1181,7 +1314,22 @@ function getOrRefreshCachedSignedMap(
       cache.delete(key);
     }
   });
-  return promise;
+  if (!signal) return promise;
+  return new Promise<CachedSignedMap>((resolve, reject) => {
+    const onAbort = () =>
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 function fetchEntitlementSignedMap(
@@ -1189,6 +1337,7 @@ function fetchEntitlementSignedMap(
   gameKey: string,
   options: Options,
   forceRefresh = false,
+  signal?: AbortSignal,
 ): Promise<CachedSignedMap> {
   return getOrRefreshCachedSignedMap(
     entitlementSignedUrlsCache,
@@ -1215,7 +1364,7 @@ function fetchEntitlementSignedMap(
             const newBatch: PendingSignedBatch = {
               options,
               items: new Map(),
-              timer: setTimeout(() => flush(newBatch), 15),
+              timer: createBatchTimer(() => flush(newBatch)),
             };
             pendingEntitlementBatches.set(gameKey, newBatch);
             batch = newBatch;
@@ -1230,6 +1379,7 @@ function fetchEntitlementSignedMap(
           );
         },
       ),
+    signal,
   );
 }
 
@@ -1263,7 +1413,7 @@ function lookupSignedUrlInMap(
   const direct = tryDownloadGroup(signedUrls[subproductMachineName]);
   if (direct) return direct;
 
-  // 2. If downloadKey is known, check across all subproduct entries in the batch
+  // 2. If downloadKey is known, match specifically on downloadKey across the batch
   if (downloadKey) {
     for (const dlGroup of Object.values(signedUrls)) {
       const files = dlGroup?.[downloadKey];
@@ -1275,14 +1425,11 @@ function lookupSignedUrlInMap(
     }
   }
 
-  // 3. Fallback scan across returned subproducts by exact relative filename
+  // 3. Single-subproduct fallback only — never scan across unrelated subproducts in a multi-item batch,
+  // which could collide on generic filenames like `bonus.pdf` or `soundtrack.zip`.
   const entries = Object.values(signedUrls);
   if (entries.length === 1) {
     return tryDownloadGroup(entries[0]);
-  }
-  for (const dlGroup of entries) {
-    const matched = tryDownloadGroup(dlGroup);
-    if (matched) return matched;
   }
   return undefined;
 }
@@ -1314,6 +1461,7 @@ export async function refreshDownloadUrl(
       download.gameKey,
       options,
       forceRefresh,
+      signal,
     );
     const signed = lookupSignedUrlInMap(
       cachedMap.signedUrls,
@@ -1332,6 +1480,7 @@ export async function refreshDownloadUrl(
       BASE_URL,
       download.gameKey,
       getRequestHeaders(options),
+      signal,
     ).catch((err) => {
       if (refreshedBundlesCache.get(download.gameKey) === created) {
         refreshedBundlesCache.delete(download.gameKey);
@@ -1488,25 +1637,20 @@ async function fetchAllLibraryItems(
   }
 
   const allItems: RawLibraryItem[] = [...firstPage.results];
-  const CONCURRENCY = 5;
   const failedPages: number[] = [];
-  for (let p = 2; p <= totalPages; p += CONCURRENCY) {
-    const pageNums: number[] = [];
-    for (let j = p; j < p + CONCURRENCY && j <= totalPages; j++) {
-      pageNums.push(j);
-    }
-    const settled = await Promise.allSettled(
-      pageNums.map((pageNum) => fetchFilteredLibraryPage(pageNum, options)),
-    );
-    for (let idx = 0; idx < settled.length; idx++) {
-      const res = settled[idx];
-      if (res.status === "fulfilled" && res.value.results) {
-        allItems.push(...res.value.results);
-      } else {
-        failedPages.push(pageNums[idx]);
+  const pageQueue = newQueue(5);
+  for (let p = 2; p <= totalPages; p++) {
+    const pageNum = p;
+    pageQueue.add(async () => {
+      try {
+        const res = await fetchFilteredLibraryPage(pageNum, options);
+        if (res.results) allItems.push(...res.results);
+      } catch {
+        failedPages.push(pageNum);
       }
-    }
+    });
   }
+  await pageQueue.done();
   // Retry any transiently failed pages once so partial glitches don't truncate the library
   for (const pageNum of failedPages) {
     try {
@@ -1710,19 +1854,42 @@ export async function getAllBundles(
     return bundles.sort((a, b) => (times.get(b) ?? 0) - (times.get(a) ?? 0));
   }
 
+  const priorMigratedByKey = new Map<string, Bundle>();
+  for (const b of existingDiskBundles) {
+    if (b?.gamekey && isMigratedPlatformKey(b.gamekey)) {
+      priorMigratedByKey.set(b.gamekey.toLowerCase(), b);
+    }
+  }
   const cachedBundles: Bundle[] = options.forceUpdate
     ? []
-    : existingDiskBundles.filter((b) => isMigratedPlatformKey(b.gamekey));
+    : [...priorMigratedByKey.values()];
 
   const targetBundleKeys = parseBundleKeys(options.bundleKey);
+  const rawRequestedKeys = (options.bundleKey ?? [])
+    .flatMap((entry) => entry.split(","))
+    .map((part) => normalizeBundleKey(part))
+    .filter(Boolean);
   const cmd = options.command?.toLowerCase() ?? COMMANDS.ebooks;
   const offlineBundles = targetBundleKeys
     ? existingDiskBundles.filter((b) =>
       b.gamekey && targetBundleKeys.has(b.gamekey.toLowerCase())
     )
     : existingDiskBundles;
-  const hasAllRequestedOffline = !targetBundleKeys ||
-    offlineBundles.length >= targetBundleKeys.size;
+  const offlineKeySet = new Set(
+    offlineBundles.map((b) => b.gamekey.toLowerCase()),
+  );
+  const hasAllRequestedOffline = rawRequestedKeys.length === 0 ||
+    rawRequestedKeys.every((rawKey) => {
+      const lower = rawKey.toLowerCase();
+      if (offlineKeySet.has(lower)) return true;
+      if (lower.startsWith("group/")) {
+        return offlineKeySet.has(lower.slice(6));
+      }
+      if (isMigratedPlatformKey(lower)) {
+        return offlineKeySet.has(`group/${lower}`);
+      }
+      return false;
+    });
   if (
     !options.update &&
     !options.forceUpdate &&
@@ -1737,10 +1904,6 @@ export async function getAllBundles(
     );
     return sortBundlesByCreatedDesc(offlineBundles);
   }
-  const rawRequestedKeys = (options.bundleKey ?? [])
-    .flatMap((entry) => entry.split(","))
-    .map((part) => normalizeBundleKey(part))
-    .filter(Boolean);
   const allTargetsAreExplicitUuids = rawRequestedKeys.length > 0 &&
     rawRequestedKeys.every((k) => isMigratedPlatformKey(k));
 
@@ -1817,7 +1980,11 @@ export async function getAllBundles(
           allLiveTitlesLower.add(lower);
           liveTitleById.set(id, lower);
         }
-        if ((b.entitlements?.downloads?.length ?? 0) > 0) {
+        if (
+          b.type === "download_drm_free" ||
+          b.deliveryMethods?.includes("download") ||
+          (b.entitlements?.downloads?.length ?? 0) > 0
+        ) {
           downloadableBundleIds.add(id);
         }
       }
@@ -1880,11 +2047,30 @@ export async function getAllBundles(
     for (const bundleId of idsToFetch) {
       queues.orderInfo.add(async () => {
         try {
-          const bundleDetails = await fetchBundleDetails(
-            BASE_URL,
-            bundleId,
-            headers,
-          );
+          let bundleDetails: Bundle;
+          try {
+            bundleDetails = await fetchBundleDetails(
+              BASE_URL,
+              bundleId,
+              headers,
+            );
+          } catch (fetchErr) {
+            // If user passed a bare UUID for a Choice `group/<uuid>` bundle, retry with `group/` prefix
+            if (
+              allTargetsAreExplicitUuids &&
+              !bundleId.startsWith("group/") &&
+              fetchErr instanceof Error &&
+              fetchErr.message.includes("HTTP 404")
+            ) {
+              bundleDetails = await fetchBundleDetails(
+                BASE_URL,
+                `group/${bundleId}`,
+                headers,
+              );
+            } else {
+              throw fetchErr;
+            }
+          }
           liveBundles.push(bundleDetails);
           newlyFetchedSinceCheckpoint++;
           if (
@@ -1894,7 +2080,12 @@ export async function getAllBundles(
             !bundlesFlushPromise
           ) {
             newlyFetchedSinceCheckpoint = 0;
-            const snapshot = [...liveBundles, ...legacyPool];
+            const retainedForCheckpoint = mergeUnmigratedLegacyBundles(
+              liveBundles,
+              legacyPool,
+              allLiveTitlesLower,
+            );
+            const snapshot = [...liveBundles, ...retainedForCheckpoint];
             bundlesFlushPromise = writeJsonFile(
               options.downloadFolder,
               "bundles.json",
@@ -1906,8 +2097,13 @@ export async function getAllBundles(
               });
           }
         } catch (err) {
+          const priorCached = priorMigratedByKey.get(bundleId.toLowerCase());
+          if (priorCached) {
+            // Preserve prior cached metadata on --force-update partial failure
+            liveBundles.push(priorCached);
+          }
           const failedTitle = liveTitleById.get(bundleId);
-          if (failedTitle) {
+          if (failedTitle && !priorCached) {
             // Allow legacyPool fallback for this run so clean() protects any local files from this bundle
             allLiveTitlesLower.delete(failedTitle);
           }
@@ -2085,23 +2281,29 @@ export function convertVaultItemsToTroves(
  * @returns Array of Trove items
  */
 export async function getAllTroves(options: Options): Promise<Trove[]> {
+  const cachedTroves = await readJsonFile<Trove[]>(
+    options.downloadFolder,
+    "troves.json",
+  );
+  const hasCached = Array.isArray(cachedTroves) && cachedTroves.length > 0;
   if (!options.update && !options.forceUpdate) {
-    const cachedTroves = await readJsonFile<Trove[]>(
-      options.downloadFolder,
-      "troves.json",
-    );
     const cmd = options.command?.toLowerCase() ?? COMMANDS.trove;
     if (
-      Array.isArray(cachedTroves) &&
-      cachedTroves.length > 0 &&
-      (!options.authToken || OFFLINE_CACHEABLE_COMMANDS.has(cmd))
+      hasCached && (!options.authToken || OFFLINE_CACHEABLE_COMMANDS.has(cmd))
     ) {
       return cachedTroves;
     }
   }
 
-  const libProps = await fetchUserLibraryProps(options);
-  return convertVaultItemsToTroves(libProps.vaultItems ?? []);
+  try {
+    const libProps = await fetchUserLibraryProps(options);
+    return convertVaultItemsToTroves(libProps.vaultItems ?? []);
+  } catch (err) {
+    if (hasCached && !options.update && !options.forceUpdate) {
+      return cachedTroves;
+    }
+    throw err;
+  }
 }
 
 /**
@@ -2112,6 +2314,7 @@ export async function getAllTroves(options: Options): Promise<Trove[]> {
  * @param options Runtime options
  * @param subProductId Optional Vault subProduct identifier (e.g. `gettingoveritwithbennettfoddy`)
  * @param forceRefresh Bypass cached signed URLs
+ * @param signal Optional AbortSignal
  * @returns URL object pointing to signed CDN download
  */
 const pendingVaultBatches: PendingSignedBatch[] = [];
@@ -2120,6 +2323,7 @@ function fetchVaultSignedMapBatched(
   subProductId: string,
   options: Options,
   forceRefresh = false,
+  signal?: AbortSignal,
 ): Promise<CachedSignedMap> {
   return getOrRefreshCachedSignedMap(
     vaultSignedUrlsCache,
@@ -2149,7 +2353,7 @@ function fetchVaultSignedMapBatched(
             const newBatch: PendingSignedBatch = {
               options,
               items: new Map(),
-              timer: setTimeout(() => flush(newBatch), 15),
+              timer: createBatchTimer(() => flush(newBatch)),
             };
             pendingVaultBatches.push(newBatch);
             batch = newBatch;
@@ -2164,6 +2368,7 @@ function fetchVaultSignedMapBatched(
           );
         },
       ),
+    signal,
   );
 }
 
@@ -2173,6 +2378,7 @@ export async function getTroveURL(
   options: Options,
   subProductId?: string,
   forceRefresh = false,
+  signal?: AbortSignal,
 ): Promise<URL> {
   const resolvedSubProductId = subProductId ||
     machine_name.replace(
@@ -2184,6 +2390,7 @@ export async function getTroveURL(
     resolvedSubProductId,
     options,
     forceRefresh,
+    signal,
   );
   const signed = lookupSignedUrlInMap(
     cachedMap.signedUrls,
@@ -2199,9 +2406,113 @@ export async function getTroveURL(
   return new URL(signed);
 }
 
+export type WebhookFormat = "generic" | "discord" | "slack" | "ntfy" | "gotify";
+
 /**
- * Posts a JSON run-completion payload to `webhookUrl` (for triggering Komga/Kavita/Audiobookshelf
- * scans or notification webhooks). Never throws on network or HTTP errors.
+ * Formats a completion webhook payload & headers for generic JSON, Discord, Slack, ntfy, or Gotify.
+ */
+export function buildWebhookRequest(
+  command: string,
+  totals: Totals,
+  format: WebhookFormat = "generic",
+  customHeaders?: string[],
+): { body: string; headers: Headers } {
+  const failedCount = totals.failedDownloads?.length ?? 0;
+  const transferred = totals.downloadedBytes
+    ? ` (${formatBytes(totals.downloadedBytes)})`
+    : "";
+  const summaryLine =
+    `Humble Bundle "${command}" completed: ${totals.doneDownloads}/${totals.downloads} downloaded${transferred}, ${totals.bundles} bundles, ${failedCount} failed.`;
+
+  const headers = new Headers();
+  headers.set("User-Agent", userAgent);
+  let body: string;
+
+  switch (format) {
+    case "discord":
+      headers.set("Content-Type", "application/json");
+      body = JSON.stringify({
+        content: summaryLine,
+        embeds: [
+          {
+            title: `Humble Bundle Sync (${command})`,
+            color: failedCount > 0 ? 0xe67e22 : 0x2ecc71,
+            fields: [
+              { name: "Bundles", value: String(totals.bundles), inline: true },
+              {
+                name: "Downloaded",
+                value: `${totals.doneDownloads}/${totals.downloads}`,
+                inline: true,
+              },
+              { name: "Failed", value: String(failedCount), inline: true },
+              ...(totals.downloadedBytes
+                ? [{
+                  name: "Transferred",
+                  value: formatBytes(totals.downloadedBytes),
+                  inline: true,
+                }]
+                : []),
+            ],
+            timestamp: new Date().toISOString(),
+          },
+        ],
+      });
+      break;
+    case "slack":
+      headers.set("Content-Type", "application/json");
+      body = JSON.stringify({
+        text: summaryLine,
+        blocks: [
+          {
+            type: "section",
+            text: { type: "mrkdwn", text: `*${summaryLine}*` },
+          },
+        ],
+      });
+      break;
+    case "ntfy":
+      headers.set("Content-Type", "text/plain; charset=utf-8");
+      headers.set("Title", `Humble Bundle Sync (${command})`);
+      headers.set(
+        "Tags",
+        failedCount > 0 ? "warning" : "books,white_check_mark",
+      );
+      body = summaryLine;
+      break;
+    case "gotify":
+      headers.set("Content-Type", "application/json");
+      body = JSON.stringify({
+        title: `Humble Bundle Sync (${command})`,
+        message: summaryLine,
+        priority: failedCount > 0 ? 7 : 4,
+      });
+      break;
+    default:
+      headers.set("Content-Type", "application/json");
+      body = JSON.stringify({
+        event: "humblebundle.sync.completed",
+        command,
+        timestamp: new Date().toISOString(),
+        totals,
+      });
+      break;
+  }
+
+  for (const raw of customHeaders ?? []) {
+    const idx = raw.indexOf(":");
+    if (idx > 0) {
+      const name = raw.slice(0, idx).trim();
+      const val = raw.slice(idx + 1).trim();
+      if (name) headers.set(name, val);
+    }
+  }
+
+  return { body, headers };
+}
+
+/**
+ * Posts a run-completion payload to `webhookUrl` (for triggering Komga/Kavita/Audiobookshelf
+ * scans or Discord/Slack/ntfy/Gotify notifications). Never throws on network or HTTP errors.
  */
 export async function sendCompletionWebhook(
   webhookUrl: string,
@@ -2209,40 +2520,29 @@ export async function sendCompletionWebhook(
   totals: Totals,
   progress?: MultiBarWrapper,
   customHeaders?: string[],
+  webhookFormat: WebhookFormat = "generic",
 ): Promise<boolean> {
   try {
-    const payload = JSON.stringify({
-      event: "humblebundle.sync.completed",
+    const { body, headers } = buildWebhookRequest(
       command,
-      timestamp: new Date().toISOString(),
       totals,
-    });
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      "User-Agent": userAgent,
-    };
-    for (const raw of customHeaders ?? []) {
-      const idx = raw.indexOf(":");
-      if (idx > 0) {
-        const name = raw.slice(0, idx).trim();
-        const val = raw.slice(idx + 1).trim();
-        if (name) headers[name] = val;
-      }
-    }
+      webhookFormat,
+      customHeaders,
+    );
     const resp = await fetchWithRetry(
       webhookUrl,
       {
         method: "POST",
         headers,
-        body: payload,
+        body,
       },
       2,
     );
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
-      progressDebug(
+      progressLog(
         progress,
-        `Webhook returned HTTP ${resp.status} ${resp.statusText}`,
+        `Warning: Webhook returned HTTP ${resp.status} ${resp.statusText}`,
       );
       return false;
     }
@@ -2250,9 +2550,9 @@ export async function sendCompletionWebhook(
     progressDebug(progress, `Sent completion webhook to ${webhookUrl}`);
     return true;
   } catch (err) {
-    progressDebug(
+    progressLog(
       progress,
-      `Webhook delivery failed: ${
+      `Warning: Webhook delivery failed: ${
         err instanceof Error ? err.message : String(err)
       }`,
     );

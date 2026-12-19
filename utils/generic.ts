@@ -94,6 +94,50 @@ export interface CookieExpiryInfo {
   hasExpiredAuthCookie: boolean;
 }
 
+interface NetscapeCookieRecord {
+  domain: string;
+  expires: number;
+  name: string;
+  value: string;
+}
+
+const MAX_VALID_EPOCH_SECONDS = 8_640_000_000_000;
+
+function parseNetscapeCookieLines(
+  trimmed: string,
+): { records: NetscapeCookieRecord[]; fallbackPairs: string[] } {
+  const records: NetscapeCookieRecord[] = [];
+  const fallbackPairs: string[] = [];
+  for (const line of trimmed.split(/\r?\n/)) {
+    const l = line.trim();
+    if (!l || (l.startsWith("#") && !l.startsWith("#HttpOnly_"))) continue;
+    const clean = l.replace(/^#HttpOnly_/, "");
+    const parts = clean.split("\t");
+    if (parts.length >= 7) {
+      const domain = parts[0].toLowerCase();
+      if (
+        domain === "humblebundle.com" ||
+        domain.endsWith(".humblebundle.com")
+      ) {
+        const expires = Number(parts[4]);
+        records.push({
+          domain,
+          expires,
+          name: parts[5].trim(),
+          value: parts[6].trim(),
+        });
+      }
+    } else if (l.includes("_simpleauth_sess")) {
+      const wsParts = l.split(/[ \t]+/);
+      const val = wsParts[wsParts.length - 1]?.trim();
+      if (val) {
+        fallbackPairs.push(`_simpleauth_sess="${val.replace(/^"|"$/g, "")}"`);
+      }
+    }
+  }
+  return { records, fallbackPairs };
+}
+
 /**
  * Inspects Netscape `cookies.txt` content for Humble Bundle auth cookie expiry timestamps.
  */
@@ -107,23 +151,19 @@ export function parseCookieExpiry(input: string): CookieExpiryInfo {
   let earliestAuthSec: number | undefined;
   let hasExpiredAuthCookie = false;
 
-  for (const line of trimmed.split(/\r?\n/)) {
-    const l = line.trim();
-    if (!l || (l.startsWith("#") && !l.startsWith("#HttpOnly_"))) continue;
-    const parts = l.replace(/^#HttpOnly_/, "").split("\t");
-    if (parts.length < 7) continue;
-    const domain = parts[0].toLowerCase();
+  const { records } = parseNetscapeCookieLines(trimmed);
+  for (const rec of records) {
+    const expires = rec.expires;
+    const lowerName = rec.name.toLowerCase();
+    const isAuthCookie = lowerName.startsWith("ory_session_") ||
+      lowerName === "_simpleauth_sess";
     if (
-      domain !== "humblebundle.com" &&
-      !domain.endsWith(".humblebundle.com")
+      !Number.isFinite(expires) ||
+      expires <= 0 ||
+      expires > MAX_VALID_EPOCH_SECONDS
     ) {
       continue;
     }
-    const expires = Number(parts[4]);
-    const name = parts[5].trim().toLowerCase();
-    const isAuthCookie = name.startsWith("ory_session_") ||
-      name === "_simpleauth_sess";
-    if (!Number.isFinite(expires) || expires <= 0) continue;
     if (expires < nowSec) {
       if (isAuthCookie) hasExpiredAuthCookie = true;
       continue;
@@ -157,28 +197,19 @@ export function parseCookieInput(input: string): string {
   // 1. Netscape cookies.txt format (tab-separated or starting with `#`)
   if (trimmed.includes("\t") || trimmed.startsWith("#")) {
     const nowSec = Math.floor(Date.now() / 1000);
+    const { records, fallbackPairs } = parseNetscapeCookieLines(trimmed);
     const pairs: string[] = [];
-    for (const line of trimmed.split(/\r?\n/)) {
-      const l = line.trim();
-      if (!l || (l.startsWith("#") && !l.startsWith("#HttpOnly_"))) continue;
-      const clean = l.replace(/^#HttpOnly_/, "");
-      const parts = clean.split("\t");
-      if (parts.length >= 7) {
-        const domain = parts[0].toLowerCase();
-        const expires = Number(parts[4]);
-        if (expires > 0 && expires < nowSec) continue;
-        if (
-          domain === "humblebundle.com" ||
-          domain.endsWith(".humblebundle.com")
-        ) {
-          pairs.push(`${parts[5].trim()}=${parts[6].trim()}`);
-        }
-      } else if (l.includes("_simpleauth_sess")) {
-        const wsParts = l.split(/[ \t]+/);
-        const val = wsParts[wsParts.length - 1]?.trim();
-        if (val) pairs.push(`_simpleauth_sess="${val.replace(/^"|"$/g, "")}"`);
+    for (const rec of records) {
+      if (
+        Number.isFinite(rec.expires) &&
+        rec.expires > 0 &&
+        rec.expires < nowSec
+      ) {
+        continue;
       }
+      pairs.push(`${rec.name}=${rec.value}`);
     }
+    pairs.push(...fallbackPairs);
     if (pairs.length > 0) {
       return pairs.join("; ");
     }
@@ -196,12 +227,13 @@ export function parseCookieInput(input: string): string {
   ) {
     return singleLine;
   }
-  // Check if `key=value` where key is a valid cookie identifier (not base64 padding `=` / `==`)
+  // Check if `key=value` where key is a valid cookie identifier (not base64 padding `=`, `==`, or `=|...`)
   const eqIdx = singleLine.indexOf("=");
   if (
     eqIdx > 0 &&
     eqIdx < singleLine.length - 1 &&
     singleLine[eqIdx + 1] !== "=" &&
+    singleLine[eqIdx + 1] !== "|" &&
     /^[a-zA-Z_][a-zA-Z0-9_$-]*$/.test(singleLine.slice(0, eqIdx))
   ) {
     return singleLine;
@@ -225,7 +257,7 @@ export function parseBundleKeys(keys?: string[]): Set<string> | undefined {
         set.add(norm);
         if (norm.startsWith("group/")) {
           set.add(norm.slice(6));
-        } else if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(norm)) {
+        } else if (isMigratedPlatformKey(norm)) {
           set.add(`group/${norm}`);
         }
       }
@@ -356,22 +388,22 @@ export function getExtension(format: string): string {
  * Returns `undefined` when the struct is an untagged archive (e.g. generic `ZIP:ost.zip`).
  */
 const AUDIO_FORMAT_RULES: ReadonlyArray<readonly [RegExp, string]> = [
-  [/\bflac\d*\b|[a-z0-9_-]flac\d*(?:[_.-]|\b|$)/i, "flac"],
-  [/\balac\d*\b|[a-z0-9_-]alac\d*(?:[_.-]|\b|$)/i, "alac"],
+  [/\bflac\d*\b|[_.-]flac\d*(?:[_.-]|\b|$)|\.flac$/i, "flac"],
+  [/\balac\d*\b|[_.-]alac\d*(?:[_.-]|\b|$)|\.alac$/i, "alac"],
   [
-    /\bwav(?:24bit)?\b|[a-z0-9_-]wav(?:24bit)?(?:[_.-]|\b|$)|\.wav$/i,
+    /\bwav(?:24bit)?\b|[_.-]wav(?:24bit)?(?:[_.-]|\b|$)|\.wav$/i,
     "wav",
   ],
-  [/\baiff?\b|[_-]aiff?(?:[_.-]|\b|$)|\.aiff?$/i, "aiff"],
-  [/\bm4b\b|[_-]m4b(?:[_.-]|\b|$)|\.m4b$/i, "m4b"],
-  [/\bm4a\b|[_-]m4a(?:[_.-]|\b|$)|\.m4a$/i, "m4a"],
+  [/\baiff?\b|[_.-]aiff?(?:[_.-]|\b|$)|\.aiff?$/i, "aiff"],
+  [/\bm4b\b|[_.-]m4b(?:[_.-]|\b|$)|\.m4b$/i, "m4b"],
+  [/\bm4a\b|[_.-]m4a(?:[_.-]|\b|$)|\.m4a$/i, "m4a"],
   [/\baac\d*\b|[_.-]aac\d*(?:[_.-]|\b|$)|\.aac$/i, "aac"],
   [
-    /\bmp3\d*\b|[a-z0-9_-]mp3\d*(?:[_.-]|\b|$)|\b320cbr\b|[_-]320cbr(?:[_.-]|\b|$)|\.mp3$/i,
+    /\bmp3\d*\b|[_.-]mp3\d*(?:[_.-]|\b|$)|\b320cbr\b|[_.-]320cbr(?:[_.-]|\b|$)|\.mp3$/i,
     "mp3",
   ],
-  [/\bopus\b|[_-]opus(?:[_.-]|\b|$)|\.opus$/i, "opus"],
-  [/\bogg\b|[_-]ogg(?:[_.-]|\b|$)|\.ogg$/i, "ogg"],
+  [/\bopus\b|[_.-]opus(?:[_.-]|\b|$)|\.opus$/i, "opus"],
+  [/\bogg\b|[_.-]ogg(?:[_.-]|\b|$)|\.ogg$/i, "ogg"],
   [/[_-](?:rex|rmx|rx2)(?:[_.-]|$)|\.(?:rex|rmx|rx2)$/i, "rex"],
 ];
 
@@ -399,10 +431,16 @@ export function detectAudioFormat(
   structName?: string,
   urlPath?: string,
 ): string | undefined {
+  if (structName) {
+    for (const [re, fmt] of AUDIO_FORMAT_RULES) {
+      if (re.test(structName)) return fmt;
+    }
+  }
   const fileBase = urlPath ? extractLastPathSegment(urlPath) : "";
-  const combined = `${structName ?? ""} ${fileBase}`;
-  for (const [re, fmt] of AUDIO_FORMAT_RULES) {
-    if (re.test(combined)) return fmt;
+  if (fileBase) {
+    for (const [re, fmt] of AUDIO_FORMAT_RULES) {
+      if (re.test(fileBase)) return fmt;
+    }
   }
   return undefined;
 }
@@ -484,9 +522,13 @@ export function getVideoQualityScore(
   fileSize?: number,
   structName?: string,
   urlPath?: string,
+  preDetectedQuality?: string,
 ): number {
-  const fileBase = urlPath ? extractLastPathSegment(urlPath) : "";
-  const detected = detectVideoQuality(`${structName ?? ""} ${fileBase}`);
+  const detected = preDetectedQuality !== undefined
+    ? preDetectedQuality
+    : detectVideoQuality(
+      `${structName ?? ""} ${urlPath ? extractLastPathSegment(urlPath) : ""}`,
+    );
   const rank = detected ? (QUALITY_RANK[detected] ?? 0) : 0;
   return rank * 1e12 + (fileSize && fileSize > 0 ? fileSize : 0);
 }
@@ -516,7 +558,8 @@ export function parseSize(sizeStr?: string): number | undefined {
   if (isNaN(value) || value < 0) return undefined;
 
   const unit = (match[2] ?? "b").toLowerCase();
-  return Math.floor(value * (SIZE_MULTIPLIERS[unit] ?? 1));
+  const bytes = Math.floor(value * (SIZE_MULTIPLIERS[unit] ?? 1));
+  return Number.isFinite(bytes) ? bytes : undefined;
 }
 
 /**
@@ -719,10 +762,20 @@ export function resolveOutputTemplate(
 
   let fileName: string;
   if (dotExt) {
-    const hasExt = rawFileSegment.toLowerCase().endsWith(dotExt.toLowerCase());
-    const rawBase = hasExt
-      ? rawFileSegment.slice(0, rawFileSegment.length - dotExt.length)
-      : rawFileSegment;
+    const lowerSegment = rawFileSegment.toLowerCase();
+    const lowerExt = dotExt.toLowerCase();
+    let rawBase: string;
+    if (lowerSegment.endsWith(lowerExt)) {
+      rawBase = rawFileSegment.slice(0, rawFileSegment.length - dotExt.length);
+    } else if (lowerExt === ".hd.pdf" && lowerSegment.endsWith(".pdf")) {
+      rawBase = rawFileSegment.slice(0, rawFileSegment.length - 4);
+    } else if (
+      lowerExt === ".hd.pdf.torrent" && lowerSegment.endsWith(".pdf.torrent")
+    ) {
+      rawBase = rawFileSegment.slice(0, rawFileSegment.length - 12);
+    } else {
+      rawBase = rawFileSegment;
+    }
     const extBytes = textEncoder.encode(dotExt).length;
     const maxBaseBytes = Math.max(1, 255 - extBytes);
     const basePart =
@@ -766,7 +819,8 @@ export function compileItemFilters(
       options.since ||
       options.before ||
       options.maxSize ||
-      options.minSize,
+      options.minSize ||
+      options.retryFailed,
   );
 
   return {

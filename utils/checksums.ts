@@ -1,13 +1,13 @@
 import { crypto } from "@std/crypto";
 import { encodeHex } from "@std/encoding/hex";
 import { yellow } from "@std/fmt/colors";
-import { relative, resolve } from "@std/path";
+import { dirname, relative, resolve } from "@std/path";
 import { getExtractedDirPath, isExtractableArchive } from "./archives.ts";
 import { getRawChecksumCache } from "./fsStore.ts";
 import { stripFileExtension } from "./generic.ts";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
 import { StreamProgress } from "./streamProgress.ts";
-import { hasZipEntry } from "./zipReader.ts";
+import { findZipEocd, hasZipEntry, readFileRange } from "./zipReader.ts";
 
 import { DownloadInfo, Totals } from "../types/general.ts";
 import { Checksums } from "../types/bundle.ts";
@@ -15,6 +15,26 @@ import { Checksums } from "../types/bundle.ts";
 export interface HashOptions {
   sha1?: boolean;
   md5?: boolean;
+}
+
+/**
+ * Returns true if the download metadata includes a non-empty expected SHA-1 or MD5 hash.
+ */
+export function hasExpectedHash(
+  download: Pick<DownloadInfo, "sha1" | "md5">,
+): boolean {
+  return Boolean(download.sha1?.trim() || download.md5?.trim());
+}
+
+/**
+ * Returns a normalized fingerprint of a download's expected API hashes (`sha1|md5`).
+ */
+export function getExpectedApiHashFingerprint(
+  download: Pick<DownloadInfo, "sha1" | "md5">,
+): string {
+  return `${download.sha1?.trim().toLowerCase() ?? ""}|${
+    download.md5?.trim().toLowerCase() ?? ""
+  }`;
 }
 
 let cachedRawDownloadFolder: string | undefined;
@@ -208,7 +228,7 @@ export async function checkSignatureMatch(
     cacheKey,
     previousEntry,
   );
-  if (!download.sha1 && !download.md5) return true;
+  if (!hasExpectedHash(download)) return true;
   const verified = isHashVerified(download, hash);
   if (verified) return true;
 
@@ -221,21 +241,22 @@ export async function checkSignatureMatch(
     );
   };
 
-  // If this file already had a recorded API hash mismatch and the file on disk
-  // still matches that cached entry's hash and size (if recorded), AND the API
-  // expected hash has not been updated since the mismatch was recorded, skip re-downloading.
-  const expectedApiFingerprint = `${
-    download.sha1?.trim().toLowerCase() ?? ""
-  }|${download.md5?.trim().toLowerCase() ?? ""}`;
+  // If this file previously completed a fresh download with an accepted API hash
+  // mismatch (`acceptedApiMismatch !== false`) and the file on disk still matches
+  // that cached entry's hash/size AND the API hash hasn't changed, skip re-downloading.
+  // Corrupt pre-existing local files (`acceptedApiMismatch === false`) are NEVER skipped.
+  const expectedApiFingerprint = getExpectedApiHashFingerprint(download);
   const apiHashUnchanged = !previousEntry?.failedApiHash ||
     previousEntry.failedApiHash === expectedApiFingerprint;
   const apiSizeUnchanged = !download.file_size ||
     download.file_size <= 0 ||
     download.file_size === stat.size;
+  const isAcceptedMismatch = previousEntry?.acceptedApiMismatch !== false;
   let rehashedFromDisk: Checksums | undefined;
   if (
     previousEntry?.hashErrors &&
     previousEntry.hashErrors > 0 &&
+    isAcceptedMismatch &&
     apiHashUnchanged &&
     apiSizeUnchanged
   ) {
@@ -294,6 +315,9 @@ export async function checkSignatureMatch(
   const errorCount = (previousEntry?.hashErrors ?? 0) + 1;
   diskHash.hashErrors = errorCount;
   diskHash.failedApiHash = expectedApiFingerprint;
+  // Mark explicitly as NOT yet accepted from a fresh CDN download so interrupted
+  // runs never permanently skip pre-existing corrupt local files.
+  diskHash.acceptedApiMismatch = false;
   diskHash.verifiedSize = stat.size;
   if (stat.mtime) {
     diskHash.verifiedMtime = stat.mtime.getTime();
@@ -402,10 +426,16 @@ export function removeChecksumFromHashIndex(
   entry?: Checksums,
 ): void {
   if (!entry) return;
-  const s1 = entry.sha1?.trim().toLowerCase();
-  const m5 = entry.md5?.trim().toLowerCase();
-  if (s1) index.get(s1)?.delete(cacheKey);
-  if (m5) index.get(m5)?.delete(cacheKey);
+  const removeKey = (hashVal: string | undefined) => {
+    const clean = hashVal?.trim().toLowerCase();
+    if (!clean) return;
+    const set = index.get(clean);
+    if (!set) return;
+    set.delete(cacheKey);
+    if (set.size === 0) index.delete(clean);
+  };
+  removeKey(entry.sha1);
+  removeKey(entry.md5);
 }
 
 /**
@@ -479,7 +509,11 @@ interface VerifiedCandidate {
   stat: Deno.FileInfo;
 }
 
+const activeRelocateClaims = new Set<string>();
+const activeHardlinkReaders = new Map<string, number>();
+
 async function findVerifiedCandidateOnDisk(
+  mode: "relocate" | "hardlink",
   download: DownloadInfo,
   checksums: Record<string, Checksums>,
   downloadFolder: string,
@@ -487,6 +521,7 @@ async function findVerifiedCandidateOnDisk(
   hashIndex?: Map<string, Set<string>>,
   activeTargetPaths?: ReadonlySet<string>,
   requireExactSize = false,
+  skipCandidates?: ReadonlySet<string>,
 ): Promise<VerifiedCandidate | undefined> {
   const candidateKeys = findCandidateCacheKeys(download, checksums, hashIndex);
   const resolvedFolder = resolveDownloadFolderFast(downloadFolder);
@@ -499,16 +534,34 @@ async function findVerifiedCandidateOnDisk(
     const candidateLower = candidatePath.toLowerCase();
     if (candidateLower === targetLower) continue;
     if (activeTargetPaths?.has(candidateLower)) continue;
+    if (skipCandidates?.has(candidateLower)) continue;
+    if (activeRelocateClaims.has(candidateLower)) continue;
+    if (
+      mode === "relocate" &&
+      (activeHardlinkReaders.get(candidateLower) ?? 0) > 0
+    ) {
+      continue;
+    }
 
     try {
       const stat = await Deno.stat(candidatePath);
       if (!stat.isFile) continue;
-      if (
-        requireExactSize &&
-        cachedHash.verifiedSize !== undefined &&
-        cachedHash.verifiedSize !== stat.size
-      ) {
-        continue;
+      if (stat.size === 0 && download.file_size !== 0) continue;
+      if (requireExactSize) {
+        if (
+          cachedHash.verifiedSize !== undefined &&
+          cachedHash.verifiedSize !== stat.size
+        ) {
+          continue;
+        }
+        if (
+          cachedHash.verifiedSize === undefined &&
+          download.file_size &&
+          download.file_size > 0 &&
+          download.file_size !== stat.size
+        ) {
+          continue;
+        }
       }
       return { key, cachedHash, candidatePath, stat };
     } catch {
@@ -518,7 +571,48 @@ async function findVerifiedCandidateOnDisk(
   return undefined;
 }
 
-const activeCandidateClaims = new Set<string>();
+async function moveFileCrossDevice(src: string, dst: string): Promise<void> {
+  try {
+    await Deno.rename(src, dst);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      err instanceof Deno.errors.NotSupported ||
+      /cross-device|EXDEV/i.test(msg)
+    ) {
+      await Deno.copyFile(src, dst);
+      await Deno.remove(src);
+    } else {
+      throw err;
+    }
+  }
+}
+
+async function hasSiblingMediaForStem(
+  candidatePath: string,
+  candidateStemLower: string,
+): Promise<boolean> {
+  const dir = dirname(candidatePath);
+  const candidateLower = candidatePath.toLowerCase();
+  const sidecarSet = new Set(SIDECAR_EXTENSIONS);
+  try {
+    for await (const entry of Deno.readDir(dir)) {
+      if (!entry.isFile) continue;
+      const fullPath = resolve(dir, entry.name);
+      const lower = fullPath.toLowerCase();
+      if (lower === candidateLower) continue;
+      if (stripFileExtension(lower) !== candidateStemLower) continue;
+      const dotIdx = lower.lastIndexOf(".");
+      const ext = dotIdx !== -1 ? lower.slice(dotIdx) : "";
+      if (!sidecarSet.has(ext)) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
 
 async function transferSidecars(
   candidatePath: string,
@@ -527,13 +621,18 @@ async function transferSidecars(
 ): Promise<void> {
   const candidateStem = stripFileExtension(candidatePath);
   const targetStem = stripFileExtension(targetPath);
+  const copyInsteadOfMove = mode === "relocate" &&
+    await hasSiblingMediaForStem(candidatePath, candidateStem.toLowerCase());
+
   await Promise.all(
     SIDECAR_EXTENSIONS.map(async (ext) => {
       const oldSidecar = `${candidateStem}${ext}`;
       const newSidecar = `${targetStem}${ext}`;
       if (oldSidecar.toLowerCase() === newSidecar.toLowerCase()) return;
-      if (mode === "relocate") {
-        await Deno.rename(oldSidecar, newSidecar).catch(() => {});
+      if (mode === "relocate" && !copyInsteadOfMove) {
+        await moveFileCrossDevice(oldSidecar, newSidecar).catch(() => {});
+      } else if (copyInsteadOfMove) {
+        await Deno.copyFile(oldSidecar, newSidecar).catch(() => {});
       } else {
         try {
           await Deno.link(oldSidecar, newSidecar);
@@ -550,8 +649,6 @@ async function transferSidecars(
   );
 }
 
-const dryRunRelocatedByCache = new WeakMap<object, Set<string>>();
-
 async function applyExistingCandidate(
   mode: "relocate" | "hardlink",
   download: DownloadInfo,
@@ -562,11 +659,13 @@ async function applyExistingCandidate(
   dryRun = false,
   hashIndex?: Map<string, Set<string>>,
   activeTargetPaths?: ReadonlySet<string>,
+  dryRunRelocated?: Set<string>,
 ): Promise<boolean> {
-  if (!downloadFolder || (!download.sha1 && !download.md5)) return false;
+  if (!downloadFolder || !hasExpectedHash(download)) return false;
 
   const targetPath = resolve(download.filePath);
   const candidate = await findVerifiedCandidateOnDisk(
+    mode,
     download,
     checksums,
     downloadFolder,
@@ -574,26 +673,28 @@ async function applyExistingCandidate(
     hashIndex,
     mode === "relocate" ? activeTargetPaths : undefined,
     true,
+    dryRun && mode === "relocate" ? dryRunRelocated : undefined,
   );
   if (!candidate) return false;
 
   const { key, cachedHash, candidatePath, stat } = candidate;
   const claimKey = candidatePath.toLowerCase();
-  if (activeCandidateClaims.has(claimKey)) return false;
+  if (activeRelocateClaims.has(claimKey)) return false;
   if (mode === "relocate") {
-    activeCandidateClaims.add(claimKey);
+    if ((activeHardlinkReaders.get(claimKey) ?? 0) > 0) return false;
+    activeRelocateClaims.add(claimKey);
+  } else {
+    activeHardlinkReaders.set(
+      claimKey,
+      (activeHardlinkReaders.get(claimKey) ?? 0) + 1,
+    );
   }
 
   try {
     if (dryRun) {
       if (mode === "relocate") {
-        let seen = dryRunRelocatedByCache.get(checksums);
-        if (!seen) {
-          seen = new Set<string>();
-          dryRunRelocatedByCache.set(checksums, seen);
-        }
-        if (seen.has(claimKey)) return false;
-        seen.add(claimKey);
+        if (dryRunRelocated?.has(claimKey)) return false;
+        dryRunRelocated?.add(claimKey);
         progress.log(
           `[Dry Run] Would relocate existing file: ${key} -> ${download.filePath}`,
         );
@@ -609,25 +710,21 @@ async function applyExistingCandidate(
 
     await Deno.mkdir(resolve(download.downloadPath), { recursive: true });
     if (mode === "relocate") {
-      try {
-        await Deno.rename(candidatePath, targetPath);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (
-          err instanceof Deno.errors.NotSupported ||
-          /cross-device|EXDEV/i.test(msg)
-        ) {
-          await Deno.copyFile(candidatePath, targetPath);
-          await Deno.remove(candidatePath);
-        } else {
-          throw err;
-        }
-      }
+      await moveFileCrossDevice(candidatePath, targetPath);
     } else {
       try {
         await Deno.link(candidatePath, targetPath);
-      } catch {
-        await Deno.copyFile(candidatePath, targetPath);
+      } catch (err) {
+        if (err instanceof Deno.errors.AlreadyExists) {
+          await Deno.remove(targetPath).catch(() => {});
+          try {
+            await Deno.link(candidatePath, targetPath);
+          } catch {
+            await Deno.copyFile(candidatePath, targetPath);
+          }
+        } else {
+          await Deno.copyFile(candidatePath, targetPath);
+        }
       }
     }
 
@@ -673,7 +770,14 @@ async function applyExistingCandidate(
     return false;
   } finally {
     if (mode === "relocate") {
-      activeCandidateClaims.delete(claimKey);
+      activeRelocateClaims.delete(claimKey);
+    } else {
+      const remaining = (activeHardlinkReaders.get(claimKey) ?? 1) - 1;
+      if (remaining <= 0) {
+        activeHardlinkReaders.delete(claimKey);
+      } else {
+        activeHardlinkReaders.set(claimKey, remaining);
+      }
     }
   }
 }
@@ -687,6 +791,7 @@ export function tryRelocateExistingFile(
   dryRun = false,
   hashIndex?: Map<string, Set<string>>,
   activeTargetPaths?: ReadonlySet<string>,
+  dryRunRelocated?: Set<string>,
 ): Promise<boolean> {
   return applyExistingCandidate(
     "relocate",
@@ -698,6 +803,7 @@ export function tryRelocateExistingFile(
     dryRun,
     hashIndex,
     activeTargetPaths,
+    dryRunRelocated,
   );
 }
 
@@ -759,7 +865,14 @@ export async function pruneMissingChecksums(
 
   const BATCH_SIZE = 32;
   if (seenCacheKeys) {
-    const unseenKeys = keys.filter((k) => !seenCacheKeys.has(k));
+    const isCaseInsensitive = Deno.build.os === "windows" ||
+      Deno.build.os === "darwin";
+    const normalizedSeen = isCaseInsensitive
+      ? new Set([...seenCacheKeys].map((k) => k.toLowerCase()))
+      : seenCacheKeys;
+    const unseenKeys = keys.filter((k) =>
+      !normalizedSeen.has(isCaseInsensitive ? k.toLowerCase() : k)
+    );
     for (let i = 0; i < unseenKeys.length; i += BATCH_SIZE) {
       const batch = unseenKeys.slice(i, i + BATCH_SIZE);
       const hasExtractedList = await Promise.all(
@@ -822,12 +935,14 @@ async function testArchiveIntegrity(
   args: string[],
 ): Promise<{ valid: boolean; reason?: string }> {
   try {
-    const { success } = await new Deno.Command(command, {
+    const { success, code } = await new Deno.Command(command, {
       args,
       stdout: "null",
       stderr: "null",
     }).output();
-    return success ? { valid: true } : {
+    // Info-ZIP `unzip -tq` returns exit code 1 for benign warnings (e.g., extra SFX bytes)
+    const ok = command === "unzip" ? (code === 0 || code === 1) : success;
+    return ok ? { valid: true } : {
       valid: false,
       reason: `Archive CRC/integrity test failed (${command})`,
     };
@@ -856,19 +971,15 @@ export async function validateFileStructure(
     };
   }
 
+  let pendingDeepCheck:
+    | { kind: "zip"; isEpub: boolean; isEmptyArchive: boolean }
+    | { kind: "tar"; flag: string }
+    | undefined;
+
   try {
     const lower = filePath.toLowerCase();
-    const readChunk = async (offset: number, length: number) => {
-      await file.seek(offset, Deno.SeekMode.Start);
-      const buf = new Uint8Array(length);
-      let readTotal = 0;
-      while (readTotal < length) {
-        const n = await file.read(buf.subarray(readTotal));
-        if (n === null) break;
-        readTotal += n;
-      }
-      return buf.subarray(0, readTotal);
-    };
+    const readChunk = (offset: number, length: number) =>
+      readFileRange(file, offset, length);
 
     if (lower.endsWith(".pdf")) {
       if (size < 16) return { valid: false, reason: "PDF file too small" };
@@ -909,19 +1020,8 @@ export async function validateFileStructure(
       }
       const tailLen = Math.min(size, 65558);
       const tail = await readChunk(size - tailLen, tailLen);
-      let eocdIdx = -1;
-      for (let i = tail.length - 22; i >= 0; i--) {
-        if (
-          tail[i] === 0x50 &&
-          tail[i + 1] === 0x4b &&
-          tail[i + 2] === 0x05 &&
-          tail[i + 3] === 0x06
-        ) {
-          eocdIdx = i;
-          break;
-        }
-      }
-      if (eocdIdx === -1) {
+      const eocd = findZipEocd(tail);
+      if (!eocd) {
         return {
           valid: false,
           reason:
@@ -929,21 +1029,18 @@ export async function validateFileStructure(
         };
       }
       if (!isEmptyArchive) {
-        const view = new DataView(
-          tail.buffer,
-          tail.byteOffset + eocdIdx,
-          22,
-        );
-        const cdSize = view.getUint32(12, true);
-        const cdOffset = view.getUint32(16, true);
-        if (cdSize > 0 && cdOffset !== 0xffffffff) {
-          if (cdOffset + 4 > size) {
+        if (
+          eocd.cdSize !== 0xffffffff &&
+          eocd.cdOffset !== 0xffffffff &&
+          eocd.cdSize > 0
+        ) {
+          if (eocd.cdOffset + eocd.cdSize > size) {
             return {
               valid: false,
               reason: "ZIP Central Directory offset out of bounds",
             };
           }
-          const cdHead = await readChunk(cdOffset, 4);
+          const cdHead = await readChunk(eocd.cdOffset, 4);
           if (
             cdHead.length < 4 ||
             cdHead[0] !== 0x50 ||
@@ -958,26 +1055,16 @@ export async function validateFileStructure(
           }
         }
       }
-      if (deepArchiveCheck && !isEmptyArchive) {
-        if (lower.endsWith(".epub")) {
-          const hasContainer = await hasZipEntry(
-            filePath,
-            "META-INF/container.xml",
-            true,
-          );
-          if (hasContainer === false) {
-            return {
-              valid: false,
-              reason: "EPUB missing META-INF/container.xml",
-            };
-          }
-        }
-        return await testArchiveIntegrity("unzip", ["-tq", filePath]);
+      if (deepArchiveCheck) {
+        pendingDeepCheck = {
+          kind: "zip",
+          isEpub: lower.endsWith(".epub"),
+          isEmptyArchive,
+        };
+      } else {
+        return { valid: true };
       }
-      return { valid: true };
-    }
-
-    if (lower.endsWith(".cbr")) {
+    } else if (lower.endsWith(".cbr")) {
       if (size < 20) return { valid: false, reason: "CBR archive too small" };
       const head = await readChunk(0, 7);
       const isRar = head[0] === 0x52 &&
@@ -989,15 +1076,13 @@ export async function validateFileStructure(
       // Publishers on Humble occasionally upload PKZIP archives with a .cbr extension
       const isPkZip = head[0] === 0x50 &&
         head[1] === 0x4b &&
-        (head[2] === 0x03 || head[2] === 0x05) &&
-        (head[3] === 0x04 || head[3] === 0x06);
+        ((head[2] === 0x03 && head[3] === 0x04) ||
+          (head[2] === 0x05 && head[3] === 0x06));
       if (!isRar && !isPkZip) {
         return { valid: false, reason: "Missing RAR/ZIP magic header on CBR" };
       }
       return { valid: true };
-    }
-
-    if (lower.endsWith(".gz") || lower.endsWith(".tgz")) {
+    } else if (lower.endsWith(".gz") || lower.endsWith(".tgz")) {
       if (size < 18) return { valid: false, reason: "Gzip archive too small" };
       const head = await readChunk(0, 2);
       if (head[0] !== 0x1f || head[1] !== 0x8b) {
@@ -1007,24 +1092,22 @@ export async function validateFileStructure(
         deepArchiveCheck &&
         (lower.endsWith(".tar.gz") || lower.endsWith(".tgz"))
       ) {
-        return await testArchiveIntegrity("tar", ["-tzf", filePath]);
+        pendingDeepCheck = { kind: "tar", flag: "-tzf" };
+      } else {
+        return { valid: true };
       }
-      return { valid: true };
-    }
-
-    if (lower.endsWith(".bz2")) {
+    } else if (lower.endsWith(".bz2")) {
       if (size < 14) return { valid: false, reason: "Bzip2 archive too small" };
       const head = await readChunk(0, 3);
       if (head[0] !== 0x42 || head[1] !== 0x5a || head[2] !== 0x68) {
         return { valid: false, reason: "Missing BZh header" };
       }
       if (deepArchiveCheck && lower.endsWith(".tar.bz2")) {
-        return await testArchiveIntegrity("tar", ["-tjf", filePath]);
+        pendingDeepCheck = { kind: "tar", flag: "-tjf" };
+      } else {
+        return { valid: true };
       }
-      return { valid: true };
-    }
-
-    if (lower.endsWith(".xz")) {
+    } else if (lower.endsWith(".xz")) {
       if (size < 32) return { valid: false, reason: "XZ archive too small" };
       const head = await readChunk(0, 6);
       if (
@@ -1042,39 +1125,32 @@ export async function validateFileStructure(
         return { valid: false, reason: "Missing XZ YZ stream footer" };
       }
       if (deepArchiveCheck && lower.endsWith(".tar.xz")) {
-        return await testArchiveIntegrity("tar", ["-tJf", filePath]);
+        pendingDeepCheck = { kind: "tar", flag: "-tJf" };
+      } else {
+        return { valid: true };
       }
-      return { valid: true };
-    }
-
-    if (lower.endsWith(".mobi") || lower.endsWith(".prc")) {
+    } else if (lower.endsWith(".mobi") || lower.endsWith(".prc")) {
       if (size < 68) return { valid: false, reason: "MOBI file too small" };
       const ident = latin1Decoder.decode(await readChunk(60, 8));
       if (ident !== "BOOKMOBI" && ident !== "TEXtREAd") {
         return { valid: false, reason: "Missing BOOKMOBI/PalmDOC header" };
       }
       return { valid: true };
-    }
-
-    if (lower.endsWith(".flac")) {
+    } else if (lower.endsWith(".flac")) {
       if (size < 16) return { valid: false, reason: "FLAC file too small" };
       const head = latin1Decoder.decode(await readChunk(0, 4));
       if (head !== "fLaC") {
         return { valid: false, reason: "Missing fLaC magic header" };
       }
       return { valid: true };
-    }
-
-    if (lower.endsWith(".ogg") || lower.endsWith(".opus")) {
+    } else if (lower.endsWith(".ogg") || lower.endsWith(".opus")) {
       if (size < 28) return { valid: false, reason: "Ogg/Opus file too small" };
       const head = latin1Decoder.decode(await readChunk(0, 4));
       if (head !== "OggS") {
         return { valid: false, reason: "Missing OggS magic header" };
       }
       return { valid: true };
-    }
-
-    if (lower.endsWith(".mp3")) {
+    } else if (lower.endsWith(".mp3")) {
       if (size < 16) return { valid: false, reason: "MP3 file too small" };
       const head = await readChunk(0, 3);
       const isId3 = head[0] === 0x49 && head[1] === 0x44 && head[2] === 0x33;
@@ -1083,9 +1159,7 @@ export async function validateFileStructure(
         return { valid: false, reason: "Missing ID3 or MP3 frame sync header" };
       }
       return { valid: true };
-    }
-
-    if (
+    } else if (
       lower.endsWith(".mp4") ||
       lower.endsWith(".m4a") ||
       lower.endsWith(".m4b") ||
@@ -1093,13 +1167,17 @@ export async function validateFileStructure(
     ) {
       if (size < 16) return { valid: false, reason: "MP4/M4A file too small" };
       const ident = latin1Decoder.decode(await readChunk(4, 4));
-      if (ident !== "ftyp") {
-        return { valid: false, reason: "Missing ISO BMFF ftyp header" };
+      if (
+        ident !== "ftyp" &&
+        ident !== "moov" &&
+        ident !== "mdat" &&
+        ident !== "wide" &&
+        ident !== "free"
+      ) {
+        return { valid: false, reason: "Missing ISO BMFF atom header" };
       }
       return { valid: true };
-    }
-
-    if (lower.endsWith(".wav")) {
+    } else if (lower.endsWith(".wav")) {
       if (size < 16) return { valid: false, reason: "WAV file too small" };
       const head = await readChunk(0, 12);
       const riff = latin1Decoder.decode(head.subarray(0, 4));
@@ -1108,9 +1186,7 @@ export async function validateFileStructure(
         return { valid: false, reason: "Missing RIFF/WAVE header" };
       }
       return { valid: true };
-    }
-
-    if (lower.endsWith(".aiff") || lower.endsWith(".aif")) {
+    } else if (lower.endsWith(".aiff") || lower.endsWith(".aif")) {
       if (size < 16) return { valid: false, reason: "AIFF file too small" };
       const head = await readChunk(0, 12);
       const form = latin1Decoder.decode(head.subarray(0, 4));
@@ -1119,9 +1195,7 @@ export async function validateFileStructure(
         return { valid: false, reason: "Missing FORM/AIFF header" };
       }
       return { valid: true };
-    }
-
-    if (lower.endsWith(".mkv") || lower.endsWith(".webm")) {
+    } else if (lower.endsWith(".mkv") || lower.endsWith(".webm")) {
       if (size < 16) return { valid: false, reason: "MKV/WebM file too small" };
       const head = await readChunk(0, 4);
       if (
@@ -1133,9 +1207,7 @@ export async function validateFileStructure(
         return { valid: false, reason: "Missing EBML magic header" };
       }
       return { valid: true };
-    }
-
-    if (lower.endsWith(".avi")) {
+    } else if (lower.endsWith(".avi")) {
       if (size < 16) return { valid: false, reason: "AVI file too small" };
       const head = await readChunk(0, 12);
       const riff = latin1Decoder.decode(head.subarray(0, 4));
@@ -1144,9 +1216,7 @@ export async function validateFileStructure(
         return { valid: false, reason: "Missing RIFF/AVI header" };
       }
       return { valid: true };
-    }
-
-    if (lower.endsWith(".mov")) {
+    } else if (lower.endsWith(".mov")) {
       if (size < 16) return { valid: false, reason: "MOV file too small" };
       const ident = latin1Decoder.decode(await readChunk(4, 4));
       if (
@@ -1159,9 +1229,7 @@ export async function validateFileStructure(
         return { valid: false, reason: "Missing QuickTime atom header" };
       }
       return { valid: true };
-    }
-
-    if (lower.endsWith(".aac")) {
+    } else if (lower.endsWith(".aac")) {
       if (size < 16) return { valid: false, reason: "AAC file too small" };
       const head = await readChunk(0, 3);
       const isAdts = head[0] === 0xff && (head[1] & 0xf0) === 0xf0;
@@ -1170,12 +1238,37 @@ export async function validateFileStructure(
         return { valid: false, reason: "Missing ADTS/ID3 header on AAC" };
       }
       return { valid: true };
+    } else {
+      return { valid: true };
     }
-
-    return { valid: true };
   } finally {
     file.close();
   }
+
+  // Run external / secondary deep checks after releasing `file`
+  if (pendingDeepCheck?.kind === "zip") {
+    if (pendingDeepCheck.isEpub) {
+      if (pendingDeepCheck.isEmptyArchive) {
+        return { valid: false, reason: "EPUB missing META-INF/container.xml" };
+      }
+      const hasContainer = await hasZipEntry(
+        filePath,
+        "META-INF/container.xml",
+        true,
+      );
+      if (hasContainer === false) {
+        return { valid: false, reason: "EPUB missing META-INF/container.xml" };
+      }
+    }
+    if (!pendingDeepCheck.isEmptyArchive) {
+      return await testArchiveIntegrity("unzip", ["-tq", filePath]);
+    }
+    return { valid: true };
+  }
+  if (pendingDeepCheck?.kind === "tar") {
+    return await testArchiveIntegrity("tar", [pendingDeepCheck.flag, filePath]);
+  }
+  return { valid: true };
 }
 
 /**

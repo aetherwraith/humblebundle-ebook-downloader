@@ -1,13 +1,14 @@
 import { yellow } from "@std/fmt/colors";
-import { basename, resolve } from "@std/path";
+import { resolve } from "@std/path";
 import { MultiBarWrapper } from "./progressWrapper.ts";
 import {
   compileItemFilters,
+  extractLastPathSegment,
   formatHumanFilename,
   resolveOutputTemplate,
-  safeDecodeURIComponent,
   sanitizeFilename,
   sortDownloads,
+  stripFileExtension,
 } from "./generic.ts";
 import { resolveUrlExtension } from "./orders.ts";
 
@@ -79,8 +80,16 @@ export function filterTroves(
     const activePlatformCount = entriesByPlatform.size;
 
     for (const [platform, matchingEntries] of entriesByPlatform) {
-      for (const [, download] of matchingEntries) {
-        if (!download?.url?.web) continue;
+      const nameCounts = new Map<string, number>();
+      if (options.humanFileNames && matchingEntries.length > 1) {
+        for (const [, dl] of matchingEntries) {
+          const n = (dl?.name ?? "").trim().toLowerCase();
+          nameCounts.set(n, (nameCounts.get(n) ?? 0) + 1);
+        }
+      }
+
+      for (const [entryKey, download] of matchingEntries) {
+        if (!download) continue;
         if (
           !filters.matchesSize(
             download.file_size > 0 ? download.file_size : undefined,
@@ -104,31 +113,35 @@ export function filterTroves(
           rawTargetUrl,
           "https://www.humblebundle.com/",
         );
-        let rawBaseName = safeDecodeURIComponent(
-          basename(placeholderUrl.pathname),
-        );
+        let rawBaseName = extractLastPathSegment(rawTargetUrl);
         if (useTorrent && !rawBaseName.toLowerCase().endsWith(".torrent")) {
           rawBaseName = `${rawBaseName}.torrent`;
         }
         let ext: string;
         if (useTorrent) {
-          const webUrl = new URL(
-            download.url.web,
-            "https://www.humblebundle.com/",
-          );
-          const webBase = safeDecodeURIComponent(basename(webUrl.pathname));
+          const webBase = extractLastPathSegment(download.url.web);
           ext = `${resolveUrlExtension(webBase, download.name)}.torrent`;
         } else {
           ext = resolveUrlExtension(rawBaseName, download.name);
         }
 
+        const trimmedName = (download.name ?? "").trim();
+        const isDuplicateOrEmptyName = matchingEntries.length > 1 &&
+          (!trimmedName ||
+            (nameCounts.get(trimmedName.toLowerCase()) ?? 0) > 1);
+        const variantLabel = isDuplicateOrEmptyName
+          ? (entryKey !== platform
+            ? entryKey
+            : stripFileExtension(rawBaseName) || entryKey)
+          : trimmedName;
         const humanSuffix = activePlatformCount > 1
-          ? (matchingEntries.length > 1 && download.name
-            ? ` (${platform} - ${download.name})`
+          ? (matchingEntries.length > 1 && variantLabel
+            ? ` (${platform} - ${variantLabel})`
             : ` (${platform})`)
-          : (matchingEntries.length > 1 && download.name
-            ? ` (${download.name})`
+          : (matchingEntries.length > 1 && variantLabel
+            ? ` (${variantLabel})`
             : "");
+
         let fileName: string;
         let downloadPath: string;
         let filePath: string;
@@ -143,7 +156,7 @@ export function filterTroves(
               product: trove["human-name"],
               format: platform,
               ext,
-              year: itemDate.getUTCFullYear().toString(),
+              year: isoDate.slice(0, 4),
               month: isoDate.slice(5, 7),
               day: isoDate.slice(8, 10),
               date: isoDate,

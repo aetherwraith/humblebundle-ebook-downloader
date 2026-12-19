@@ -36,18 +36,20 @@ Vault (Trove) items from your Humble Bundle account.
 
 ## Installation
 
-Ensure you have [Deno](https://deno.com/) installed (v1.40+ or v2.x).
+Ensure you have [Deno](https://deno.com/) installed (v2.x).
 
 ### Run Directly
 
 ```shell
-deno run --allow-net --allow-read --allow-write --allow-env --allow-run=unzip,tar index.ts --help
+deno run -A index.ts --help
+# Or with minimal permissions (add `sh`/`cmd` for shell hooks, `df`/`powershell` for disk space checks):
+deno run --allow-net --allow-read --allow-write --allow-env --allow-run=unzip,tar,df,ps,sh index.ts --help
 ```
 
 ### Install Globally
 
 ```shell
-deno install --global --allow-net --allow-read --allow-write --allow-env --allow-run=unzip,tar -n humblebundle-ebook-downloader index.ts
+deno install --global -A -n humblebundle-ebook-downloader index.ts
 ```
 
 ---
@@ -57,7 +59,7 @@ deno install --global --allow-net --allow-read --allow-write --allow-env --allow
 ```shell
 humblebundle-ebook-downloader [command] [options]
 # or via Deno:
-deno run --allow-net --allow-read --allow-write --allow-env index.ts [command] [options]
+deno run -A index.ts [command] [options]
 ```
 
 ### Commands
@@ -74,7 +76,8 @@ deno run --allow-net --allow-read --allow-write --allow-env index.ts [command] [
 | `stats` / `list`      | Display library breakdown, format statistics, top publishers, and local download status             |
 | `bundles`             | List all purchased bundles with purchase date, key/UUID, matched items, completion status, and size |
 | `unclaimed`           | List unclaimed Humble Choice picks, unredeemed third-party keys, and external-link-only items       |
-| `export`              | Export searchable `catalog.json` and `catalog.csv` of your library                                  |
+| `export`              | Export searchable `catalog.json`, `catalog.csv`, and optional OPDS 1.2 feed (`--opds`)              |
+| `doctor`              | Run local health checks on config, cookies, folder permissions, caches, lockfile, and free space    |
 | `checksums`           | Calculate and cache checksums of all existing files in the download folder                          |
 | `cleanup`             | Organize files and delete items that are no longer part of your bundles                             |
 | `cleanupaudio`        | Clean up audio downloads specifically                                                               |
@@ -107,7 +110,7 @@ deno run --allow-net --allow-read --allow-write --allow-env index.ts [command] [
 | `--stall-timeout <sec>`                      | —     | Abort and retry a download stream if no bytes arrive for `<sec>` seconds (`0` disables)                                                                                            | `60`                                                   |
 | `--output-template <tpl>`                    | —     | Custom path template using `{bundle}`, `{publisher}`, `{product}`, `{title}`, `{platform}`, `{format}`, `{ext}`, `{year}`, `{month}`, `{day}`, `{date}`, `{gamekey}`, `{filename}` | —                                                      |
 | `--preserve-mtime`                           | —     | Set downloaded file modification timestamps to their Humble Bundle publication/upload date                                                                                         | `false`                                                |
-| `--extract`                                  | —     | Automatically extract downloaded `.zip` and `.tar.gz`/`.tgz` archives into subdirectories                                                                                          | `false`                                                |
+| `--extract`                                  | —     | Automatically extract downloaded `.zip` (pure Deno, zero external dependencies) and `.tar.*` archives into subdirectories                                                          | `false`                                                |
 | `--extract-clean`                            | —     | Delete the source archive after `--extract` succeeds                                                                                                                               | `false`                                                |
 | `--playlists`                                | —     | Generate `.m3u8` playlists in folders containing downloaded audio tracks                                                                                                           | `false`                                                |
 | `--opf`                                      | —     | Generate Calibre / Komga / Kavita `.opf` metadata sidecars alongside downloads                                                                                                     | `false`                                                |
@@ -127,7 +130,8 @@ deno run --allow-net --allow-read --allow-write --allow-env index.ts [command] [
 | `--external-links`                           | —     | Write `.url` shortcut sidecars for external-link-only items during download/sync                                                                                                   | `false`                                                |
 | `--trash-max-age <days>`                     | —     | Maximum age in days for `.trash/` files purged by `cleanuptrash`                                                                                                                   | `30`                                                   |
 | `--prune`                                    | —     | Remove missing-file entries from `checksums.json` during `checksums`                                                                                                               | `false`                                                |
-| `--webhook <url>`                            | —     | POST a JSON run summary to `<url>` upon sync/repair completion                                                                                                                     | —                                                      |
+| `--webhook <url>`                            | —     | POST a completion payload to `<url>` upon sync/repair completion                                                                                                                   | —                                                      |
+| `--webhook-format <fmt>`                     | —     | Payload format for `--webhook`: `generic`, `discord`, `slack`, `ntfy`, or `gotify`                                                                                                 | `generic`                                              |
 | `--webhook-header <header>`                  | —     | Custom HTTP header for `--webhook` in `"Name: Value"` format (repeatable, e.g. `"X-API-Key: secret"`)                                                                              | —                                                      |
 | `--on-download <cmd>`                        | —     | Shell command run after each completed download (supports `{file}`, `{dir}`, `{bundle}`, `{product}`, `{format}` and `HB_*` env vars)                                              | —                                                      |
 | `--post-sync <cmd>`                          | —     | Shell command run after sync/repair completes (supports `{folder}`, `{downloaded}`, `{failed}`, `{command}` and `HB_*` env vars)                                                   | —                                                      |
@@ -135,6 +139,8 @@ deno run --allow-net --allow-read --allow-write --allow-env index.ts [command] [
 | `--retries <num>`                            | —     | Maximum retry attempts for failed downloads and API calls                                                                                                                          | `3`                                                    |
 | `--limit <num>`                              | —     | Maximum number of files to download in a single run                                                                                                                                | —                                                      |
 | `--max-bytes <size>`                         | —     | Maximum total bytes to download in a single run (e.g. `500MB`, `5GB`)                                                                                                              | —                                                      |
+| `--min-free-space <size>`                    | —     | Stop queuing downloads if free disk space would drop below `<size>` (e.g. `5GB`, `500MB`)                                                                                          | —                                                      |
+| `--opds`                                     | —     | Also generate a static OPDS 1.2 XML catalog feed (`opds.xml`) during `export`                                                                                                      | `false`                                                |
 | `--sort <order>`                             | —     | Sort order for downloads (`size`, `date`, `name`)                                                                                                                                  | `size`                                                 |
 | `--config <path>`                            | `-c`  | Path to a JSON config file (overrides `.humblerc.json` / `HUMBLE_CONFIG`)                                                                                                          | —                                                      |
 | `--profile <name>`                           | —     | Named configuration profile from `"profiles"` in `.humblerc.json` (e.g. `--profile comics`)                                                                                        | —                                                      |

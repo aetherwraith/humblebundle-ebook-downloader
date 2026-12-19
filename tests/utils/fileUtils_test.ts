@@ -2,6 +2,7 @@ import { assert, assertEquals } from "@std/assert";
 import { exists } from "@std/fs";
 import { join } from "@std/path";
 import {
+  buildOpdsFeedXml,
   buildUnclaimedReport,
   clean,
   computeAndPrintDiff,
@@ -15,6 +16,7 @@ import {
   loadChecksumCache,
   pruneTrash,
   readJsonFile,
+  runDoctorDiagnostics,
   walkExistingFiles,
   writeComicInfoSidecar,
   writeExternalLinkSidecars,
@@ -584,6 +586,8 @@ Deno.test("computeAndPrintDiff - reports new bundles, newly migrated bundles, ne
 
     const extraPath = join(dir, "stale.epub");
     await Deno.writeTextFile(extraPath, "stale");
+    // Book B exists on disk with an outdated hash; Book C is in checksums.json but deleted from disk
+    await Deno.writeTextFile(join(dir, "book_b.epub"), "old content");
 
     const filtered: DownloadInfo[] = [
       {
@@ -612,9 +616,23 @@ Deno.test("computeAndPrintDiff - reports new bundles, newly migrated bundles, ne
         date: new Date("2013-01-01T00:00:00Z"),
         sha1: "updated_sha1",
       },
+      {
+        name: "Book C (Deleted from disk)",
+        bundle: "Classic Bundle",
+        gameKey: "11111111-1111-1111-1111-111111111111",
+        machineName: "book_c",
+        fileName: "book_c.epub",
+        downloadPath: dir,
+        filePath: join(dir, "book_c.epub"),
+        url: new URL("https://example.com/book_c.epub"),
+        structName: "EPUB",
+        date: new Date("2013-01-01T00:00:00Z"),
+        sha1: "same_sha1",
+      },
     ];
     const checksums: Record<string, Checksums> = {
       "book_b.epub": { sha1: "old_sha1" },
+      "book_c.epub": { sha1: "same_sha1" },
     };
 
     const report = await computeAndPrintDiff(
@@ -627,7 +645,7 @@ Deno.test("computeAndPrintDiff - reports new bundles, newly migrated bundles, ne
 
     assertEquals(report.newlyMigratedBundles.length, 1);
     assertEquals(report.newBundles.length, 1);
-    assertEquals(report.newDownloads.length, 1);
+    assertEquals(report.newDownloads.length, 2); // Book A + deleted-from-disk Book C
     assertEquals(report.changedDownloads.length, 1);
     assertEquals(report.removedFiles.length, 1);
   });
@@ -870,5 +888,120 @@ Deno.test("pruneTrash - cleans stale .part files even when .trash/ does not exis
     const removed = await pruneTrash(dir, undefined, false);
     assertEquals(removed, 1);
     assertEquals(await exists(stalePart), false);
+  });
+});
+
+Deno.test("writeComicInfoSidecar - parses #N numbers, omits invalid dates, and strips XML control chars", async () => {
+  await withTempDir(async (dir) => {
+    await writeComicInfoSidecar({
+      name: "Saga #3\x00",
+      bundle: "Image Comics",
+      publisher: "Image\x0B",
+      gameKey: "gk1",
+      machineName: "saga_3",
+      fileName: "Saga #3.cbz",
+      downloadPath: dir,
+      filePath: join(dir, "Saga #3.cbz"),
+      url: new URL("https://example.com/saga3.cbz"),
+      productUrl: "https://example.com/product/saga",
+      structName: "CBZ",
+      date: new Date("invalid"),
+    } as DownloadInfo);
+
+    const xml = await Deno.readTextFile(join(dir, "Saga #3.xml"));
+    assert(xml.includes("<Title>Saga #3</Title>"));
+    assert(xml.includes("<Number>3</Number>"));
+    assert(xml.includes("<Web>https://example.com/product/saga</Web>"));
+    assertEquals(xml.includes("1970"), false);
+    assertEquals(xml.includes("\x00"), false);
+    assertEquals(xml.includes("\x0B"), false);
+  });
+});
+
+Deno.test("clean - preserves extracted archive directory even when --extract is not re-passed", async () => {
+  await withTempDir(async (dir) => {
+    const zipPath = join(dir, "pack.zip");
+    const extractedDir = join(dir, "pack");
+    const extractedFile = join(extractedDir, "track01.flac");
+    await Deno.writeTextFile(zipPath, "zip");
+    await Deno.mkdir(extractedDir, { recursive: true });
+    await Deno.writeTextFile(extractedFile, "audio");
+
+    const filtered: DownloadInfo[] = [{
+      name: "Pack",
+      bundle: "Bundle",
+      gameKey: "gk",
+      machineName: "pack",
+      fileName: "pack.zip",
+      downloadPath: dir,
+      filePath: zipPath,
+      url: new URL("https://example.com/pack.zip"),
+      structName: "FLAC",
+      date: new Date(),
+    } as DownloadInfo];
+    const totals = { removedFiles: 0, removedChecksums: 0 } as Totals;
+    await clean(filtered, {}, {
+      downloadFolder: dir,
+      extract: false,
+    } as Options, totals);
+    assertEquals(totals.removedFiles, 0);
+    assertEquals(await exists(extractedFile), true);
+  });
+});
+
+Deno.test("walkExistingFiles - handles nonexistent downloadFolder gracefully", async () => {
+  const collected: string[] = [];
+  for await (
+    const entry of walkExistingFiles({
+      downloadFolder: "/tmp/nonexistent_hb_dir_99999999",
+    } as Options)
+  ) {
+    collected.push(entry.path);
+  }
+  assertEquals(collected, []);
+});
+
+Deno.test("exportCatalog & buildOpdsFeedXml - writes valid OPDS 1.2 XML feed when opds is enabled", async () => {
+  await withTempDir(async (dir) => {
+    const items: DownloadInfo[] = [{
+      name: "Rust & Systems",
+      bundle: "Programming Bundle",
+      publisher: "No Starch",
+      gameKey: "gk_rust",
+      machineName: "rust_sys",
+      fileName: "rust_sys.epub",
+      downloadPath: join(dir, "Programming Bundle"),
+      filePath: join(dir, "Programming Bundle", "rust_sys.epub"),
+      url: new URL("https://example.com/rust_sys.epub"),
+      structName: "EPUB",
+      file_size: 4096,
+      date: new Date("2026-02-01T00:00:00Z"),
+    } as DownloadInfo];
+
+    await exportCatalog(items, dir, { opds: true });
+    assertEquals(await exists(join(dir, "opds.xml")), true);
+    const opds = buildOpdsFeedXml(items, dir);
+    assert(opds.includes("application/epub+zip"));
+    assert(opds.includes("Programming%20Bundle/rust_sys.epub"));
+    assert(opds.includes("Rust &amp; Systems"));
+  });
+});
+
+Deno.test("runDoctorDiagnostics - flags corrupt checksums.json and healthy folder", async () => {
+  await withTempDir(async (dir) => {
+    const healthyReport = await runDoctorDiagnostics({
+      downloadFolder: dir,
+      authToken: "tok",
+      json: false,
+    } as Options);
+    assertEquals(healthyReport.healthy, true);
+
+    await Deno.writeTextFile(join(dir, "checksums.json"), "{corrupt");
+    const badReport = await runDoctorDiagnostics({
+      downloadFolder: dir,
+      authToken: "tok",
+      json: false,
+    } as Options);
+    assertEquals(badReport.healthy, false);
   });
 });

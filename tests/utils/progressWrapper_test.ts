@@ -19,6 +19,7 @@ Deno.test("SingleBarWrapper - renderString produces formatted string with bytes"
   assert(output.includes("test.epub"), "Should include file payload");
   assert(output.includes("["), "Should have start bracket");
   assert(output.includes("]"), "Should have end bracket");
+  multiBar.stop();
 });
 
 Deno.test("SingleBarWrapper - renderString produces formatted string with numeric counts", () => {
@@ -32,6 +33,7 @@ Deno.test("SingleBarWrapper - renderString produces formatted string with numeri
   assert(output.includes("50.00%"));
   assert(output.includes("5/10"));
   assert(output.includes("Books"));
+  multiBar.stop();
 });
 
 Deno.test("SingleBarWrapper - increment and update change values", () => {
@@ -60,11 +62,14 @@ Deno.test("MultiBarWrapper - writes INFO and DEBUG logs with stripped ANSI to lo
     multiBar.log("\x1b[32mInfo message\x1b[39m");
     multiBar.debug("Quiet debug diagnostic detail");
     multiBar.stop();
+    // Logs written AFTER stop() must flush immediately instead of being dropped
+    multiBar.log("Post-stop summary line");
 
     const logContent = await Deno.readTextFile(logPath);
     assert(logContent.includes("[INFO] Info message"));
     assert(!logContent.includes("\x1b[32m"));
     assert(logContent.includes("[DEBUG] Quiet debug diagnostic detail"));
+    assert(logContent.includes("[INFO] Post-stop summary line"));
   } finally {
     await Deno.remove(tempDir, { recursive: true }).catch(() => {});
   }

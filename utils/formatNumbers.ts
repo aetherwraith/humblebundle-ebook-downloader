@@ -27,8 +27,8 @@ export function formatFileSize(
       return formatPercentage(String(v));
 
     default: {
-      const n = typeof v === "number" ? v : parseInt(v, 10);
-      return formatBytes(n || 0);
+      const n = typeof v === "number" ? v : Number(String(v).trim());
+      return formatBytes(Number.isFinite(n) ? n : 0);
     }
   }
 }
@@ -39,6 +39,9 @@ export function formatFileSize(
 export function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) {
     return "--:--";
+  }
+  if (seconds >= 360_000) {
+    return ">99h";
   }
 
   const h = Math.floor(seconds / 3600);

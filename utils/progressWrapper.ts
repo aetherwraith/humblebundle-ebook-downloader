@@ -19,6 +19,51 @@ const MOVE_LEFT = `${CSI}1G`; // Move to column 1
 const textEncoder = new TextEncoder();
 
 /**
+ * Writes raw text directly to `Deno.stdout` in a loop (handling partial writes and
+ * ignoring `BrokenPipe`), bypassing any `MultiBarWrapper` console monkey-patching.
+ * Use this for machine-readable `--json` output so it is never swallowed.
+ */
+export function writeRawStdout(text: string): void {
+  const bytes = textEncoder.encode(text);
+  let offset = 0;
+  try {
+    while (offset < bytes.byteLength) {
+      const n = Deno.stdout.writeSync(bytes.subarray(offset));
+      if (n <= 0) break;
+      offset += n;
+    }
+  } catch {
+    // Ignore BrokenPipe or closed stdout stream
+  }
+}
+
+/**
+ * Estimates terminal display width of a plain (ANSI-stripped) string,
+ * counting CJK/fullwidth code points as 2 columns to avoid cursor wrap drift.
+ */
+function estimateDisplayWidth(plain: string): number {
+  let width = 0;
+  for (const ch of plain) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (
+      (cp >= 0x1100 && cp <= 0x115f) ||
+      (cp >= 0x2e80 && cp <= 0xa4cf) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x20000 && cp <= 0x3ffff)
+    ) {
+      width += 2;
+    } else {
+      width += 1;
+    }
+  }
+  return width;
+}
+
+/**
  * Custom wrapper for managing multiple terminal progress bars simultaneously
  * without external Curses/ANSI dependencies.
  */
@@ -29,6 +74,7 @@ export class MultiBarWrapper {
   private renderTimeout: ReturnType<typeof setTimeout> | undefined;
   private readonly isTerminal = Deno.stdout.isTerminal();
   private summaryText?: string;
+  private summaryProvider?: () => string | undefined;
   private verbose = false;
   private quietTerminal = false;
   private logFilePath?: string;
@@ -140,7 +186,8 @@ export class MultiBarWrapper {
     const cleanMsg = stripAnsi(message);
     const line = `[${new Date().toISOString()}] [${level}] ${cleanMsg}\n`;
     this.logBuffer.push(line);
-    if (this.logBuffer.length >= 50) {
+    // Flush immediately once stopped so post-stop logs are never lost on process exit
+    if (this.stopped || this.logBuffer.length >= 50) {
       this.flushLogs();
     } else if (!this.logFlushTimer) {
       this.logFlushTimer = setTimeout(() => {
@@ -175,15 +222,32 @@ export class MultiBarWrapper {
   }
 
   setSummary(text?: string) {
+    this.summaryProvider = undefined;
     this.summaryText = text;
     this.render();
   }
 
-  private printTerminalLine(joined: string) {
-    this.clearBars();
-    this.originalConsole.log(joined);
-    this.lastLineCount = 0;
+  /**
+   * Registers a lazy summary generator evaluated only when `doRender()` actually
+   * draws to a TTY (<= 10Hz, 0Hz in non-TTY/quiet modes).
+   */
+  setSummaryProvider(provider?: () => string | undefined) {
+    this.summaryProvider = provider;
+    if (!provider) {
+      this.summaryText = undefined;
+    }
     this.render();
+  }
+
+  private printTerminalLine(joined: string) {
+    if (!this.stopped) {
+      this.clearBars();
+    }
+    this.originalConsole.log(joined);
+    if (!this.stopped) {
+      this.lastLineCount = 0;
+      this.render();
+    }
   }
 
   private formatMessages(messages: unknown[]): string {
@@ -220,6 +284,7 @@ export class MultiBarWrapper {
 
     // Ensure one final render to show 100% before marking stopped
     this.doRender();
+    this.lastLineCount = 0;
     this.stopped = true;
     this.flushLogs();
 
@@ -231,13 +296,14 @@ export class MultiBarWrapper {
   }
 
   private clearBars() {
+    if (this.stopped) return;
     if (this.lastLineCount > 0 && this.isTerminal) {
       let output = MOVE_UP(this.lastLineCount);
       for (let i = 0; i < this.lastLineCount; i++) {
         output += `${CLEAR_LINE}\n`;
       }
       output += MOVE_UP(this.lastLineCount);
-      Deno.stdout.writeSync(textEncoder.encode(output));
+      writeRawStdout(output);
     }
   }
 
@@ -291,27 +357,32 @@ export class MultiBarWrapper {
         this.cachedColumns = 80;
       }
     }
-    const columns = this.cachedColumns;
+    const columns = Math.max(1, this.cachedColumns);
 
     for (const bar of this.bars) {
       lines.push(bar.renderString(columns));
     }
-    if (this.summaryText) {
-      const maxLen = Math.max(20, columns - 1);
-      const plainSummary = stripAnsi(this.summaryText);
-      lines.push(
-        plainSummary.length > maxLen
-          ? plainSummary.slice(0, maxLen)
-          : this.summaryText,
-      );
+    const resolvedSummary = this.summaryProvider
+      ? this.summaryProvider()
+      : this.summaryText;
+    if (resolvedSummary) {
+      const maxLen = Math.max(1, columns - 1);
+      const plainSummary = stripAnsi(resolvedSummary);
+      const safeSummary = estimateDisplayWidth(plainSummary) > maxLen
+        ? plainSummary.slice(0, maxLen)
+        : resolvedSummary;
+      lines.push(safeSummary);
     }
 
-    // Print new lines and count physical terminal rows (accounting for wrapped lines)
+    // Print new lines and count physical terminal rows (accounting for wrapped lines & CJK width)
     let renderedRows = 0;
-    for (const line of lines) {
-      output += `${CLEAR_LINE}${MOVE_LEFT}${line}\n`;
-      const visLen = stripAnsi(line).length;
-      renderedRows += Math.max(1, Math.ceil(visLen / columns));
+    for (const rawLine of lines) {
+      const subLines = rawLine.split(/\r?\n/);
+      for (const line of subLines) {
+        output += `${CLEAR_LINE}${MOVE_LEFT}${line}\n`;
+        const visLen = estimateDisplayWidth(stripAnsi(line));
+        renderedRows += Math.max(1, Math.ceil(visLen / columns));
+      }
     }
 
     // If we have fewer lines than before, clear the leftovers
@@ -326,7 +397,7 @@ export class MultiBarWrapper {
     }
 
     if (output) {
-      Deno.stdout.writeSync(textEncoder.encode(output));
+      writeRawStdout(output);
     }
 
     this.lastLineCount = renderedRows;
@@ -410,7 +481,7 @@ export class SingleBarWrapper {
 
     // Calculate rate and ETA
     let etaSeconds = 0;
-    if (this.value > 0 && this.total > 0) {
+    if (this.value > 0 && this.total > 0 && rawElapsed >= 0.05) {
       const rate = this.value / elapsedSeconds;
       const remaining = Math.max(0, this.total - this.value);
       etaSeconds = remaining / rate;
@@ -418,7 +489,7 @@ export class SingleBarWrapper {
 
     // Format Times
     const elapsedStr = formatTime(rawElapsed);
-    const etaStr = (this.value > 0 && this.total > 0)
+    const etaStr = (this.value > 0 && this.total > 0 && rawElapsed >= 0.05)
       ? formatTime(etaSeconds)
       : "--:--";
 
@@ -432,7 +503,7 @@ export class SingleBarWrapper {
     let stats = "";
     if (type === "bytes") {
       const formattedCompleted = formatBytes(this.value);
-      const speed = elapsedSeconds > 0
+      const speed = rawElapsed >= 0.1
         ? `${formatBytes(this.value / elapsedSeconds)}/s`
         : "0 B/s";
       if (this.total > 0) {
@@ -447,10 +518,10 @@ export class SingleBarWrapper {
 
     let text = "";
     const baseTemplate = ` ${percent}% | ${elapsedStr}/${etaStr} | ${stats} |`;
-    const baseLen = stripAnsi(baseTemplate).length;
+    const baseLen = baseTemplate.length;
     if (this.payload.file) {
       const availableForFile = Math.max(4, width - baseLen - 18);
-      const rawFile = String(this.payload.file);
+      const rawFile = String(this.payload.file).replace(/[\r\n]+/g, " ");
       const plainFile = stripAnsi(rawFile);
       const displayFile = plainFile.length > availableForFile
         ? (availableForFile > 4
@@ -462,10 +533,9 @@ export class SingleBarWrapper {
 
     // Bar drawing
     // [======    ] 100% | 00:12/00:24 | 10MB/20MB | "file"
-    // Available space (use visible width without ANSI color codes)
     const template = `${baseTemplate}${text}`;
-    const visibleTemplateLen = stripAnsi(template).length;
-    const barWidth = Math.max(width - visibleTemplateLen - 4, 4); // reserve space
+    const visibleTemplateLen = estimateDisplayWidth(stripAnsi(template));
+    const barWidth = Math.max(width - visibleTemplateLen - 4, 4);
     const clampedPct = Math.max(0, Math.min(pct, 1));
     const filled = Math.round(barWidth * clampedPct);
     const empty = Math.max(0, barWidth - filled);

@@ -39,7 +39,7 @@ export interface Developer {
 }
 
 export interface Downloads {
-  windows: Download;
+  windows?: Download;
   mac?: Download;
   linux?: Download;
   [key: string]: Download | undefined;
@@ -54,7 +54,7 @@ export interface Download {
   file_size: number;
   small: number;
   size: string;
-  md5: string;
+  md5?: string;
   builds?: Build[];
   build_version?: number;
   sha1?: string;
@@ -72,7 +72,7 @@ export interface Build {
 
 export interface DownloadUrl {
   web: string;
-  bittorrent: string;
+  bittorrent?: string;
 }
 
 export interface Publisher {

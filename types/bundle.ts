@@ -9,6 +9,7 @@ export interface Checksums {
   verifiedSize?: number;
   verifiedMtime?: number;
   failedApiHash?: string;
+  acceptedApiMismatch?: boolean;
 }
 
 export interface Bundle {
@@ -21,7 +22,7 @@ export interface Bundle {
   subproducts: SubProduct[];
   total_choices: number;
   choices_remaining: number;
-  currency: Currency | null;
+  currency: Currency | string | null;
   is_giftee: boolean;
   claimed: boolean;
   total: number;
@@ -127,7 +128,6 @@ export interface DownloadStruct {
   sd_stream_url?: string;
   asm_config?: ASMConfig;
   asm_manifest?: { [key: string]: string };
-  timetstamp?: number;
 }
 
 export interface ASMConfig {

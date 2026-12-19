@@ -1,5 +1,6 @@
 import { assertEquals } from "@std/assert";
 import {
+  formatBytes,
   formatFileSize,
   formatPercentage,
   formatTime,
@@ -35,4 +36,14 @@ Deno.test("formatTime - edge cases", () => {
   assertEquals(formatTime(NaN), "--:--");
   assertEquals(formatTime(Infinity), "--:--");
   assertEquals(formatTime(-5), "--:--");
+  assertEquals(formatTime(500_000), ">99h");
+});
+
+Deno.test("formatBytes - handles standard, zero, negative, and invalid numbers", () => {
+  assertEquals(formatBytes(0), "0 B");
+  assertEquals(formatBytes(-50), "0 B");
+  assertEquals(formatBytes(NaN), "0 B");
+  assertEquals(formatBytes(Infinity), "0 B");
+  assertEquals(formatBytes(1024), "1.02 kB");
+  assertEquals(formatBytes(1_000_000), "1 MB");
 });

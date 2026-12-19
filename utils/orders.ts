@@ -1,5 +1,5 @@
 import { yellow } from "@std/fmt/colors";
-import { basename, extname, resolve } from "@std/path";
+import { extname, resolve } from "@std/path";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
 import {
   compileItemFilters,
@@ -14,7 +14,6 @@ import {
   normalizeFormat,
   normalizeVideoQuality,
   resolveOutputTemplate,
-  safeDecodeURIComponent,
   sanitizeFilename,
   sortDownloads,
   stripFileExtension,
@@ -95,8 +94,9 @@ export function selectVideoStructs(
     const detected = detectVideoQuality(label);
     const score = getVideoQualityScore(
       struct.file_size,
-      struct.name,
-      struct.url?.web,
+      undefined,
+      undefined,
+      detected,
     );
     return { struct, label, detected, score };
   });
@@ -174,10 +174,12 @@ export function selectVideoStructs(
     }
   }
 
-  for (const comp of activeCompanions) {
-    if (!addedSet.has(comp)) {
-      addedSet.add(comp);
-      selected.push(comp);
+  if (selected.length > 0) {
+    for (const comp of activeCompanions) {
+      if (!addedSet.has(comp)) {
+        addedSet.add(comp);
+        selected.push(comp);
+      }
     }
   }
 
@@ -373,7 +375,7 @@ function deriveSiblingQualifier(
   }
   const stem = stripFileExtension(rawBaseName);
   const compMatch = stem.match(
-    /(?:[_.\s-])(subtitles?|supplement|captions?|part\s*0*\d+|disc\s*0*\d+|disk\s*0*\d+|vol(?:ume)?\s*0*\d+|flac|alac|wav|aiff?|m4b|m4a|aac|ogg|opus|mp3|de|fr|es|jp)(?:[_.\s-]\d+)?$/i,
+    /(?:[_.\s-])((?:subtitles?|supplement|captions?|part\s*0*\d+|disc\s*0*\d+|disk\s*0*\d+|vol(?:ume)?\s*0*\d+|flac|alac|wav|aiff?|m4b|m4a|aac|ogg|opus|mp3|de|fr|es|jp)(?:[_.\s-]\d+)?)$/i,
   );
   if (compMatch?.[1]) return compMatch[1];
   return stem;
@@ -433,7 +435,7 @@ function createDownloadInfo(
   const useTorrent = Boolean(options.torrent && struct.url.bittorrent);
   const rawTargetUrl = useTorrent ? struct.url.bittorrent! : struct.url.web;
   const url = new URL(rawTargetUrl, "https://www.humblebundle.com/");
-  let rawBaseName = safeDecodeURIComponent(basename(url.pathname));
+  let rawBaseName = extractLastPathSegment(rawTargetUrl);
   if (useTorrent && !rawBaseName.toLowerCase().endsWith(".torrent")) {
     rawBaseName = `${rawBaseName}.torrent`;
   }
@@ -603,23 +605,27 @@ export function filterBundles(
         );
 
       for (const download of activeDownloads) {
+        const sizeFilteredStructs = download.download_struct.filter(
+          (s) => s.url?.web && filters.matchesSize(s.file_size),
+        );
+        if (sizeFilteredStructs.length === 0) continue;
         let structsToAdd: DownloadStruct[] = [];
 
         if (download.platform === Platform.Ebook) {
           if (options.dedup) {
             for (const format of formats) {
-              const matchingStructs = download.download_struct.filter((s) =>
+              const matchingStructs = sizeFilteredStructs.filter((s) =>
                 isMatchingEbookStruct(s, format)
               );
               if (matchingStructs.length > 0) {
-                structsToAdd = matchingStructs;
+                structsToAdd = [matchingStructs[0]];
                 break;
               }
             }
           } else {
             const seenStructs = new Set<DownloadStruct>();
             for (const format of formats) {
-              for (const s of download.download_struct) {
+              for (const s of sizeFilteredStructs) {
                 if (!seenStructs.has(s) && isMatchingEbookStruct(s, format)) {
                   seenStructs.add(s);
                   structsToAdd.push(s);
@@ -633,14 +639,14 @@ export function filterBundles(
             structsToAdd.length === 0 &&
             platforms.some((p) => p !== Platform.Ebook)
           ) {
-            structsToAdd = download.download_struct.filter((s) => s.url?.web);
+            structsToAdd = sizeFilteredStructs;
           }
         } else if (
           download.platform === Platform.Video ||
           isComedyVideoDownload(download)
         ) {
           structsToAdd = selectVideoStructs(
-            download.download_struct,
+            sizeFilteredStructs,
             options.videoQuality ?? ["best"],
             options.dedup,
           );
@@ -650,13 +656,13 @@ export function filterBundles(
             isComedyAudioDownload(download, true))
         ) {
           structsToAdd = selectAudioStructs(
-            download.download_struct,
+            sizeFilteredStructs,
             options.audioFormat ?? DEFAULT_AUDIO_FORMATS,
             options.dedup,
           );
         } else {
           // Non-ebook/non-video/non-audio platforms (games, etc.) are added directly
-          structsToAdd = download.download_struct.filter((s) => s.url?.web);
+          structsToAdd = sizeFilteredStructs;
         }
 
         const { items: builtItems } = buildSelectedDownloadInfos(
@@ -703,21 +709,25 @@ export function filterBundles(
                 downloadInfo.filePath.toLowerCase(),
                 downloadInfo,
               );
-              byFileName.set(
-                downloadInfo.fileName.toLowerCase(),
-                downloadInfo,
-              );
-              if (downloadInfo.sha1) {
-                byHash.set(
-                  `sha1:${downloadInfo.sha1.toLowerCase()}`,
-                  downloadInfo,
-                );
-              }
-              if (downloadInfo.md5) {
-                byHash.set(
-                  `md5:${downloadInfo.md5.toLowerCase()}`,
-                  downloadInfo,
-                );
+              if (options.dedup) {
+                if (!options.humanFileNames) {
+                  byFileName.set(
+                    downloadInfo.fileName.toLowerCase(),
+                    downloadInfo,
+                  );
+                }
+                if (downloadInfo.sha1) {
+                  byHash.set(
+                    `sha1:${downloadInfo.sha1.toLowerCase()}`,
+                    downloadInfo,
+                  );
+                }
+                if (downloadInfo.md5) {
+                  byHash.set(
+                    `md5:${downloadInfo.md5.toLowerCase()}`,
+                    downloadInfo,
+                  );
+                }
               }
             } else {
               progressDebug(
@@ -853,9 +863,11 @@ function buildSelectedDownloadInfos(
     const uploadedAt = isNaN(parsedUpload.getTime())
       ? bundleDate
       : parsedUpload;
-    const itemDate = uploadedAt > bundleDate ? uploadedAt : bundleDate;
+    const itemDate = isNaN(bundleDate.getTime()) || uploadedAt > bundleDate
+      ? uploadedAt
+      : bundleDate;
     if (!filters.matchesDate(itemDate)) continue;
-    if (itemDate > maxDate) maxDate = itemDate;
+    if (isNaN(maxDate.getTime()) || itemDate > maxDate) maxDate = itemDate;
 
     let disambiguate = false;
     let preferStem = false;
@@ -944,18 +956,18 @@ function filterMediaByPriority(
       ) {
         continue;
       }
-      if (!bundleHasMatch) {
-        bundleHasMatch = true;
-        matchingBundleCount++;
-      }
       const sanitizedProductName =
         !options.outputTemplate && options.productFolders
           ? sanitizeFilename(subProduct.human_name)
           : "";
 
       for (const download of matchingDownloads) {
+        const sizeFilteredStructs = download.download_struct.filter(
+          (s) => s.url?.web && filters.matchesSize(s.file_size),
+        );
+        if (sizeFilteredStructs.length === 0) continue;
         const selectedStructs = config.selectStructs(
-          download.download_struct,
+          sizeFilteredStructs,
           options.dedup,
         );
         if (selectedStructs.length === 0) continue;
@@ -974,8 +986,18 @@ function filterMediaByPriority(
         );
         if (items.length === 0) continue;
 
+        if (!bundleHasMatch) {
+          bundleHasMatch = true;
+          matchingBundleCount++;
+        }
+
         const { rank, score } = config.rankAndScore(keptStructs);
-        const machineKey = subProduct.machine_name.toLowerCase();
+        const machineKey = (
+          subProduct.machine_name ||
+          subProduct.entitlement_id ||
+          subProduct.human_name ||
+          ""
+        ).toLowerCase();
         const existing = options.dedup
           ? byMachineName.get(machineKey)
           : undefined;
@@ -984,13 +1006,17 @@ function filterMediaByPriority(
             existing.gameKey === bundle.gamekey &&
             rank === existing.rank,
         );
+        const maxMs = maxDate.getTime();
+        const existingMs = existing?.date.getTime() ?? NaN;
+        const datesEqual = maxMs === existingMs ||
+          (isNaN(maxMs) && isNaN(existingMs));
+        const isNewerDate = !isNaN(maxMs) &&
+          (isNaN(existingMs) || maxMs > existingMs);
         const shouldUse = !existing ||
           sameBundleSameRank ||
           rank < existing.rank ||
-          (rank === existing.rank && maxDate > existing.date) ||
-          (rank === existing.rank &&
-            maxDate.getTime() === existing.date.getTime() &&
-            score > existing.score);
+          (rank === existing.rank && isNewerDate) ||
+          (rank === existing.rank && datesEqual && score > existing.score);
 
         if (!shouldUse) continue;
 
@@ -1078,9 +1104,15 @@ export function filterAudio(
       selectAudioStructs(structs, audioPrefs, dedup),
     rankAndScore: (selectedStructs) => {
       let rank = Infinity;
+      const untaggedFallbackRank = (() => {
+        const mp3Idx = audioPrefs.indexOf("mp3");
+        if (mp3Idx !== -1) return mp3Idx;
+        const zipIdx = audioPrefs.indexOf("zip");
+        return zipIdx !== -1 ? zipIdx : Infinity;
+      })();
       for (const s of selectedStructs) {
         const det = detectAudioFormat(s.name, s.url?.web);
-        const idx = det ? audioPrefs.indexOf(det) : -1;
+        const idx = det ? audioPrefs.indexOf(det) : untaggedFallbackRank;
         if (idx !== -1 && idx < rank) rank = idx;
       }
       return { rank, score: 0 };

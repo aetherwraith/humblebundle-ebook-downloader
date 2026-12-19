@@ -355,3 +355,59 @@ Deno.test("filterTroves - disambiguates multi-platform humanFileNames", () => {
     ],
   );
 });
+
+Deno.test("filterTroves - disambiguates same-platform variants sharing identical download.name under --human-file-names", () => {
+  const troves: Trove[] = [
+    {
+      machine_name: "dup_name_game",
+      "human-name": "Dup Name Game",
+      "date-added": 1700000000,
+      downloads: {
+        windows: {
+          uploaded_at: 1700000000,
+          name: "ZIP",
+          url: { web: "part1.zip" },
+          timestamp: 1700000000,
+          machine_name: "dup_win_1",
+          file_size: 100,
+          small: 0,
+          size: "100B",
+        },
+        windows_1: {
+          uploaded_at: 1700000000,
+          name: "ZIP",
+          url: { web: "part2.zip" },
+          timestamp: 1700000000,
+          machine_name: "dup_win_2",
+          file_size: 100,
+          small: 0,
+          size: "100B",
+        },
+      },
+    } as unknown as Trove,
+  ];
+  const progress = { log: () => {} } as unknown as MultiBarWrapper;
+  const totals: Totals = {
+    bundles: 0,
+    checksums: 0,
+    checksumsLoaded: 0,
+    hashErrors: 0,
+    preFilteredDownloads: 0,
+    filteredDownloads: 0,
+    removedFiles: 0,
+    removedChecksums: 0,
+    downloads: 0,
+    doneDownloads: 0,
+  };
+  const res = filterTroves(
+    troves,
+    {
+      downloadFolder: "/tmp",
+      platform: ["windows"],
+      humanFileNames: true,
+    } as Options,
+    totals,
+    progress,
+  );
+  assertEquals(res.length, 2);
+});

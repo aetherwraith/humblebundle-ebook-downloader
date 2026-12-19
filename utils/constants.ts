@@ -46,12 +46,31 @@ export const SUPPORTED_VIDEO_QUALITIES = [
   "hd",
   "sd",
 ];
+export const SUPPORTED_WEBHOOK_FORMATS = [
+  "generic",
+  "discord",
+  "slack",
+  "ntfy",
+  "gotify",
+] as const;
+
 export const optionsFileName = "options.json";
 export const cacheFileName = "checksums.json";
 export const logFileName = "humblebundle.log";
 
 export const version = packageInfo.version;
 export const userAgent = `HumbleBundle-Ebook-Downloader/${version}`;
+
+/**
+ * Typed authentication/session error so top-level error handling exits with
+ * `EXIT_CODES.AUTH_ERROR` without brittle message regex heuristics.
+ */
+export class AuthError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AuthError";
+  }
+}
 
 /**
  * Valid CLI command identifiers.
@@ -68,6 +87,7 @@ export const COMMANDS = {
   cleanupTrove: "cleanuptrove",
   cleanupVideos: "cleanupvideos",
   completions: "completions",
+  doctor: "doctor",
   ebooks: "ebooks",
   export: "export",
   list: "list",
@@ -84,6 +104,8 @@ export const EXIT_CODES = {
   PARTIAL_FAILURE: 1,
   AUTH_ERROR: 2,
   CLI_ERROR: 3,
+  SIGINT: 130,
+  SIGTERM: 143,
 } as const;
 
 export interface CommandSchemaEntry {
@@ -114,6 +136,8 @@ export const COMMAND_ALIASES: Record<string, string> = {
   courses: COMMANDS.videos,
   vault: COMMANDS.trove,
   completion: COMMANDS.completions,
+  diag: COMMANDS.doctor,
+  diagnose: COMMANDS.doctor,
   "cleanup-audio": COMMANDS.cleanupAudio,
   "cleanup-ebooks": COMMANDS.cleanupEbooks,
   "cleanup-trash": COMMANDS.cleanupTrash,
@@ -189,11 +213,21 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
   },
   [COMMANDS.export]: {
     description:
-      "Export searchable catalog.json and catalog.csv of your library",
+      "Export searchable catalog.json, catalog.csv, and optional OPDS 1.2 feed (--opds)",
     readOnly: true,
     skipChecksumSave: true,
+    skipChecksumLoad: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
+  },
+  [COMMANDS.doctor]: {
+    description:
+      "Run local health checks on config, cookies, folder permissions, caches, and free disk space",
+    readOnly: true,
+    skipChecksumSave: true,
+    skipChecksumLoad: true,
+    printsJsonDirectly: true,
+    allowWithoutTokenAlways: true,
   },
   [COMMANDS.checksums]: {
     description:
@@ -269,6 +303,7 @@ export interface OptionSchemaEntry {
 
 /**
  * Single source of truth for all CLI options, defaults, aliases, env vars, and descriptions.
+ * Kebab-case aliases for camelCase keys are derived automatically below.
  */
 export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   dedup: {
@@ -279,19 +314,17 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   bundleFolders: {
     type: "boolean",
     default: true,
-    alias: ["b", "bundle-folders"],
+    alias: "b",
     description: "Arrange downloads in bundle folders",
   },
   productFolders: {
     type: "boolean",
     default: true,
-    alias: "product-folders",
     description: "Individual product folders",
   },
   humanFileNames: {
     type: "boolean",
     default: false,
-    alias: "human-file-names",
     description: "Use human readable file names",
   },
   update: {
@@ -305,7 +338,6 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   forceUpdate: {
     type: "boolean",
     default: false,
-    alias: "force-update",
     noSave: true,
     description:
       "Discard local bundles.json cache and re-fetch all bundle details from the API",
@@ -313,7 +345,7 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   dryRun: {
     type: "boolean",
     default: false,
-    alias: ["n", "dry-run"],
+    alias: "n",
     noSave: true,
     description:
       "Preview downloads and cleanups without modifying files on disk",
@@ -329,7 +361,6 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   showConfig: {
     type: "boolean",
     default: false,
-    alias: "show-config",
     noSave: true,
     description:
       "Print the effective merged configuration (with authToken redacted) and exit",
@@ -351,17 +382,16 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   backupReplaced: {
     type: "boolean",
     default: false,
-    alias: "backup-replaced",
     noSave: true,
     description:
       "Move files removed during cleanup into <downloadFolder>/.trash/ instead of deleting them",
   },
   trashMaxAge: {
     type: "number",
-    alias: "trash-max-age",
+    default: 30,
     noSave: true,
     description:
-      "Maximum age in days for files in <downloadFolder>/.trash/ when running cleanuptrash",
+      "Maximum age in days for files in <downloadFolder>/.trash/ when running cleanuptrash (default 30; 0 purges all)",
   },
   prune: {
     type: "boolean",
@@ -393,7 +423,6 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   externalLinks: {
     type: "boolean",
     default: false,
-    alias: "external-links",
     noSave: true,
     description:
       "Write .url / .desktop bookmark sidecars for external-link-only items",
@@ -410,12 +439,11 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     default: false,
     noSave: true,
     description:
-      "Automatically extract .zip and .tar.gz archives into a subfolder after download",
+      "Automatically extract .zip and .tar.* archives into a subfolder after download",
   },
   extractClean: {
     type: "boolean",
     default: false,
-    alias: "extract-clean",
     noSave: true,
     description:
       "Delete archive files after successful extraction (implies --extract)",
@@ -429,7 +457,6 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   preserveMtime: {
     type: "boolean",
     default: false,
-    alias: "preserve-mtime",
     noSave: true,
     description:
       "Set downloaded file modification timestamps to their Humble Bundle publication/upload date",
@@ -437,7 +464,6 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   linkDuplicates: {
     type: "boolean",
     default: false,
-    alias: "link-duplicates",
     noSave: true,
     description:
       "Hardlink (or copy) already-downloaded identical files instead of re-downloading when --no-dedup is used",
@@ -452,7 +478,6 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   strictChecksums: {
     type: "boolean",
     default: false,
-    alias: "strict-checksums",
     noSave: true,
     description:
       "Fail and quarantine downloads whose SHA-1/MD5 does not match Humble Bundle API metadata",
@@ -463,9 +488,16 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     description:
       "POST run summary JSON to this URL when a sync/repair run completes",
   },
+  webhookFormat: {
+    type: "string",
+    default: "generic",
+    noSave: true,
+    description:
+      "Webhook payload format: generic, discord, slack, ntfy, or gotify (default generic)",
+  },
   rateLimit: {
     type: "string",
-    alias: ["r", "rate-limit"],
+    alias: "r",
     noSave: true,
     description:
       "Maximum total download bandwidth speed across workers (e.g. 5MB, 500KB)",
@@ -473,7 +505,6 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   httpTimeout: {
     type: "number",
     default: 30,
-    alias: "http-timeout",
     noSave: true,
     description:
       "HTTP request timeout in seconds for API metadata calls (0 disables)",
@@ -496,10 +527,22 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   },
   maxBytes: {
     type: "string",
-    alias: "max-bytes",
     noSave: true,
     description:
       "Maximum total bytes to download in a single run (e.g. 500MB, 5GB)",
+  },
+  minFreeSpace: {
+    type: "string",
+    noSave: true,
+    description:
+      "Abort downloads if free disk space falls below this threshold (e.g. 5GB, 500MB)",
+  },
+  opds: {
+    type: "boolean",
+    default: false,
+    noSave: true,
+    description:
+      "Also generate a static OPDS 1.2 XML feed (opds.xml) during export",
   },
   config: {
     type: "string",
@@ -510,14 +553,12 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   checkAuth: {
     type: "boolean",
     default: false,
-    alias: "check-auth",
     noSave: true,
     description:
-      "Verify Humble Bundle session/cookie validity and exit (0=valid, 1=invalid)",
+      "Verify Humble Bundle session/cookie validity and exit (0=valid, 2=invalid)",
   },
   outputTemplate: {
     type: "string",
-    alias: "output-template",
     description:
       "Custom path template using {bundle}, {publisher}, {product}, {title}, {platform}, {format}, {ext}, {year}, {month}, {day}, {date}, {gamekey}, {filename}",
   },
@@ -527,7 +568,7 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     alias: "j",
     noSave: true,
     description:
-      "Output machine-readable JSON to stdout (for stats, list, bundles, unclaimed, verify)",
+      "Output machine-readable JSON to stdout (for stats, list, bundles, unclaimed, verify, doctor, diff)",
   },
   verbose: {
     type: "boolean",
@@ -538,7 +579,6 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   },
   logFile: {
     type: "string",
-    alias: "log-file",
     noSave: true,
     description:
       "Custom file path for detailed logs (defaults to <downloadFolder>/humblebundle.log)",
@@ -546,7 +586,7 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   bundleKey: {
     type: "string[]",
     default: [] as string[],
-    alias: ["k", "bundle-key"],
+    alias: "k",
     noSave: true,
     description:
       "Target specific bundle gamekey(s) or Humble download URL(s) (repeatable)",
@@ -579,19 +619,18 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   },
   maxSize: {
     type: "string",
-    alias: ["m", "max-size"],
+    alias: "m",
     noSave: true,
     description: "Maximum file size to download (e.g. 500MB, 2GB)",
   },
   minSize: {
     type: "string",
-    alias: "min-size",
     noSave: true,
     description: "Minimum file size to download (e.g. 1MB, 50KB)",
   },
   downloadFolder: {
     type: "string",
-    alias: ["d", "download-folder"],
+    alias: "d",
     required: true,
     noSave: true,
     description: "Download folder",
@@ -604,23 +643,24 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   },
   authToken: {
     type: "string",
-    alias: ["t", "auth-token"],
+    alias: "t",
     noSave: true,
-    description: "Authentication cookie from your browser (_simpleauth_sess)",
+    description:
+      "Authentication cookie string or Netscape cookies.txt path (ory_session_* / _simpleauth_sess)",
   },
   format: {
     type: "string[]",
     default: DEFAULT_FORMATS,
     alias: "f",
     description:
-      'Format(s) to download (e.g. "cb?" for any comic archive cbz/cbr, or explicit cbz, cbr, epub, pdf_hd, pdf, mobi). Can be specified multiple times in priority order, e.g. "-f \'cb?\' -f pdf", unless --no-dedup is specified.',
+      'Format(s) to download (e.g. "cb?" for any comic archive cbz/cbr, or explicit cbz, cbr, epub, pdf_hd, pdf, mobi). Can be specified multiple times or comma-separated in priority order, e.g. "-f cb?,pdf", unless --no-dedup is specified.',
   },
   audioFormat: {
     type: "string[]",
     default: DEFAULT_AUDIO_FORMATS,
-    alias: ["a", "audio-format"],
+    alias: "a",
     description:
-      'Audio format(s) to download (flac, alac, wav, aiff, m4b, m4a, aac, ogg, opus, mp3). Can be specified multiple times in priority order, e.g. "-a flac -a mp3", unless --no-dedup is specified.',
+      'Audio format(s) to download (flac, alac, wav, aiff, m4b, m4a, aac, ogg, opus, mp3). Can be specified multiple times or comma-separated in priority order, e.g. "-a flac,mp3", unless --no-dedup is specified.',
   },
   platform: {
     type: "string[]",
@@ -632,7 +672,7 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   videoQuality: {
     type: "string[]",
     default: ["best"],
-    alias: ["q", "video-quality"],
+    alias: "q",
     description:
       'Video quality preference(s) (best, worst, 4k/2160p, 1440p, 1080p, 720p, 480p, 360p, hd, sd). Can be specified multiple times or comma-separated, e.g. "-q 1080p,best".',
   },
@@ -672,7 +712,7 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     type: "string",
     noSave: true,
     description:
-      "Shell command executed after sync/repair completes (supports {folder}, {downloaded}, {failed})",
+      "Shell command executed after sync/repair completes (supports {folder}, {downloaded}, {failed}, {command})",
   },
   retryFailed: {
     type: "boolean",
@@ -684,6 +724,7 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   comicInfo: {
     type: "boolean",
     default: false,
+    noSave: true,
     description:
       "Generate ComicInfo.xml metadata sidecars alongside .cbz/.cbr comic downloads (for Komga, Kavita, Mylar)",
   },
