@@ -53,6 +53,16 @@ export const SUPPORTED_WEBHOOK_FORMATS = [
   "ntfy",
   "gotify",
 ] as const;
+export const SUPPORTED_BUNDLE_FIELDS = [
+  "key",
+  "name",
+  "date",
+  "size",
+  "downloaded",
+  "total",
+  "claimed",
+  "legacy",
+] as const;
 
 export const optionsFileName = "options.json";
 export const cacheFileName = "checksums.json";
@@ -80,6 +90,7 @@ export const COMMANDS = {
   audio: "audio",
   bundles: "bundles",
   checksums: "checksums",
+  choices: "choices",
   cleanup: "cleanup",
   cleanupAudio: "cleanupaudio",
   cleanupEbooks: "cleanupebooks",
@@ -87,11 +98,13 @@ export const COMMANDS = {
   cleanupTrove: "cleanuptrove",
   cleanupVideos: "cleanupvideos",
   completions: "completions",
+  details: "details",
   doctor: "doctor",
   ebooks: "ebooks",
   export: "export",
   list: "list",
   repair: "repair",
+  search: "search",
   stats: "stats",
   trove: "trove",
   unclaimed: "unclaimed",
@@ -136,6 +149,12 @@ export const COMMAND_ALIASES: Record<string, string> = {
   courses: COMMANDS.videos,
   vault: COMMANDS.trove,
   completion: COMMANDS.completions,
+  choice: COMMANDS.choices,
+  "list-choices": COMMANDS.choices,
+  listchoices: COMMANDS.choices,
+  detail: COMMANDS.details,
+  info: COMMANDS.details,
+  find: COMMANDS.search,
   diag: COMMANDS.doctor,
   diagnose: COMMANDS.doctor,
   "cleanup-audio": COMMANDS.cleanupAudio,
@@ -183,6 +202,33 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     printsJsonDirectly: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
+  },
+  [COMMANDS.details]: {
+    description:
+      "Inspect a bundle's numbered items, formats, sizes, download status, and keys",
+    readOnly: true,
+    skipChecksumSave: true,
+    printsJsonDirectly: true,
+    offlineCacheable: true,
+    allowWithoutTokenWithCache: true,
+  },
+  [COMMANDS.search]: {
+    description:
+      "Search across all purchased bundles, downloadable items, and game keys",
+    readOnly: true,
+    skipChecksumSave: true,
+    skipChecksumLoad: true,
+    printsJsonDirectly: true,
+    offlineCacheable: true,
+    allowWithoutTokenWithCache: true,
+  },
+  [COMMANDS.choices]: {
+    description:
+      "List Humble Choice titles for the current month or a specified month slug",
+    readOnly: true,
+    skipChecksumSave: true,
+    skipChecksumLoad: true,
+    printsJsonDirectly: true,
   },
   [COMMANDS.unclaimed]: {
     description:
@@ -727,6 +773,21 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     noSave: true,
     description:
       "Generate ComicInfo.xml metadata sidecars alongside .cbz/.cbr comic downloads (for Komga, Kavita, Mylar)",
+  },
+  field: {
+    type: "string[]",
+    default: [] as string[],
+    noSave: true,
+    description:
+      "Select specific output columns for `bundles` as CSV/lines or projected JSON (key, name, date, size, downloaded, total, claimed, legacy)",
+  },
+  items: {
+    type: "string[]",
+    default: [] as string[],
+    alias: "i",
+    noSave: true,
+    description:
+      "Select specific 1-based item indices or ranges to download (e.g. -i 1,3,5-10; matches `details` numbering when used with -k)",
   },
 };
 

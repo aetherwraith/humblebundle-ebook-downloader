@@ -4,7 +4,9 @@ import {
   convertLibraryItemToBundle,
   convertVaultItemsToTroves,
   encodeRfc3986Path,
+  extractInlineSignedUrls,
   fetchBundleDetails,
+  fetchHumbleChoices,
   getRequestHeaders,
   isMigratedPlatformKey,
   mergeUnmigratedLegacyBundles,
@@ -383,4 +385,137 @@ Deno.test("buildWebhookRequest - formats discord/slack/ntfy/gotify payloads and 
 
   const gotify = buildWebhookRequest("ebooks", totals, "gotify");
   assertEquals(JSON.parse(gotify.body).priority, 4);
+});
+
+Deno.test("extractInlineSignedUrls & convertLibraryItemToBundle - warms signed URL cache to skip server action", async () => {
+  const entId = "ent-inline-signed-test-123";
+  const signedCdnUrl =
+    "https://dl.humble.com/rust_book.epub?gamekey=gk&ttl=9999&t=signed";
+  const bundle = convertLibraryItemToBundle("gk-inline-1", {
+    id: "gk-inline-1",
+    title: "Rust Inline Bundle",
+    entitlements: {
+      downloads: [
+        {
+          id: entId,
+          title: "Rust Book",
+          signedUrls: {
+            subproductMachineName: "rust_book",
+            signedUrls: {
+              rust_book: {
+                rust_book_ebook: {
+                  "rust_book.epub": signedCdnUrl,
+                },
+              },
+            },
+          },
+          downloads: [
+            {
+              key: "rust_book_ebook",
+              platform: "ebook",
+              downloadStruct: [
+                {
+                  name: "EPUB",
+                  fileSize: 4096,
+                  url: { web: "rust_book.epub" },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  });
+
+  assertEquals(bundle.subproducts.length, 1);
+  assertEquals(extractInlineSignedUrls({}), undefined);
+
+  const download: DownloadInfo = {
+    date: new Date(),
+    bundle: bundle.product.human_name,
+    gameKey: "gk-inline-1",
+    name: "Rust Book",
+    entitlementId: entId,
+    downloadKey: "rust_book_ebook",
+    fileName: "rust_book.epub",
+    webFilename: "rust_book.epub",
+    downloadPath: "/tmp",
+    filePath: "/tmp/rust_book.epub",
+    url: new URL("https://www.humblebundle.com/rust_book.epub"),
+    machineName: "rust_book",
+    structName: "EPUB",
+  };
+  const options: Options = {
+    authToken: "ory_session_test=abc",
+    downloadFolder: "/tmp",
+    dedup: true,
+    bundleFolders: true,
+    productFolders: true,
+    humanFileNames: false,
+    parallel: 5,
+    format: ["epub"],
+    platform: ["ebook"],
+    videoQuality: ["best"],
+  };
+
+  const origFetch = globalThis.fetch;
+  let fetchCalled = false;
+  globalThis.fetch = () => {
+    fetchCalled = true;
+    return Promise.resolve(new Response("unexpected", { status: 500 }));
+  };
+  try {
+    const resolved = await refreshDownloadUrl(download, options);
+    assertEquals(resolved.toString(), signedCdnUrl);
+    assertEquals(fetchCalled, false);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+Deno.test("fetchHumbleChoices - parses subscriptionProducts from RSC payload", async () => {
+  const ac = new AbortController();
+  const server = Deno.serve({ port: 0, signal: ac.signal }, (req) => {
+    const u = new URL(req.url);
+    if (u.pathname === "/membership/december-2026") {
+      const rsc =
+        `1:{"subscriptionProducts":[{"title":"Game Alpha","publisher":"Indie Co","deliveryMethods":["steam"]},{"title":"Game Beta"}]}\n`;
+      return new Response(rsc, {
+        status: 200,
+        headers: { "Content-Type": "text/x-component" },
+      });
+    }
+    return new Response("Unauthorized", { status: 401 });
+  });
+
+  const baseUrl = `http://127.0.0.1:${server.addr.port}`;
+  const options: Options = {
+    authToken: "ory_session_abc=val",
+    downloadFolder: "/tmp",
+    dedup: true,
+    bundleFolders: true,
+    productFolders: true,
+    humanFileNames: false,
+    parallel: 5,
+    format: [],
+    platform: [],
+    videoQuality: ["best"],
+  };
+
+  try {
+    const res = await fetchHumbleChoices(options, "december-2026", baseUrl);
+    assertEquals(res.period, "december-2026");
+    assertEquals(res.products.length, 2);
+    assertEquals(res.products[0].title, "Game Alpha");
+    assertEquals(res.products[0].publisher, "Indie Co");
+    assertEquals(res.products[1].title, "Game Beta");
+
+    await assertRejects(
+      () => fetchHumbleChoices(options, "missing", baseUrl),
+      Error,
+    );
+  } finally {
+    ac.abort();
+    await server.finished;
+  }
 });

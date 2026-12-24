@@ -29,6 +29,7 @@ import {
   compileItemFilters,
   CookieExpiryInfo,
   isMigratedPlatformKey,
+  normalizeBundleKey,
   parseSize,
   replaceFileExtension,
   safeDecodeURIComponent,
@@ -40,7 +41,7 @@ import {
   progressLog,
   writeRawStdout,
 } from "./progressWrapper.ts";
-import { fetchWithRetry } from "./web.ts";
+import { fetchWithRetry, HumbleChoiceMonth } from "./web.ts";
 import {
   listZipEntries,
   readFileRange,
@@ -1689,9 +1690,43 @@ export function isUnmigratedLegacyBundle(bundle: Bundle): boolean {
   return Boolean(bundle.gamekey) && !isMigratedPlatformKey(bundle.gamekey);
 }
 
+function extractUnredeemedKeyNames(bundle: Bundle): string[] {
+  const rawTpkds = bundle.product.empty_tpkds as unknown;
+  const keyLabels: string[] = [];
+  if (Array.isArray(rawTpkds)) {
+    for (const entry of rawTpkds) {
+      if (entry && typeof entry === "object") {
+        const rec = entry as Record<string, unknown>;
+        if (!rec.redeemed_key_val) {
+          keyLabels.push(
+            String(rec.human_name ?? rec.machine_name ?? "Unredeemed Key"),
+          );
+        }
+      }
+    }
+  } else if (rawTpkds && typeof rawTpkds === "object") {
+    for (const [k, v] of Object.entries(rawTpkds as Record<string, unknown>)) {
+      if (Array.isArray(v) && v.length > 0) {
+        keyLabels.push(`${k} (${v.length})`);
+      } else if (v && typeof v === "object") {
+        keyLabels.push(k);
+      }
+    }
+  }
+  return keyLabels;
+}
+
+function escapeCsvCell(value: string): string {
+  if (/[",\r\n]/.test(value)) {
+    return `"${value.replaceAll('"', '""')}"`;
+  }
+  return value;
+}
+
 /**
  * Prints a chronological list of all purchased bundles with their gamekey,
  * purchase date, matched item count, total size, and local download status (`bundles` command).
+ * Supports `--field <cols>` for scriptable CSV/line output or projected JSON.
  */
 export async function printBundlesList(
   bundles: Bundle[],
@@ -1743,6 +1778,9 @@ export async function printBundlesList(
       bytes: 0,
     };
     const createdDate = new Date(b.created);
+    const unredeemedKeys = extractUnredeemedKeyNames(b);
+    const claimed = (b.choices_remaining ?? 0) === 0 &&
+      unredeemedKeys.length === 0;
     return {
       date: isNaN(createdDate.getTime())
         ? ""
@@ -1753,9 +1791,68 @@ export async function printBundlesList(
       total: stats.total,
       bytes: stats.bytes,
       choicesRemaining: b.choices_remaining ?? 0,
+      claimed,
       unmigratedLegacy: isUnmigratedLegacyBundle(b),
     };
   });
+
+  const selectedFields = options?.field?.filter(Boolean) ?? [];
+  if (selectedFields.length > 0) {
+    const mapField = (
+      row: (typeof rows)[number],
+      field: string,
+    ): string | number | boolean => {
+      switch (field) {
+        case "key":
+          return row.gameKey;
+        case "name":
+          return row.name;
+        case "date":
+          return row.date;
+        case "size":
+          return row.bytes;
+        case "downloaded":
+          return row.downloaded;
+        case "total":
+          return row.total;
+        case "claimed":
+          return row.claimed;
+        case "legacy":
+          return row.unmigratedLegacy;
+        default:
+          return "";
+      }
+    };
+
+    if (jsonOutput) {
+      const projected = rows.map((row) =>
+        Object.fromEntries(selectedFields.map((f) => [f, mapField(row, f)]))
+      );
+      console.log(JSON.stringify(projected, null, 2));
+      return;
+    }
+
+    for (const row of rows) {
+      if (selectedFields.length === 1) {
+        const val = mapField(row, selectedFields[0]);
+        console.log(
+          selectedFields[0] === "claimed" || selectedFields[0] === "legacy"
+            ? (val ? "yes" : "no")
+            : String(val),
+        );
+      } else {
+        const cells = selectedFields.map((f) => {
+          const val = mapField(row, f);
+          const str = f === "claimed" || f === "legacy"
+            ? (val ? "yes" : "no")
+            : String(val);
+          return escapeCsvCell(str);
+        });
+        console.log(cells.join(","));
+      }
+    }
+    return;
+  }
 
   if (jsonOutput) {
     console.log(JSON.stringify(rows, null, 2));
@@ -1781,6 +1878,381 @@ export async function printBundlesList(
     );
   }
   console.log("");
+}
+
+export interface BundleDetailItem {
+  index: number;
+  name: string;
+  machineName: string;
+  publisher?: string;
+  platforms: string[];
+  formats: string[];
+  totalBytes: number;
+  downloadedFiles: number;
+  matchedFiles: number;
+}
+
+export interface BundleDetailsReport {
+  date: string;
+  gameKey: string;
+  name: string;
+  totalBytes: number;
+  unmigratedLegacy: boolean;
+  items: BundleDetailItem[];
+  unredeemedKeys: string[];
+}
+
+/**
+ * Inspects a single bundle (matched by positional gamekey/URL, `-k`, or unique title/prefix match)
+ * and prints numbered items (`#1..#N`) matching `-i/--items` selection.
+ */
+export async function printBundleDetails(
+  bundles: Bundle[],
+  filteredBundles: DownloadInfo[],
+  jsonOutput = false,
+  options?: Partial<Options>,
+  positionalTarget?: string,
+): Promise<boolean> {
+  const rawTarget = positionalTarget?.trim() ||
+    options?.bundleKey?.[0]?.trim() ||
+    "";
+  if (!rawTarget) {
+    const msg =
+      "Please specify a bundle key, URL, or title (e.g. `details <gamekey>` or `-k <gamekey>`).";
+    if (jsonOutput) {
+      console.log(JSON.stringify({ error: msg }, null, 2));
+    } else {
+      console.error(red(`Error: ${msg}`));
+    }
+    return false;
+  }
+
+  const normalizedKey = normalizeBundleKey(rawTarget).toLowerCase();
+  const lowerTarget = rawTarget.toLowerCase();
+
+  let matched = bundles.filter((b) =>
+    b.gamekey.toLowerCase() === normalizedKey ||
+    b.gamekey.toLowerCase() === lowerTarget
+  );
+  if (matched.length === 0) {
+    matched = bundles.filter((b) =>
+      b.gamekey.toLowerCase().startsWith(normalizedKey) ||
+      b.product.human_name.toLowerCase().includes(lowerTarget)
+    );
+  }
+
+  if (matched.length === 0) {
+    const msg = `No bundle found matching "${rawTarget}".`;
+    if (jsonOutput) {
+      console.log(JSON.stringify({ error: msg }, null, 2));
+    } else {
+      console.error(red(`Error: ${msg}`));
+    }
+    return false;
+  }
+
+  const foundItems = await checkItemsExistOnDisk(filteredBundles);
+  const statusBySub = new Map<
+    string,
+    { matched: number; downloaded: number }
+  >();
+  for (let i = 0; i < filteredBundles.length; i++) {
+    const dl = filteredBundles[i];
+    const key = `${dl.gameKey.toLowerCase()}::${dl.machineName.toLowerCase()}`;
+    const entry = statusBySub.get(key) ?? { matched: 0, downloaded: 0 };
+    entry.matched++;
+    if (foundItems[i]) entry.downloaded++;
+    statusBySub.set(key, entry);
+  }
+
+  const reports: BundleDetailsReport[] = matched.map((bundle) => {
+    const createdDate = new Date(bundle.created);
+    const date = isNaN(createdDate.getTime())
+      ? ""
+      : createdDate.toISOString().split("T")[0];
+    let bundleTotalBytes = 0;
+
+    const items: BundleDetailItem[] = (bundle.subproducts ?? []).map(
+      (sp, idx) => {
+        const platforms = new Set<string>();
+        const formats = new Set<string>();
+        let itemBytes = 0;
+        for (const dl of sp.downloads ?? []) {
+          platforms.add(dl.platform);
+          for (const st of dl.download_struct ?? []) {
+            if (st.name) formats.add(st.name);
+            itemBytes += st.file_size ?? 0;
+          }
+        }
+        bundleTotalBytes += itemBytes;
+        const stKey =
+          `${bundle.gamekey.toLowerCase()}::${sp.machine_name.toLowerCase()}`;
+        const local = statusBySub.get(stKey) ?? { matched: 0, downloaded: 0 };
+        return {
+          index: idx + 1,
+          name: sp.human_name,
+          machineName: sp.machine_name,
+          ...(sp.payee?.human_name ? { publisher: sp.payee.human_name } : {}),
+          platforms: [...platforms],
+          formats: [...formats],
+          totalBytes: itemBytes,
+          downloadedFiles: local.downloaded,
+          matchedFiles: local.matched,
+        };
+      },
+    );
+
+    return {
+      date,
+      gameKey: bundle.gamekey,
+      name: bundle.product.human_name,
+      totalBytes: bundleTotalBytes,
+      unmigratedLegacy: isUnmigratedLegacyBundle(bundle),
+      items,
+      unredeemedKeys: extractUnredeemedKeyNames(bundle),
+    };
+  });
+
+  if (jsonOutput) {
+    console.log(
+      JSON.stringify(reports.length === 1 ? reports[0] : reports, null, 2),
+    );
+    return true;
+  }
+
+  for (const r of reports) {
+    console.log(`\n${cyan(`=== ${r.name} ===`)}`);
+    console.log(
+      `  Key: ${r.gameKey} | Date: ${r.date || "unknown"} | Total size: ${
+        format(r.totalBytes)
+      }${r.unmigratedLegacy ? ` ${cyan("[Unmigrated Legacy]")}` : ""}`,
+    );
+    if (r.items.length === 0) {
+      console.log("  (No downloadable items)");
+    } else {
+      for (const item of r.items) {
+        const idxStr = `#${item.index}`.padStart(4);
+        const fmtStr = item.formats.length > 0
+          ? item.formats.join(", ")
+          : item.platforms.join(", ") || "none";
+        const dlBadge = item.matchedFiles > 0
+          ? (item.downloadedFiles === item.matchedFiles
+            ? green(`[${item.downloadedFiles}/${item.matchedFiles}]`)
+            : yellow(`[${item.downloadedFiles}/${item.matchedFiles}]`))
+          : "[0/0]";
+        console.log(
+          `  ${idxStr} | ${dlBadge} | ${
+            format(item.totalBytes).padStart(9)
+          } | ${item.name} (${fmtStr})`,
+        );
+      }
+    }
+    if (r.unredeemedKeys.length > 0) {
+      console.log(
+        `  Unredeemed keys (${r.unredeemedKeys.length}): ${
+          r.unredeemedKeys.join(", ")
+        }`,
+      );
+    }
+  }
+  console.log("");
+  return true;
+}
+
+export interface SearchResultEntry {
+  kind: "download" | "key";
+  bundle: string;
+  gameKey: string;
+  date: string;
+  itemIndex?: number;
+  product: string;
+  platforms: string[];
+  formats: string[];
+  bytes: number;
+}
+
+/**
+ * Searches across all purchased bundles, downloadable items, and unredeemed keys (`search` command).
+ */
+export function buildSearchResults(
+  bundles: Bundle[],
+  query: string,
+  options?: Partial<Options>,
+): SearchResultEntry[] {
+  const filters = options
+    ? compileItemFilters({ ...options, filter: undefined })
+    : undefined;
+  const keywords = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const matchesKeywords = (...fields: (string | undefined)[]): boolean => {
+    if (keywords.length === 0) return true;
+    const haystack = fields.filter(Boolean).join(" ").toLowerCase();
+    return keywords.every((kw) => haystack.includes(kw));
+  };
+
+  const results: SearchResultEntry[] = [];
+  for (const b of bundles) {
+    if (filters && !filters.matchesBundleKey(b.gamekey ?? "")) continue;
+    const createdDate = new Date(b.created);
+    if (filters && !filters.matchesDate(createdDate)) continue;
+    const date = isNaN(createdDate.getTime())
+      ? ""
+      : createdDate.toISOString().split("T")[0];
+
+    for (let idx = 0; idx < (b.subproducts ?? []).length; idx++) {
+      const sp = b.subproducts[idx];
+      const platforms = new Set<string>();
+      const formats = new Set<string>();
+      const filenames: string[] = [];
+      let bytes = 0;
+      for (const dl of sp.downloads ?? []) {
+        platforms.add(dl.platform);
+        for (const st of dl.download_struct ?? []) {
+          if (st.name) formats.add(st.name);
+          if (st.url?.web) filenames.push(st.url.web);
+          bytes += st.file_size ?? 0;
+        }
+      }
+      if (
+        filters &&
+        !filters.matchesText(
+          b.product.human_name,
+          sp.human_name,
+          sp.machine_name,
+        )
+      ) {
+        continue;
+      }
+      if (
+        matchesKeywords(
+          b.product.human_name,
+          sp.human_name,
+          sp.machine_name,
+          sp.payee?.human_name,
+          ...filenames,
+        )
+      ) {
+        results.push({
+          kind: "download",
+          bundle: b.product.human_name,
+          gameKey: b.gamekey,
+          date,
+          itemIndex: idx + 1,
+          product: sp.human_name,
+          platforms: [...platforms],
+          formats: [...formats],
+          bytes,
+        });
+      }
+    }
+
+    for (const keyTitle of extractUnredeemedKeyNames(b)) {
+      if (
+        filters &&
+        !filters.matchesText(b.product.human_name, keyTitle)
+      ) {
+        continue;
+      }
+      if (matchesKeywords(b.product.human_name, keyTitle)) {
+        results.push({
+          kind: "key",
+          bundle: b.product.human_name,
+          gameKey: b.gamekey,
+          date,
+          product: keyTitle,
+          platforms: ["key"],
+          formats: [],
+          bytes: 0,
+        });
+      }
+    }
+  }
+  return results;
+}
+
+/**
+ * Prints `search` command results as formatted rows or JSON.
+ */
+export function printSearchResults(
+  bundles: Bundle[],
+  query: string,
+  jsonOutput = false,
+  options?: Partial<Options>,
+): void {
+  const results = buildSearchResults(bundles, query, options);
+  if (jsonOutput) {
+    console.log(JSON.stringify(results, null, 2));
+    return;
+  }
+
+  console.log(
+    `\n${
+      cyan(
+        `=== Search Results${
+          query ? ` for "${query}"` : ""
+        } (${results.length}) ===`,
+      )
+    }`,
+  );
+  if (results.length === 0) {
+    console.log("  No matching products or keys found.\n");
+    return;
+  }
+  for (const r of results) {
+    const tag = r.kind === "key"
+      ? yellow("[KEY]")
+      : green(`#${r.itemIndex ?? 0}`);
+    const detail = r.kind === "key"
+      ? "unredeemed key"
+      : `${r.formats.join(", ") || r.platforms.join(", ")} | ${
+        format(r.bytes)
+      }`;
+    console.log(
+      `  ${
+        tag.padEnd(6)
+      } | ${r.product} (${detail}) — ${r.bundle} [${r.gameKey}]`,
+    );
+  }
+  console.log("");
+}
+
+/**
+ * Prints Humble Choice monthly titles (`choices` command).
+ */
+export function printHumbleChoices(
+  choice: HumbleChoiceMonth,
+  jsonOutput = false,
+): void {
+  if (jsonOutput) {
+    console.log(JSON.stringify(choice, null, 2));
+    return;
+  }
+
+  console.log(
+    `\n${
+      cyan(
+        `=== Humble Choice (${choice.period}) — ${choice.products.length} title(s) ===`,
+      )
+    }`,
+  );
+  if (choice.products.length === 0) {
+    console.log("  No titles found for this period.");
+  } else {
+    for (let i = 0; i < choice.products.length; i++) {
+      const p = choice.products[i];
+      const meta = [
+        p.publisher,
+        p.deliveryMethods?.length ? p.deliveryMethods.join(", ") : undefined,
+      ]
+        .filter(Boolean)
+        .join(" | ");
+      console.log(
+        `  ${String(i + 1).padStart(2)}. ${p.title}${meta ? ` (${meta})` : ""}`,
+      );
+    }
+  }
+  console.log(
+    `\n  Keys and reveal state: https://www.humblebundle.com/home/keys\n`,
+  );
 }
 
 export interface UnclaimedReport {

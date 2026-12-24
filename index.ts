@@ -35,9 +35,12 @@ import {
   deleteEmptyFolders,
   exportCatalog,
   generateAudioPlaylists,
+  printBundleDetails,
   printBundlesList,
+  printHumbleChoices,
   printLibraryStats,
   printRunSummary,
+  printSearchResults,
   printUnclaimedReport,
   pruneTrash,
   runDoctorDiagnostics,
@@ -53,7 +56,7 @@ import {
   writeJsonFile,
   writeJsonFileSync,
 } from "./utils/fsStore.ts";
-import { compileItemFilters } from "./utils/generic.ts";
+import { compileItemFilters, parseItemIndexRanges } from "./utils/generic.ts";
 import {
   checkOptions,
   generateShellCompletion,
@@ -69,6 +72,7 @@ import {
 
 import {
   checkAuthStatus,
+  fetchHumbleChoices,
   getAllBundles,
   getAllTroves,
   sendCompletionWebhook,
@@ -167,6 +171,13 @@ async function main(): Promise<void> {
     Deno.exit(report.healthy ? EXIT_CODES.OK : EXIT_CODES.PARTIAL_FAILURE);
   }
 
+  if (command === COMMANDS.choices) {
+    const period = options._?.[1]?.toString() || "home";
+    const choice = await fetchHumbleChoices(options, period);
+    printHumbleChoices(choice, Boolean(options.json));
+    Deno.exit(EXIT_CODES.OK);
+  }
+
   if (options.checkAuth) {
     const status = options.authToken
       ? await checkAuthStatus(options)
@@ -244,6 +255,9 @@ async function main(): Promise<void> {
     failedDownloads: [],
   };
 
+  const isMachineReadableFieldOutput = command === COMMANDS.bundles &&
+    Boolean(options.field?.length);
+
   // Setup progress bar and file logger
   const resolvedLogFile = options.logFile
     ? resolve(options.logFile)
@@ -252,7 +266,7 @@ async function main(): Promise<void> {
   const progress = new MultiBarWrapper({
     verbose: Boolean(options.verbose),
     logFilePath: resolvedLogFile,
-    quietTerminal: Boolean(options.json),
+    quietTerminal: Boolean(options.json || isMachineReadableFieldOutput),
   });
   activeProgress = progress;
 
@@ -513,12 +527,22 @@ async function main(): Promise<void> {
           : undefined;
         previousBundlesForDiff = Array.isArray(rawPrevDiff) ? rawPrevDiff : [];
         allBundles = await getAllBundles(options, totals, queues, progress);
-        if (command !== COMMANDS.unclaimed) {
+        const parsedItemIndices = parseItemIndexRanges(options.items).indices;
+        const hasBundleKeyScope = Boolean(options.bundleKey?.length);
+        const bundlesForFilter = parsedItemIndices && hasBundleKeyScope
+          ? allBundles.map((b) => ({
+            ...b,
+            subproducts: b.subproducts.filter((_, idx) =>
+              parsedItemIndices.has(idx + 1)
+            ),
+          }))
+          : allBundles;
+        if (command !== COMMANDS.unclaimed && command !== COMMANDS.search) {
           if (
             command === COMMANDS.ebooks || command === COMMANDS.cleanupEbooks
           ) {
             filteredBundles = filterEbooks(
-              allBundles,
+              bundlesForFilter,
               options,
               totals,
               progress,
@@ -528,7 +552,7 @@ async function main(): Promise<void> {
             command === COMMANDS.cleanupAudio
           ) {
             filteredBundles = filterAudio(
-              allBundles,
+              bundlesForFilter,
               options,
               totals,
               progress,
@@ -538,19 +562,38 @@ async function main(): Promise<void> {
             command === COMMANDS.cleanupVideos
           ) {
             filteredBundles = filterVideos(
-              allBundles,
+              bundlesForFilter,
               options,
               totals,
               progress,
             );
           } else {
             filteredBundles = filterBundles(
-              allBundles,
+              bundlesForFilter,
               options,
               totals,
               progress,
             );
           }
+        }
+        if (parsedItemIndices && !hasBundleKeyScope) {
+          filteredBundles = filteredBundles.filter((_, idx) =>
+            parsedItemIndices.has(idx + 1)
+          );
+          totals.filteredDownloads = filteredBundles.length;
+        }
+      }
+
+      if (
+        (command === COMMANDS.trove || command === COMMANDS.cleanupTrove) &&
+        options.items?.length
+      ) {
+        const parsedItemIndices = parseItemIndexRanges(options.items).indices;
+        if (parsedItemIndices) {
+          filteredBundles = filteredBundles.filter((_, idx) =>
+            parsedItemIndices.has(idx + 1)
+          );
+          totals.filteredDownloads = filteredBundles.length;
         }
       }
 
@@ -640,6 +683,36 @@ async function main(): Promise<void> {
             filteredBundles,
             checksums,
             options.downloadFolder,
+            Boolean(options.json),
+            options,
+          );
+          if (options.json) printedJson = true;
+        }
+      } else if (command === COMMANDS.details) {
+        progress.stop();
+        if (!printedDiffJson) {
+          const target = options._?.[1]?.toString();
+          const ok = await printBundleDetails(
+            allBundles,
+            filteredBundles,
+            Boolean(options.json),
+            options,
+            target,
+          );
+          if (options.json) printedJson = true;
+          if (!ok) {
+            Deno.exitCode = EXIT_CODES.CLI_ERROR;
+          }
+        }
+      } else if (command === COMMANDS.search) {
+        progress.stop();
+        if (!printedDiffJson) {
+          const positionalQuery = options._?.slice(1).map(String).join(" ") ??
+            "";
+          const query = positionalQuery || options.filter || "";
+          printSearchResults(
+            allBundles,
+            query,
             Boolean(options.json),
             options,
           );
@@ -832,7 +905,9 @@ async function main(): Promise<void> {
       );
     }
 
-    if (!options.json || !printedJson) {
+    if (
+      !isMachineReadableFieldOutput && (!options.json || !printedJson)
+    ) {
       printRunSummary(totals, Boolean(options.json));
     }
 
