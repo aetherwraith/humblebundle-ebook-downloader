@@ -14,6 +14,7 @@ import {
   DEFAULT_AUDIO_FORMATS,
   DEFAULT_FORMATS,
 } from "../../utils/constants.ts";
+import { parseItemIndexRanges } from "../../utils/generic.ts";
 import { Options } from "../../types/general.ts";
 
 Deno.test("isOptionValueEqual - handles primitives and arrays", () => {
@@ -351,4 +352,47 @@ Deno.test("options - preserves comma in webhookHeader, omits comicInfo from save
   assertEquals(fish.includes("-l no-help"), false);
 
   assertEquals(findClosestCliFlag("-dry-run"), "--dry-run");
+});
+
+Deno.test("parseItemIndexRanges & new commands - validates choices, details, search, and -i ranges", () => {
+  const valid = parseItemIndexRanges(["1,3,5-7", "10"]);
+  assertEquals(valid.error, undefined);
+  assertEquals([...(valid.indices ?? [])], [1, 3, 5, 6, 7, 10]);
+
+  assert(parseItemIndexRanges("0").error !== undefined);
+  assert(parseItemIndexRanges("5-2").error !== undefined);
+  assert(parseItemIndexRanges("abc").error !== undefined);
+
+  // `choices` works without downloadFolder (only needs authToken)
+  const choicesOpts = {
+    _: ["list-choices", "december-2026"],
+    downloadFolder: "",
+    authToken: "ory_session_abc=val",
+  } as unknown as Options;
+  validateInitialOptions(choicesOpts);
+  assertEquals(choicesOpts.command, "choices");
+
+  // `details <key>` and multi-word `search` validate cleanly
+  const detailsOpts = {
+    _: ["info", "gk-123"],
+    downloadFolder: "/tmp/dl",
+    authToken: "tok",
+  } as unknown as Options;
+  validateInitialOptions(detailsOpts);
+  assertEquals(detailsOpts.command, "details");
+
+  const searchOpts = {
+    _: ["find", "programming", "rust"],
+    downloadFolder: "/tmp/dl",
+    authToken: "tok",
+  } as unknown as Options;
+  validateInitialOptions(searchOpts);
+  assertEquals(searchOpts.command, "search");
+
+  const bash = generateShellCompletion("bash");
+  assert(bash.includes("choices"));
+  assert(bash.includes("details"));
+  assert(bash.includes("search"));
+  assert(bash.includes("--field"));
+  assert(bash.includes("--items"));
 });

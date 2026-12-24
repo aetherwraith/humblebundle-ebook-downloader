@@ -196,3 +196,136 @@ Deno.test("CLI integration - doctor --json, export --opds, and --show-config --j
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
 });
+
+Deno.test("CLI integration - bundles --field, details, search, and -i item index ranges", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const bundles = [
+      {
+        gamekey: "11111111-1111-4111-8111-111111111111",
+        created: "2026-06-10T00:00:00Z",
+        choices_remaining: 0,
+        product: {
+          human_name: "Rust Systems, Vol. 1",
+          machine_name: "rust_systems",
+          empty_tpkds: [{ human_name: "Bonus Steam Key" }],
+        },
+        subproducts: [
+          {
+            human_name: "Book Alpha",
+            machine_name: "book_alpha",
+            payee: { human_name: "No Starch", machine_name: "no_starch" },
+            downloads: [
+              {
+                platform: "ebook",
+                machine_name: "book_alpha_ebook",
+                download_struct: [
+                  {
+                    name: "EPUB",
+                    file_size: 1000,
+                    url: { web: "https://example.com/book_alpha.epub" },
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            human_name: "Book Beta",
+            machine_name: "book_beta",
+            payee: { human_name: "No Starch", machine_name: "no_starch" },
+            downloads: [
+              {
+                platform: "ebook",
+                machine_name: "book_beta_ebook",
+                download_struct: [
+                  {
+                    name: "EPUB",
+                    file_size: 2000,
+                    url: { web: "https://example.com/book_beta.epub" },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    await Deno.writeTextFile(
+      join(dir, "bundles.json"),
+      JSON.stringify(bundles),
+    );
+
+    // 1. `bundles --field key` prints bare gamekey with no summary noise
+    const keyRes = await runCli(["bundles", "-d", dir, "--field", "key"]);
+    assertEquals(keyRes.code, 0, keyRes.stderr);
+    assertEquals(
+      keyRes.stdout.trim(),
+      "11111111-1111-4111-8111-111111111111",
+    );
+
+    // 2. `bundles --field key,name,claimed` prints RFC-4180 CSV
+    const csvRes = await runCli([
+      "bundles",
+      "-d",
+      dir,
+      "--field",
+      "key,name,claimed",
+    ]);
+    assertEquals(csvRes.code, 0, csvRes.stderr);
+    assertEquals(
+      csvRes.stdout.trim(),
+      '11111111-1111-4111-8111-111111111111,"Rust Systems, Vol. 1",no',
+    );
+
+    // 3. `details <key> --json` lists numbered items #1 and #2 + unredeemed key
+    const detRes = await runCli([
+      "details",
+      "11111111-1111-4111-8111-111111111111",
+      "-d",
+      dir,
+      "--json",
+    ]);
+    assertEquals(detRes.code, 0, detRes.stderr);
+    const detJson = JSON.parse(detRes.stdout);
+    assertEquals(detJson.items.length, 2);
+    assertEquals(detJson.items[0].index, 1);
+    assertEquals(detJson.items[0].name, "Book Alpha");
+    assertEquals(detJson.items[1].index, 2);
+    assertEquals(detJson.unredeemedKeys, ["Bonus Steam Key"]);
+
+    // 4. `search` matches both downloadable products and unredeemed keys
+    const searchRes = await runCli([
+      "search",
+      "steam",
+      "key",
+      "-d",
+      dir,
+      "--json",
+    ]);
+    assertEquals(searchRes.code, 0, searchRes.stderr);
+    const searchJson = JSON.parse(searchRes.stdout);
+    assertEquals(searchJson.length, 1);
+    assertEquals(searchJson[0].kind, "key");
+    assertEquals(searchJson[0].product, "Bonus Steam Key");
+
+    // 5. `ebooks -k <key> -i 2 --dry-run --json` selects only item #2
+    const itemsRes = await runCli([
+      "ebooks",
+      "-d",
+      dir,
+      "-t",
+      "dummy_token",
+      "-k",
+      "11111111-1111-4111-8111-111111111111",
+      "-i",
+      "2",
+      "--dry-run",
+      "--json",
+    ]);
+    assertEquals(itemsRes.code, 0, itemsRes.stderr);
+    const itemsJson = JSON.parse(itemsRes.stdout);
+    assertEquals(itemsJson.filteredDownloads, 1);
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});

@@ -109,6 +109,8 @@ export interface Options extends Record<string, unknown> {
   minFreeSpace?: string;
   opds?: boolean;
   webhookFormat?: "generic" | "discord" | "slack" | "ntfy" | "gotify";
+  field?: string[];
+  items?: string[];
 }
 
 /**

@@ -801,6 +801,54 @@ export interface CompiledItemFilters {
  * Pre-compiles bundle key, text include/exclude, byte size, and date range filters
  * from CLI `options` for fast reuse across thousands of catalog entries.
  */
+/**
+ * Parses 1-based item index ranges such as `"1,3,5-10"` (or repeated string[] values)
+ * into a `Set<number>` of selected 1-based item positions.
+ */
+export function parseItemIndexRanges(
+  input?: string | string[],
+): { indices?: Set<number>; error?: string } {
+  const parts = (Array.isArray(input) ? input : input ? [input] : [])
+    .flatMap((v) => String(v).split(","))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return {};
+
+  const indices = new Set<number>();
+  for (const part of parts) {
+    const rangeMatch = /^(\d+)\s*-\s*(\d+)$/.exec(part);
+    if (rangeMatch) {
+      const start = Number(rangeMatch[1]);
+      const end = Number(rangeMatch[2]);
+      if (
+        !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+        start < 1 || end < start
+      ) {
+        return {
+          error: `Invalid item range "${part}" (expected e.g. 1,3,5-10)`,
+        };
+      }
+      if (end - start > 10_000) {
+        return { error: `Item range "${part}" is too large (max span 10000)` };
+      }
+      for (let i = start; i <= end; i++) {
+        indices.add(i);
+      }
+    } else if (/^\d+$/.test(part)) {
+      const idx = Number(part);
+      if (!Number.isSafeInteger(idx) || idx < 1) {
+        return { error: `Invalid item index "${part}" (must be >= 1)` };
+      }
+      indices.add(idx);
+    } else {
+      return {
+        error: `Invalid item index/range "${part}" (expected e.g. 1,3,5-10)`,
+      };
+    }
+  }
+  return { indices };
+}
+
 export function compileItemFilters(
   options: Partial<Options>,
 ): CompiledItemFilters {
@@ -811,6 +859,12 @@ export function compileItemFilters(
   const minBytes = parseSize(options.minSize);
   const sinceDate = parseDateOption(options.since, false);
   const beforeDate = parseDateOption(options.before, true);
+  const hasItemRanges = Boolean(
+    options.items &&
+      (Array.isArray(options.items)
+        ? options.items.some((v) => String(v).trim().length > 0)
+        : String(options.items).trim().length > 0),
+  );
 
   const hasSubsetFilter = Boolean(
     bundleKeySet ||
@@ -820,7 +874,8 @@ export function compileItemFilters(
       options.before ||
       options.maxSize ||
       options.minSize ||
-      options.retryFailed,
+      options.retryFailed ||
+      hasItemRanges,
   );
 
   return {

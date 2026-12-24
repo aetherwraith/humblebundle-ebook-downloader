@@ -8,6 +8,7 @@ import {
   parseCookieExpiry,
   parseCookieInput,
   parseDateOption,
+  parseItemIndexRanges,
   parseSize,
 } from "./generic.ts";
 import {
@@ -28,6 +29,7 @@ import {
   OPTION_SCHEMA,
   optionsFileName,
   SUPPORTED_AUDIO_FORMATS,
+  SUPPORTED_BUNDLE_FIELDS,
   SUPPORTED_FORMATS,
   SUPPORTED_VIDEO_QUALITIES,
   SUPPORTED_WEBHOOK_FORMATS,
@@ -650,7 +652,16 @@ export function validateInitialOptions(options: Options): void {
     Boolean(cmdSchema?.allowWithoutTokenAlways) ||
     (hasCachedCatalog && Boolean(cmdSchema?.allowWithoutTokenWithCache));
 
-  if (argsList.length > 1 || !commandArg || !cmdSchema) {
+  const allowsExtraPositional = commandArg === COMMANDS.choices ||
+    commandArg === COMMANDS.details ||
+    commandArg === COMMANDS.search;
+  const maxPositionals = commandArg === COMMANDS.search
+    ? Infinity
+    : allowsExtraPositional
+    ? 2
+    : 1;
+
+  if (argsList.length > maxPositionals || !commandArg || !cmdSchema) {
     const suggestion = rawToken ? findClosestCommand(rawToken) : undefined;
     const hint = suggestion ? ` Did you mean "${suggestion}"?` : "";
     optionError(
@@ -661,7 +672,8 @@ export function validateInitialOptions(options: Options): void {
   } else if (
     !options.downloadFolder &&
     !options.checkAuth &&
-    !options.showConfig
+    !options.showConfig &&
+    commandArg !== COMMANDS.choices
   ) {
     optionError(MISSING_DOWNLOAD_FOLDER_ERROR);
   } else if (!canRunWithoutToken && !options.authToken) {
@@ -889,9 +901,17 @@ export function processOptions(
     "audioFormat",
     "videoQuality",
     "platform",
+    "field",
   ]);
   const isTroveCmd = options.command === COMMANDS.trove ||
     options.command === COMMANDS.cleanupTrove;
+
+  if (options.items && options.items.length > 0) {
+    const parsedItems = parseItemIndexRanges(options.items);
+    if (parsedItems.error) {
+      optionError(`Invalid --items value: ${parsedItems.error}`);
+    }
+  }
 
   for (const key of Object.keys(OPTION_SCHEMA)) {
     // Normalize current CLI/env values before diffing against options.json
@@ -923,6 +943,14 @@ export function processOptions(
         break;
       case "videoQuality":
         checkArrayOption(options.videoQuality, SUPPORTED_VIDEO_QUALITIES);
+        break;
+      case "field":
+        if (options.field && options.field.length > 0) {
+          checkArrayOption(
+            options.field,
+            SUPPORTED_BUNDLE_FIELDS as unknown as string[],
+          );
+        }
         break;
       case "platform":
         if (isTroveCmd) {
@@ -1168,6 +1196,7 @@ export function generateShellCompletion(
     videoQuality: SUPPORTED_VIDEO_QUALITIES.join(" "),
     sort: "size date name",
     webhookFormat: SUPPORTED_WEBHOOK_FORMATS.join(" "),
+    field: SUPPORTED_BUNDLE_FIELDS.join(" "),
   };
   const fnName = `_${sanitizeProgramVar(programName)}`;
 
@@ -1297,6 +1326,10 @@ ${fnName}() {
       ;;
     --webhook-format)
       COMPREPLY=( $(compgen -W "${valueCompletions.webhookFormat}" -- "\${cur}") )
+      return 0
+      ;;
+    --field)
+      COMPREPLY=( $(compgen -W "${valueCompletions.field}" -- "\${cur}") )
       return 0
       ;;
   esac

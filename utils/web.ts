@@ -746,6 +746,7 @@ interface RawDownloadEntitlement {
   icon?: string | null;
   customCtaLabel?: string | null;
   customCtaUrl?: string | null;
+  signedUrls?: unknown;
   downloads?: RawPlatformDownload[];
 }
 
@@ -938,6 +939,77 @@ function inferPublisherFromBundleTitle(
 }
 
 /**
+ * Extracts a valid 3-level `signedUrls` map (`subproductMachineName -> downloadKey -> relPath -> url`)
+ * embedded inline on a `userLibraryItem` download entitlement, when present.
+ */
+export function extractInlineSignedUrls(
+  raw: unknown,
+): CachedSignedMap | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const candidateMap = rec.signedUrls && typeof rec.signedUrls === "object" &&
+      !Array.isArray(rec.signedUrls)
+    ? (rec.signedUrls as Record<string, unknown>)
+    : rec;
+
+  const validated: Record<string, Record<string, Record<string, string>>> = {};
+  let urlCount = 0;
+
+  for (const [subKey, dlGroup] of Object.entries(candidateMap)) {
+    if (!dlGroup || typeof dlGroup !== "object" || Array.isArray(dlGroup)) {
+      continue;
+    }
+    const subOut: Record<string, Record<string, string>> = {};
+    for (
+      const [dlKey, files] of Object.entries(dlGroup as Record<string, unknown>)
+    ) {
+      if (!files || typeof files !== "object" || Array.isArray(files)) continue;
+      const filesOut: Record<string, string> = {};
+      for (
+        const [rel, signed] of Object.entries(files as Record<string, unknown>)
+      ) {
+        if (typeof signed === "string" && /^https?:\/\//i.test(signed)) {
+          filesOut[rel] = signed;
+          urlCount++;
+        }
+      }
+      if (Object.keys(filesOut).length > 0) {
+        subOut[dlKey] = filesOut;
+      }
+    }
+    if (Object.keys(subOut).length > 0) {
+      validated[subKey] = subOut;
+    }
+  }
+
+  if (urlCount === 0) return undefined;
+
+  const now = Date.now();
+  const rawExp = typeof rec.expiresAt === "string"
+    ? Date.parse(rec.expiresAt)
+    : NaN;
+  const expiresAtMs = Number.isFinite(rawExp)
+    ? Math.max(rawExp, now + 6 * 60_000)
+    : now + 30 * 60_000;
+
+  return { signedUrls: validated, expiresAtMs };
+}
+
+function seedInlineSignedUrlsCache(
+  entitlementId: string | undefined,
+  rawSignedUrls: unknown,
+): void {
+  if (!entitlementId || !rawSignedUrls) return;
+  const extracted = extractInlineSignedUrls(rawSignedUrls);
+  if (!extracted) return;
+  if (entitlementSignedUrlsCache.size >= MAX_SIGNED_URL_CACHE_ENTRIES) {
+    const oldest = entitlementSignedUrlsCache.keys().next().value;
+    if (oldest) entitlementSignedUrlsCache.delete(oldest);
+  }
+  entitlementSignedUrlsCache.set(entitlementId, Promise.resolve(extracted));
+}
+
+/**
  * Maps a Next.js `userLibraryItem` from `/home/library/<id>` into the canonical `Bundle` structure.
  */
 export function convertLibraryItemToBundle(
@@ -949,6 +1021,7 @@ export function convertLibraryItemToBundle(
   let earliestCreatedMs = Infinity;
 
   for (const ent of item.entitlements?.downloads ?? []) {
+    seedInlineSignedUrlsCache(ent.id, ent.signedUrls);
     const rawDownloads = ent.downloads ?? [];
     const firstKey = rawDownloads[0]?.key ?? "";
     const derivedSubProductMachine = firstKey
@@ -2005,6 +2078,8 @@ export async function getAllBundles(
   }
 
   const needsKeyOnlyBundles = cmd === COMMANDS.bundles ||
+    cmd === COMMANDS.details ||
+    cmd === COMMANDS.search ||
     cmd === COMMANDS.unclaimed ||
     Boolean(options.externalLinks);
   const cachedKeysLower = new Set(
@@ -2558,4 +2633,131 @@ export async function sendCompletionWebhook(
     );
     return false;
   }
+}
+
+export interface HumbleChoiceProduct {
+  title: string;
+  machineName?: string;
+  publisher?: string;
+  deliveryMethods?: string[];
+}
+
+export interface HumbleChoiceMonth {
+  period: string;
+  url: string;
+  products: HumbleChoiceProduct[];
+}
+
+/**
+ * Fetches the Humble Choice lineup for `"home"` (current month) or a specific
+ * month slug (e.g. `"november-2026"`) from `/membership/<period>` by parsing
+ * `subscriptionProducts` from the Next.js Flight payload.
+ */
+export async function fetchHumbleChoices(
+  options: Options,
+  period = "home",
+  baseUrl = BASE_URL,
+  signal?: AbortSignal,
+): Promise<HumbleChoiceMonth> {
+  const cleanPeriod = period.trim().replace(/^\/+|\/+$/g, "") || "home";
+  const pagePath = `/membership/${encodeURIComponent(cleanPeriod)}`;
+  const targetUrl = `${baseUrl}${pagePath}`;
+  const baseHeaders = getRequestHeaders(options);
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const headers = attempt === 0
+      ? getRscHeaders(baseHeaders)
+      : getHtmlHeaders(baseHeaders);
+    const response = await fetchWithRetry(targetUrl, { headers, signal });
+
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      if (response.status === 401 || response.status === 403) {
+        throw new AuthError(
+          `Failed to fetch Humble Choice (${cleanPeriod}): HTTP ${response.status} ${response.statusText}. Please verify your cookie.txt / auth token.`,
+        );
+      }
+      throw new Error(
+        `Failed to fetch Humble Choice (${cleanPeriod}): HTTP ${response.status} ${response.statusText}`,
+      );
+    }
+
+    const nextRedirect = response.headers.get("x-nextjs-redirect") ?? "";
+    if (
+      (response.url && /\/login\b/i.test(response.url)) ||
+      /\/login\b/i.test(nextRedirect)
+    ) {
+      await response.body?.cancel().catch(() => {});
+      throw new AuthError(
+        `Session redirected to login while fetching ${pagePath}`,
+      );
+    }
+
+    const contentType = response.headers.get("content-type") ?? "";
+    if (contentType.includes("application/json")) {
+      const json = await response.json();
+      const rawProducts = Array.isArray(json?.subscriptionProducts)
+        ? json.subscriptionProducts
+        : [];
+      return {
+        period: cleanPeriod,
+        url: targetUrl,
+        products: mapSubscriptionProducts(rawProducts),
+      };
+    }
+
+    const flightBytes = await decodeRscOrHtmlResponse(response, pagePath);
+    const rows = parseRscStream(flightBytes);
+    for (const [, rowVal] of rows) {
+      const found = findObjectWithKeys(rowVal, ["subscriptionProducts"]);
+      if (found?.subscriptionProducts) {
+        const resolved = resolveFlightRefs(found.subscriptionProducts, rows);
+        if (Array.isArray(resolved)) {
+          return {
+            period: cleanPeriod,
+            url: targetUrl,
+            products: mapSubscriptionProducts(resolved),
+          };
+        }
+      }
+    }
+  }
+
+  throw new Error(
+    `Could not locate Humble Choice products for "${cleanPeriod}" on ${pagePath}`,
+  );
+}
+
+function mapSubscriptionProducts(rawList: unknown[]): HumbleChoiceProduct[] {
+  const products: HumbleChoiceProduct[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const title = typeof rec.title === "string"
+      ? rec.title.trim()
+      : typeof rec.human_name === "string"
+      ? rec.human_name.trim()
+      : "";
+    if (!title || seen.has(title)) continue;
+    seen.add(title);
+    const machineName = typeof rec.machineName === "string"
+      ? rec.machineName
+      : typeof rec.machine_name === "string"
+      ? rec.machine_name
+      : undefined;
+    const publisher = typeof rec.publisher === "string"
+      ? rec.publisher
+      : undefined;
+    const deliveryMethods = Array.isArray(rec.deliveryMethods)
+      ? rec.deliveryMethods.filter((m): m is string => typeof m === "string")
+      : undefined;
+    products.push({
+      title,
+      ...(machineName ? { machineName } : {}),
+      ...(publisher ? { publisher } : {}),
+      ...(deliveryMethods?.length ? { deliveryMethods } : {}),
+    });
+  }
+  return products;
 }
