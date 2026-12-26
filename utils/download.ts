@@ -704,13 +704,20 @@ export async function doDownload(
           } md5=${download.md5 ?? "none"})`,
         );
       }
+      const matchedPreviousLocal = Boolean(
+        existingEntry &&
+          ((existingEntry.sha1 && existingEntry.sha1 === hash.sha1) ||
+            (existingEntry.md5 && existingEntry.md5 === hash.md5)),
+      );
       progressDebug(
         progress,
-        `Warning: API checksum mismatch #${errorCount} for ${download.fileName} (calculated sha1=${
-          hash.sha1 ?? "none"
-        } md5=${hash.md5 ?? "none"}, API expected sha1=${
-          download.sha1 ?? "none"
-        } md5=${download.md5 ?? "none"}). Keeping downloaded file.`,
+        matchedPreviousLocal
+          ? `Warning: API checksum mismatch #${errorCount} for ${download.fileName} matches previous local hash — Humble Bundle API checksum appears stale/incorrect. Keeping file and skipping future re-downloads.`
+          : `Warning: API checksum mismatch #${errorCount} for ${download.fileName} (calculated sha1=${
+            hash.sha1 ?? "none"
+          } md5=${hash.md5 ?? "none"}, API expected sha1=${
+            download.sha1 ?? "none"
+          } md5=${download.md5 ?? "none"}). Keeping downloaded file.`,
       );
     }
 
@@ -741,9 +748,11 @@ export async function doDownload(
       );
     }
     if (options?.extract) {
-      const extPromise = extractionQueue.add(() =>
-        extractAndMaybeClean(filePath, true, progress, options, totals)
-      );
+      const extPromise = Promise.resolve(
+        extractionQueue.add(() =>
+          extractAndMaybeClean(filePath, true, progress, options, totals)
+        ),
+      ).catch(() => {});
       activeExtractionPromises.add(extPromise);
       extPromise.finally(() => activeExtractionPromises.delete(extPromise));
     }
@@ -926,7 +935,7 @@ function enqueueDownloadWithRetry({
         progressBar.increment();
       }
     }
-  });
+  })?.catch(() => {});
 }
 
 async function isExtractedArchiveVerifiedOnDisk(
@@ -1210,16 +1219,18 @@ export function downloadItems(
           if (!options?.dryRun) {
             await applyPostDownloadSidecars(download, false, options, signal);
             if (options?.extract) {
-              const extPromise = extractionQueue.add(async () => {
-                if (signal?.aborted) return;
-                await extractAndMaybeClean(
-                  download.filePath,
-                  false,
-                  progress,
-                  options,
-                  totals,
-                );
-              });
+              const extPromise = Promise.resolve(
+                extractionQueue.add(async () => {
+                  if (signal?.aborted) return;
+                  await extractAndMaybeClean(
+                    download.filePath,
+                    false,
+                    progress,
+                    options,
+                    totals,
+                  );
+                }),
+              ).catch(() => {});
               activeExtractionPromises.add(extPromise);
               extPromise.finally(() =>
                 activeExtractionPromises.delete(extPromise)
@@ -1237,7 +1248,7 @@ export function downloadItems(
         recordFailedDownload(totals, download, msg);
         downloadProgress.increment();
       }
-    });
+    })?.catch(() => {});
   }
 }
 
@@ -1385,9 +1396,37 @@ export function verifyItems(
         );
         const nextMtime = stat.mtime?.getTime();
 
+        const expectedFp = getExpectedApiHashFingerprint(download);
         const hashMismatch = expectedHashPresent &&
           !isHashVerified(download, diskHash);
-        if (hashMismatch) {
+        const isKnownStaleApiHash = hashMismatch &&
+          !options?.strictChecksums &&
+          existing?.acceptedApiMismatch === true &&
+          (!existing.failedApiHash || existing.failedApiHash === expectedFp) &&
+          (!download.file_size ||
+            download.file_size <= 0 ||
+            download.file_size === stat.size) &&
+          ((existing.sha1 && existing.sha1 === diskHash.sha1) ||
+            (existing.md5 && existing.md5 === diskHash.md5));
+
+        if (isKnownStaleApiHash) {
+          progressDebug(
+            progress,
+            `Accepted known stale Humble API checksum for ${download.fileName} (disk file still matches previously verified download)`,
+          );
+          if (
+            existing.verifiedSize !== stat.size ||
+            (nextMtime !== undefined && existing.verifiedMtime !== nextMtime)
+          ) {
+            checksums[cacheKey] = {
+              ...existing,
+              ...diskHash,
+              verifiedSize: stat.size,
+              ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
+            };
+            await maybeFlushChecksums();
+          }
+        } else if (hashMismatch) {
           if (!repair) {
             totals.hashErrors = (totals.hashErrors ?? 0) + 1;
             checksums[cacheKey] = {
@@ -1396,7 +1435,7 @@ export function verifyItems(
               verifiedSize: stat.size,
               ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
               hashErrors: (existing?.hashErrors ?? 0) + 1,
-              failedApiHash: getExpectedApiHashFingerprint(download),
+              failedApiHash: expectedFp,
               // Never mark a locally corrupted file as an accepted API mismatch
               acceptedApiMismatch: false,
             };
@@ -1414,32 +1453,32 @@ export function verifyItems(
             "checksum",
           );
           return;
+        } else {
+          const hadStaleErrors = Boolean(
+            existing?.hashErrors ||
+              existing?.failedApiHash ||
+              existing?.acceptedApiMismatch !== undefined,
+          );
+          const unchanged = existing &&
+            !hadStaleErrors &&
+            existing.sha1 === (diskHash.sha1 ?? existing.sha1) &&
+            existing.md5 === (diskHash.md5 ?? existing.md5) &&
+            existing.verifiedSize === stat.size &&
+            (nextMtime === undefined || existing.verifiedMtime === nextMtime);
+
+          if (!unchanged) {
+            const cleanEntry: Checksums = {
+              sha1: diskHash.sha1 ?? existing?.sha1,
+              md5: diskHash.md5 ?? existing?.md5,
+              verifiedSize: stat.size,
+              ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
+            };
+            checksums[cacheKey] = cleanEntry;
+            await maybeFlushChecksums();
+          }
         }
 
-        const hadStaleErrors = Boolean(
-          existing?.hashErrors ||
-            existing?.failedApiHash ||
-            existing?.acceptedApiMismatch !== undefined,
-        );
-        const unchanged = existing &&
-          !hadStaleErrors &&
-          existing.sha1 === (diskHash.sha1 ?? existing.sha1) &&
-          existing.md5 === (diskHash.md5 ?? existing.md5) &&
-          existing.verifiedSize === stat.size &&
-          (nextMtime === undefined || existing.verifiedMtime === nextMtime);
-
-        if (!unchanged) {
-          const cleanEntry: Checksums = {
-            sha1: diskHash.sha1 ?? existing?.sha1,
-            md5: diskHash.md5 ?? existing?.md5,
-            verifiedSize: stat.size,
-            ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
-          };
-          checksums[cacheKey] = cleanEntry;
-          await maybeFlushChecksums();
-        }
-
-        if (options?.deep || !expectedHashPresent) {
+        if (options?.deep || !expectedHashPresent || isKnownStaleApiHash) {
           const structure = await validateFileStructure(
             download.filePath,
             Boolean(options?.deep),
@@ -1464,6 +1503,6 @@ export function verifyItems(
         recordFailedDownload(totals, download, msg);
         verifyProgress.increment();
       }
-    });
+    })?.catch(() => {});
   }
 }

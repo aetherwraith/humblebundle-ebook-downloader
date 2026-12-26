@@ -417,7 +417,7 @@ async function main(): Promise<void> {
           } finally {
             checksumProgress.increment();
           }
-        });
+        })?.catch(() => {});
       };
 
       for await (const file of walkExistingFiles(options)) {
