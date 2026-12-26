@@ -5,6 +5,7 @@ import { basename, dirname, extname, relative, resolve } from "@std/path";
 import { normalize as posixNormalize } from "@std/path/posix/normalize";
 import { getExtractedDirPath, isExtractableArchive } from "./archives.ts";
 import {
+  computeFileHash,
   COVER_EXTENSIONS,
   getChecksumCacheKey,
   getExpectedApiHashFingerprint,
@@ -70,6 +71,7 @@ export {
  */
 const SKIP_FILE_EXT_RE = /\.(?:json|log|tmp|lock)$/i;
 const SKIP_FILE_WITH_PART_EXT_RE = /\.(?:json|log|tmp|lock|part)$/i;
+export const CHECKSUM_MANIFEST_FILES = new Set(["SHA1SUMS", "MD5SUMS"]);
 
 export async function* walkExistingFiles(
   options: Options,
@@ -106,7 +108,12 @@ export async function* walkExistingFiles(
         }
         yield* walkDir(fullPath);
       } else if (entry.isFile) {
-        if (entry.name === LOCK_FILE_NAME || extSkipRe.test(entry.name)) {
+        if (
+          entry.name === LOCK_FILE_NAME ||
+          extSkipRe.test(entry.name) ||
+          (dir === rootDir &&
+            CHECKSUM_MANIFEST_FILES.has(entry.name.toUpperCase()))
+        ) {
           continue;
         }
         yield {
@@ -136,6 +143,12 @@ function buildAllowedCleanPaths(
   );
   allowedPaths.add(
     resolve(options.downloadFolder, "opds.xml").toLowerCase(),
+  );
+  allowedPaths.add(
+    resolve(options.downloadFolder, "SHA1SUMS").toLowerCase(),
+  );
+  allowedPaths.add(
+    resolve(options.downloadFolder, "MD5SUMS").toLowerCase(),
   );
   allowedPaths.add(
     resolve(options.downloadFolder, LOCK_FILE_NAME).toLowerCase(),
@@ -3082,6 +3095,441 @@ export async function runDoctorDiagnostics(
         ? yellow("[WARN]")
         : red("[ERR] ");
       console.log(`  ${badge} ${check.name.padEnd(16)} ${check.detail}`);
+    }
+    console.log("");
+  }
+
+  return report;
+}
+
+export interface ExportSumsResult {
+  writtenFiles: string[];
+  sha1Count: number;
+  md5Count: number;
+}
+
+function formatGnuChecksumLine(hash: string, relPosix: string): string {
+  const normalizedHash = hash.trim().toLowerCase();
+  if (relPosix.includes("\\") || relPosix.includes("\n")) {
+    const escaped = relPosix
+      .replaceAll("\\", "\\\\")
+      .replaceAll("\n", "\\n");
+    return `\\${normalizedHash}  ${escaped}\n`;
+  }
+  return `${normalizedHash}  ${relPosix}\n`;
+}
+
+/**
+ * Exports GNU coreutils-compatible `SHA1SUMS` and/or `MD5SUMS` manifests
+ * for verified files present on disk inside `downloadFolder`.
+ */
+export async function exportChecksumManifests(
+  checksums: Record<string, Checksums>,
+  downloadFolder: string,
+  algo: "sha1" | "md5" | "both",
+  dryRun = false,
+  progress?: MultiBarWrapper,
+): Promise<ExportSumsResult> {
+  const rootDir = resolve(downloadFolder);
+  const wantSha1 = algo === "sha1" || algo === "both";
+  const wantMd5 = algo === "md5" || algo === "both";
+
+  const sha1Rows: Array<{ rel: string; hash: string }> = [];
+  const md5Rows: Array<{ rel: string; hash: string }> = [];
+
+  for await (
+    const file of walkExistingFiles({ downloadFolder: rootDir } as Options)
+  ) {
+    const cacheKey = getChecksumCacheKey(file.path, file.name, rootDir);
+    const entry = checksums[cacheKey] ?? checksums[file.name];
+    if (!entry) continue;
+    let stat: Deno.FileInfo;
+    try {
+      stat = await Deno.stat(file.path);
+      if (!stat.isFile) continue;
+    } catch {
+      continue;
+    }
+    if (
+      entry.verifiedSize !== undefined &&
+      entry.verifiedSize !== stat.size
+    ) {
+      continue;
+    }
+    const relPosix = relative(rootDir, file.path).replaceAll("\\", "/");
+    if (wantSha1 && entry.sha1) {
+      sha1Rows.push({ rel: relPosix, hash: entry.sha1 });
+    }
+    if (wantMd5 && entry.md5) {
+      md5Rows.push({ rel: relPosix, hash: entry.md5 });
+    }
+  }
+
+  const byRel = (a: { rel: string }, b: { rel: string }) =>
+    a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0;
+  sha1Rows.sort(byRel);
+  md5Rows.sort(byRel);
+
+  const writtenFiles: string[] = [];
+
+  if (wantSha1) {
+    const target = resolve(rootDir, "SHA1SUMS");
+    const content = sha1Rows
+      .map((r) => formatGnuChecksumLine(r.hash, r.rel))
+      .join("");
+    if (dryRun) {
+      progressLog(
+        progress,
+        `[Dry Run] Would write ${target} (${sha1Rows.length} entries)`,
+      );
+    } else {
+      await writeFileAtomic(target, content);
+      progressLog(
+        progress,
+        `Exported ${sha1Rows.length} SHA-1 checksum(s) to ${target}`,
+      );
+    }
+    writtenFiles.push(target);
+  }
+
+  if (wantMd5) {
+    const target = resolve(rootDir, "MD5SUMS");
+    const content = md5Rows
+      .map((r) => formatGnuChecksumLine(r.hash, r.rel))
+      .join("");
+    if (dryRun) {
+      progressLog(
+        progress,
+        `[Dry Run] Would write ${target} (${md5Rows.length} entries)`,
+      );
+    } else {
+      await writeFileAtomic(target, content);
+      progressLog(
+        progress,
+        `Exported ${md5Rows.length} MD5 checksum(s) to ${target}`,
+      );
+    }
+    writtenFiles.push(target);
+  }
+
+  return {
+    writtenFiles,
+    sha1Count: sha1Rows.length,
+    md5Count: md5Rows.length,
+  };
+}
+
+export interface DuplicateFileEntry {
+  path: string;
+  relativePath: string;
+  size: number;
+  hardlinked: boolean;
+}
+
+export interface DuplicateGroup {
+  hash: string;
+  algorithm: "sha1" | "md5";
+  size: number;
+  files: DuplicateFileEntry[];
+  wastedBytes: number;
+  deduplicatedCount: number;
+}
+
+export interface DuplicatesReport {
+  totalFilesScanned: number;
+  duplicateGroups: DuplicateGroup[];
+  totalDuplicateFiles: number;
+  wastedBytes: number;
+  reclaimedBytes: number;
+  hardlinkedFiles: number;
+  dryRun: boolean;
+}
+
+/**
+ * Scans `downloadFolder` for identical files (using cached checksums plus on-demand hashing
+ * for size-colliding uncached files), detects already-hardlinked files via `(dev, ino)`,
+ * and optionally replaces duplicate copies with hardlinks when `options.dedupDisk` is enabled.
+ */
+export async function findAndDedupDuplicates(
+  checksums: Record<string, Checksums>,
+  downloadFolder: string,
+  options: Options,
+  progress?: MultiBarWrapper,
+): Promise<DuplicatesReport> {
+  const rootDir = resolve(downloadFolder);
+  interface ScannedFile {
+    path: string;
+    relativePath: string;
+    size: number;
+    dev: number | null;
+    ino: number | null;
+    sha1?: string;
+    md5?: string;
+  }
+
+  const scanned: ScannedFile[] = [];
+  const sizeCounts = new Map<number, number>();
+
+  for await (
+    const file of walkExistingFiles({ ...options, downloadFolder: rootDir })
+  ) {
+    let stat: Deno.FileInfo;
+    try {
+      stat = await Deno.stat(file.path);
+      if (!stat.isFile || stat.size === 0) continue;
+    } catch {
+      continue;
+    }
+    const cacheKey = getChecksumCacheKey(file.path, file.name, rootDir);
+    const cached = checksums[cacheKey] ?? checksums[file.name];
+    const cacheValid = Boolean(
+      cached &&
+        (cached.verifiedSize === undefined ||
+          cached.verifiedSize === stat.size),
+    );
+    scanned.push({
+      path: file.path,
+      relativePath: relative(rootDir, file.path).replaceAll("\\", "/"),
+      size: stat.size,
+      dev: stat.dev,
+      ino: stat.ino,
+      sha1: cacheValid && cached?.sha1 ? cached.sha1.toLowerCase() : undefined,
+      md5: cacheValid && cached?.md5 ? cached.md5.toLowerCase() : undefined,
+    });
+    sizeCounts.set(stat.size, (sizeCounts.get(stat.size) ?? 0) + 1);
+  }
+
+  // Only hash files whose size collides with at least one other file and that lack a SHA-1
+  const needHash = scanned.filter(
+    (f) => (sizeCounts.get(f.size) ?? 0) >= 2 && !f.sha1 && !f.md5,
+  );
+  // Also compute SHA-1 for same-size files where some have SHA-1 and others only have MD5
+  const sizesWithSha1 = new Set(
+    scanned.filter((f) => Boolean(f.sha1)).map((f) => f.size),
+  );
+  const needSha1Upgrade = scanned.filter(
+    (f) =>
+      (sizeCounts.get(f.size) ?? 0) >= 2 &&
+      !f.sha1 &&
+      Boolean(f.md5) &&
+      sizesWithSha1.has(f.size),
+  );
+  const toHash = [...needHash, ...needSha1Upgrade];
+
+  const HASH_BATCH = Math.max(1, Math.min(options.parallel || 4, 8));
+  for (let i = 0; i < toHash.length; i += HASH_BATCH) {
+    const batch = toHash.slice(i, i + HASH_BATCH);
+    await Promise.all(
+      batch.map(async (f) => {
+        try {
+          const handle = await Deno.open(f.path, { read: true });
+          try {
+            const digest = await computeFileHash(handle.readable, {
+              sha1: true,
+              md5: false,
+            });
+            if (digest.sha1) f.sha1 = digest.sha1.toLowerCase();
+          } finally {
+            try {
+              handle.close();
+            } catch {
+              // Readable stream already closed handle
+            }
+          }
+        } catch {
+          // Ignore unreadable file
+        }
+      }),
+    );
+  }
+
+  const byHashKey = new Map<
+    string,
+    { algorithm: "sha1" | "md5"; hash: string; files: ScannedFile[] }
+  >();
+  for (const f of scanned) {
+    const algorithm: "sha1" | "md5" | undefined = f.sha1
+      ? "sha1"
+      : f.md5
+      ? "md5"
+      : undefined;
+    const hash = f.sha1 ?? f.md5;
+    if (!algorithm || !hash) continue;
+    const key = `${algorithm}:${hash}`;
+    let group = byHashKey.get(key);
+    if (!group) {
+      group = { algorithm, hash, files: [] };
+      byHashKey.set(key, group);
+    }
+    group.files.push(f);
+  }
+
+  const duplicateGroups: DuplicateGroup[] = [];
+  let totalDuplicateFiles = 0;
+  let totalWastedBytes = 0;
+  let reclaimedBytes = 0;
+  let hardlinkedFiles = 0;
+  const dryRun = Boolean(options.dryRun);
+
+  for (const group of byHashKey.values()) {
+    if (group.files.length < 2) continue;
+    group.files.sort((a, b) =>
+      a.relativePath < b.relativePath
+        ? -1
+        : a.relativePath > b.relativePath
+        ? 1
+        : 0
+    );
+
+    const canonical = group.files[0];
+    const seenInodes = new Set<string>();
+    if (canonical.dev !== null && canonical.ino !== null) {
+      seenInodes.add(`${canonical.dev}:${canonical.ino}`);
+    }
+
+    const entries: DuplicateFileEntry[] = [
+      {
+        path: canonical.path,
+        relativePath: canonical.relativePath,
+        size: canonical.size,
+        hardlinked: false,
+      },
+    ];
+    let groupWasted = 0;
+    let groupDeduped = 0;
+
+    for (let i = 1; i < group.files.length; i++) {
+      const dup = group.files[i];
+      const inodeKey = dup.dev !== null && dup.ino !== null
+        ? `${dup.dev}:${dup.ino}`
+        : undefined;
+      const alreadyHardlinked = Boolean(inodeKey && seenInodes.has(inodeKey));
+
+      if (!alreadyHardlinked) {
+        totalDuplicateFiles++;
+        groupWasted += dup.size;
+        totalWastedBytes += dup.size;
+
+        if (options.dedupDisk) {
+          if (dryRun) {
+            groupDeduped++;
+            hardlinkedFiles++;
+            reclaimedBytes += dup.size;
+            progressLog(
+              progress,
+              `[Dry Run] Would hardlink duplicate: ${dup.relativePath} -> ${canonical.relativePath}`,
+            );
+          } else {
+            const tmpLink = `${dup.path}.${
+              crypto.randomUUID().slice(0, 8)
+            }.hlink.tmp`;
+            try {
+              await Deno.link(canonical.path, tmpLink);
+              await Deno.rename(tmpLink, dup.path);
+              groupDeduped++;
+              hardlinkedFiles++;
+              reclaimedBytes += dup.size;
+              entries.push({
+                path: dup.path,
+                relativePath: dup.relativePath,
+                size: dup.size,
+                hardlinked: true,
+              });
+              continue;
+            } catch (err) {
+              await Deno.remove(tmpLink).catch(() => {});
+              progressLog(
+                progress,
+                yellow(
+                  `Warning: Could not hardlink ${dup.relativePath}: ${
+                    err instanceof Error ? err.message : String(err)
+                  }`,
+                ),
+              );
+            }
+          }
+        }
+      }
+
+      if (inodeKey) seenInodes.add(inodeKey);
+      entries.push({
+        path: dup.path,
+        relativePath: dup.relativePath,
+        size: dup.size,
+        hardlinked: alreadyHardlinked,
+      });
+    }
+
+    duplicateGroups.push({
+      hash: group.hash,
+      algorithm: group.algorithm,
+      size: canonical.size,
+      files: entries,
+      wastedBytes: groupWasted,
+      deduplicatedCount: groupDeduped,
+    });
+  }
+
+  duplicateGroups.sort((a, b) =>
+    b.wastedBytes - a.wastedBytes || b.size - a.size
+  );
+
+  const report: DuplicatesReport = {
+    totalFilesScanned: scanned.length,
+    duplicateGroups,
+    totalDuplicateFiles,
+    wastedBytes: totalWastedBytes,
+    reclaimedBytes,
+    hardlinkedFiles,
+    dryRun,
+  };
+
+  if (options.json) {
+    writeRawStdout(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    console.log(`\n${cyan("=== Duplicate Files Report ===")}`);
+    console.log(`  Files scanned     : ${scanned.length}`);
+    console.log(`  Duplicate groups  : ${duplicateGroups.length}`);
+    console.log(`  Unlinked copies   : ${totalDuplicateFiles}`);
+    console.log(`  Wasted disk space : ${format(totalWastedBytes)}`);
+    if (options.dedupDisk) {
+      console.log(
+        `  ${
+          dryRun ? "Would hardlink   " : "Hardlinked       "
+        } : ${hardlinkedFiles} file(s) (${format(reclaimedBytes)} ${
+          dryRun ? "reclaimable" : "reclaimed"
+        })`,
+      );
+    }
+    for (const grp of duplicateGroups.slice(0, 25)) {
+      console.log(
+        `\n  ${yellow(`${grp.algorithm}:${grp.hash.slice(0, 12)}`)} (${
+          format(grp.size)
+        } each, ${format(grp.wastedBytes)} wasted):`,
+      );
+      for (let i = 0; i < grp.files.length; i++) {
+        const f = grp.files[i];
+        const tag = i === 0
+          ? green("[keep]")
+          : f.hardlinked
+          ? cyan("[link]")
+          : red("[dup] ");
+        console.log(`    ${tag} ${f.relativePath}`);
+      }
+    }
+    if (duplicateGroups.length > 25) {
+      console.log(
+        `\n  ... and ${
+          duplicateGroups.length - 25
+        } more duplicate group(s) (use --json for full output).`,
+      );
+    }
+    if (totalWastedBytes > 0 && !options.dedupDisk) {
+      console.log(
+        `\n  Tip: Re-run with ${
+          cyan("--dedup-disk")
+        } to replace duplicate copies with hardlinks.`,
+      );
     }
     console.log("");
   }

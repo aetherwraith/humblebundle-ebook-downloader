@@ -771,7 +771,8 @@ export async function doDownload(
         signal,
       );
     }
-    if (options?.extract) {
+    const shouldExtract = download.ruleOverrides?.extract ?? options?.extract;
+    if (shouldExtract) {
       const extPromise = Promise.resolve(
         extractionQueue.add(() =>
           extractAndMaybeClean(filePath, true, progress, options, totals)
@@ -805,18 +806,23 @@ async function applyPostDownloadSidecars(
   options?: Options,
   signal?: AbortSignal,
 ): Promise<void> {
+  const wantCovers = download.ruleOverrides?.covers ?? options?.covers;
+  const wantOpf = download.ruleOverrides?.opf ?? options?.opf;
+  const wantNfo = download.ruleOverrides?.nfo ?? options?.nfo;
+  const wantComicInfo = download.ruleOverrides?.comicInfo ?? options?.comicInfo;
+
   // Run cover art first so `.opf` / `.nfo` can discover embedded/extracted covers on first run
-  if (options?.covers) {
+  if (wantCovers) {
     await downloadCoverArt(download, overwrite, signal).catch(() => {});
   }
   const metadataTasks: Promise<unknown>[] = [];
-  if (options?.opf) {
+  if (wantOpf) {
     metadataTasks.push(writeOpfSidecar(download, overwrite).catch(() => {}));
   }
-  if (options?.nfo) {
+  if (wantNfo) {
     metadataTasks.push(writeNfoSidecar(download, overwrite).catch(() => {}));
   }
-  if (options?.comicInfo) {
+  if (wantComicInfo) {
     metadataTasks.push(
       writeComicInfoSidecar(download, overwrite).catch(() => {}),
     );
@@ -971,8 +977,9 @@ async function isExtractedArchiveVerifiedOnDisk(
   cacheKey: string,
   options?: Options,
 ): Promise<boolean> {
+  const shouldExtract = download.ruleOverrides?.extract ?? options?.extract;
   if (
-    !options?.extract || !options?.extractClean ||
+    !shouldExtract || !options?.extractClean ||
     !isExtractableArchive(download.filePath)
   ) {
     return false;
@@ -1245,7 +1252,9 @@ export function downloadItems(
           releaseHashReservation();
           if (!options?.dryRun) {
             await applyPostDownloadSidecars(download, false, options, signal);
-            if (options?.extract) {
+            const shouldExtract = download.ruleOverrides?.extract ??
+              options?.extract;
+            if (shouldExtract) {
               const extPromise = Promise.resolve(
                 extractionQueue.add(async () => {
                   if (signal?.aborted) return;

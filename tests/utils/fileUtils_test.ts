@@ -8,6 +8,8 @@ import {
   computeAndPrintDiff,
   deleteEmptyFolders,
   exportCatalog,
+  exportChecksumManifests,
+  findAndDedupDuplicates,
   generateAudioPlaylists,
   getExtractedDirPath,
   isChecksumCacheDirty,
@@ -1003,5 +1005,156 @@ Deno.test("runDoctorDiagnostics - flags corrupt checksums.json and healthy folde
       json: false,
     } as Options);
     assertEquals(badReport.healthy, false);
+  });
+});
+
+Deno.test("exportChecksumManifests - writes sorted GNU SHA1SUMS & MD5SUMS and clean() protects them", async () => {
+  await withTempDir(async (dir) => {
+    await Deno.mkdir(join(dir, "Bundle A"), { recursive: true });
+    const fileA = join(dir, "Bundle A", "book_a.epub");
+    const fileB = join(dir, "book_b.pdf");
+    await Deno.writeTextFile(fileA, "hello world");
+    await Deno.writeTextFile(fileB, "pdf content");
+
+    const checksums: Record<string, Checksums> = {
+      "Bundle A/book_a.epub": {
+        sha1: "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed",
+        md5: "5eb63bbbe01eeed093cb22bb8f5acdc3",
+        verifiedSize: 11,
+      },
+      "book_b.pdf": {
+        sha1: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        md5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        verifiedSize: 11,
+      },
+      "missing.epub": {
+        sha1: "cccccccccccccccccccccccccccccccccccccccc",
+        md5: "dddddddddddddddddddddddddddddddd",
+        verifiedSize: 10,
+      },
+    };
+
+    const res = await exportChecksumManifests(checksums, dir, "both", false);
+    assertEquals(res.sha1Count, 2);
+    assertEquals(res.md5Count, 2);
+    assertEquals(res.writtenFiles.length, 2);
+
+    const sha1Text = await Deno.readTextFile(join(dir, "SHA1SUMS"));
+    assertEquals(
+      sha1Text,
+      "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed  Bundle A/book_a.epub\n" +
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  book_b.pdf\n",
+    );
+    const md5Text = await Deno.readTextFile(join(dir, "MD5SUMS"));
+    assertEquals(
+      md5Text,
+      "5eb63bbbe01eeed093cb22bb8f5acdc3  Bundle A/book_a.epub\n" +
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  book_b.pdf\n",
+    );
+
+    // walkExistingFiles skips SHA1SUMS/MD5SUMS at root
+    const walkedNames: string[] = [];
+    for await (
+      const f of walkExistingFiles({ downloadFolder: dir } as Options)
+    ) {
+      walkedNames.push(f.name);
+    }
+    assertEquals(walkedNames.includes("SHA1SUMS"), false);
+    assertEquals(walkedNames.includes("MD5SUMS"), false);
+
+    // clean() preserves SHA1SUMS and MD5SUMS
+    const totals = { removedFiles: 0, removedChecksums: 0 } as Totals;
+    await clean(
+      [
+        {
+          filePath: fileA,
+          fileName: "book_a.epub",
+          downloadPath: join(dir, "Bundle A"),
+        },
+        { filePath: fileB, fileName: "book_b.pdf", downloadPath: dir },
+      ] as DownloadInfo[],
+      checksums,
+      { downloadFolder: dir } as Options,
+      totals,
+    );
+    assertEquals(await exists(join(dir, "SHA1SUMS")), true);
+    assertEquals(await exists(join(dir, "MD5SUMS")), true);
+  });
+});
+
+Deno.test("findAndDedupDuplicates - detects duplicates, skips existing hardlinks, and deduplicates with --dedup-disk", async () => {
+  await withTempDir(async (dir) => {
+    await Deno.mkdir(join(dir, "Bundle 1"), { recursive: true });
+    await Deno.mkdir(join(dir, "Bundle 2"), { recursive: true });
+    const f1 = join(dir, "Bundle 1", "comic.cbz");
+    const f2 = join(dir, "Bundle 2", "comic.cbz");
+    const f3 = join(dir, "Bundle 2", "comic_already_linked.cbz");
+    const unique = join(dir, "Bundle 1", "unique.epub");
+
+    await Deno.writeTextFile(f1, "identical-payload-bytes-123456");
+    await Deno.writeTextFile(f2, "identical-payload-bytes-123456");
+    await Deno.link(f1, f3);
+    await Deno.writeTextFile(unique, "different-content");
+
+    // 1. Report-only scan (even with empty checksums cache -> hashes size-colliding files on demand)
+    const report = await findAndDedupDuplicates(
+      {},
+      dir,
+      { downloadFolder: dir, json: false, parallel: 2 } as Options,
+    );
+    assertEquals(report.totalFilesScanned, 4);
+    assertEquals(report.duplicateGroups.length, 1);
+    assertEquals(report.totalDuplicateFiles, 1); // f3 is already hardlinked so NOT counted as wasted!
+    assertEquals(report.wastedBytes, 30);
+    assertEquals(report.hardlinkedFiles, 0);
+
+    // 2. Dry-run --dedup-disk does not change inodes
+    const statBefore = await Deno.stat(f2);
+    const dryReport = await findAndDedupDuplicates(
+      {},
+      dir,
+      {
+        downloadFolder: dir,
+        dedupDisk: true,
+        dryRun: true,
+        json: false,
+        parallel: 2,
+      } as Options,
+    );
+    assertEquals(dryReport.hardlinkedFiles, 1);
+    assertEquals(dryReport.reclaimedBytes, 30);
+    const statAfterDry = await Deno.stat(f2);
+    assertEquals(statAfterDry.ino, statBefore.ino);
+
+    // 3. Real --dedup-disk replaces f2 with a hardlink to f1
+    const dedupReport = await findAndDedupDuplicates(
+      {},
+      dir,
+      {
+        downloadFolder: dir,
+        dedupDisk: true,
+        dryRun: false,
+        json: false,
+        parallel: 2,
+      } as Options,
+    );
+    assertEquals(dedupReport.hardlinkedFiles, 1);
+    assertEquals(dedupReport.reclaimedBytes, 30);
+
+    const st1 = await Deno.stat(f1);
+    const st2 = await Deno.stat(f2);
+    if (st1.ino !== null && st2.ino !== null) {
+      assertEquals(st2.ino, st1.ino);
+    }
+    assertEquals(await Deno.readTextFile(f2), "identical-payload-bytes-123456");
+
+    // 4. Subsequent scan reports 0 wasted bytes
+    const rescan = await findAndDedupDuplicates(
+      {},
+      dir,
+      { downloadFolder: dir, json: false, parallel: 2 } as Options,
+    );
+    assertEquals(rescan.totalDuplicateFiles, 0);
+    assertEquals(rescan.wastedBytes, 0);
   });
 });

@@ -1,5 +1,5 @@
 import { resolve } from "@std/path";
-import { DownloadInfo, Options } from "../types/general.ts";
+import { BundleRule, DownloadInfo, Options } from "../types/general.ts";
 
 export const COMPOUND_EXTENSIONS = [
   ".hd.pdf",
@@ -560,6 +560,97 @@ export function parseSize(sizeStr?: string): number | undefined {
   const unit = (match[2] ?? "b").toLowerCase();
   const bytes = Math.floor(value * (SIZE_MULTIPLIERS[unit] ?? 1));
   return Number.isFinite(bytes) ? bytes : undefined;
+}
+
+const DURATION_TOKEN_RE =
+  /(\d+(?:\.\d+)?)\s*(w|wk|wks|week|weeks|d|day|days|h|hr|hrs|hour|hours|m|min|mins|minute|minutes|s|sec|secs|second|seconds)(?![a-zA-Z])/gi;
+const DURATION_UNIT_MS: Record<string, number> = {
+  s: 1_000,
+  sec: 1_000,
+  secs: 1_000,
+  second: 1_000,
+  seconds: 1_000,
+  m: 60_000,
+  min: 60_000,
+  mins: 60_000,
+  minute: 60_000,
+  minutes: 60_000,
+  h: 3_600_000,
+  hr: 3_600_000,
+  hrs: 3_600_000,
+  hour: 3_600_000,
+  hours: 3_600_000,
+  d: 86_400_000,
+  day: 86_400_000,
+  days: 86_400_000,
+  w: 604_800_000,
+  wk: 604_800_000,
+  wks: 604_800_000,
+  week: 604_800_000,
+  weeks: 604_800_000,
+};
+
+/**
+ * Parses a human-readable duration string (e.g. `"30m"`, `"6h"`, `"1d"`, `"1h30m"`, `"90s"`)
+ * into milliseconds. Returns `undefined` if empty, zero, or invalid.
+ */
+export function parseDurationMs(input?: string): number | undefined {
+  if (!input) return undefined;
+  const trimmed = input.trim();
+  if (!trimmed) return undefined;
+
+  let totalMs = 0;
+  let lastIndex = 0;
+  let matchedAny = false;
+  DURATION_TOKEN_RE.lastIndex = 0;
+
+  let m: RegExpExecArray | null;
+  while ((m = DURATION_TOKEN_RE.exec(trimmed)) !== null) {
+    // Only allow whitespace between tokens
+    if (trimmed.slice(lastIndex, m.index).trim().length > 0) {
+      return undefined;
+    }
+    const value = parseFloat(m[1]);
+    const unitMs = DURATION_UNIT_MS[m[2].toLowerCase()];
+    if (!Number.isFinite(value) || value < 0 || !unitMs) {
+      return undefined;
+    }
+    totalMs += value * unitMs;
+    lastIndex = DURATION_TOKEN_RE.lastIndex;
+    matchedAny = true;
+  }
+
+  if (!matchedAny || trimmed.slice(lastIndex).trim().length > 0) {
+    return undefined;
+  }
+  const result = Math.floor(totalMs);
+  return Number.isFinite(result) && result > 0 ? result : undefined;
+}
+
+/**
+ * Pre-compiles `.humblerc.json` per-bundle `rules` into a fast matcher function.
+ * Returns the first matching `BundleRule` for the given candidate names (bundle, publisher, subproduct).
+ */
+export function compileBundleRules(
+  rules?: BundleRule[],
+): (...candidates: (string | undefined)[]) => BundleRule | undefined {
+  if (!rules || rules.length === 0) return () => undefined;
+  const compiled = rules
+    .filter((r) => Boolean(r && typeof r.match === "string" && r.match.trim()))
+    .map((rule) => ({
+      rule,
+      matches: createFilterMatcher(rule.match),
+    }));
+  if (compiled.length === 0) return () => undefined;
+
+  return (...candidates: (string | undefined)[]): BundleRule | undefined => {
+    for (const entry of compiled) {
+      if (entry.matches(...candidates)) {
+        return entry.rule;
+      }
+    }
+    return undefined;
+  };
 }
 
 /**

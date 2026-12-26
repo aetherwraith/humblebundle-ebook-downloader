@@ -1,5 +1,6 @@
 import { assertEquals } from "@std/assert";
 import {
+  compileBundleRules,
   compileItemFilters,
   createExcludeMatcher,
   detectAudioFormat,
@@ -16,6 +17,7 @@ import {
   parseCookieExpiry,
   parseCookieInput,
   parseDateOption,
+  parseDurationMs,
   parseSize,
   replaceFileExtension,
   resolveOutputTemplate,
@@ -327,4 +329,37 @@ Deno.test("detectVideoQuality, parseCookieInput & resolveOutputTemplate - edge c
     ),
     undefined,
   );
+});
+
+Deno.test("parseDurationMs - parses single and compound durations and rejects invalid values", () => {
+  assertEquals(parseDurationMs("30s"), 30_000);
+  assertEquals(parseDurationMs("15m"), 900_000);
+  assertEquals(parseDurationMs("6h"), 21_600_000);
+  assertEquals(parseDurationMs("1d"), 86_400_000);
+  assertEquals(parseDurationMs("1w"), 604_800_000);
+  assertEquals(parseDurationMs("1h30m"), 5_400_000);
+  assertEquals(parseDurationMs("2d 12h"), 216_000_000);
+  assertEquals(parseDurationMs("1.5h"), 5_400_000);
+  assertEquals(parseDurationMs("0m"), undefined);
+  assertEquals(parseDurationMs(""), undefined);
+  assertEquals(parseDurationMs("abc"), undefined);
+  assertEquals(parseDurationMs("6h extra"), undefined);
+});
+
+Deno.test("compileBundleRules - returns first matching rule against bundle, publisher, or subproduct", () => {
+  const resolveRule = compileBundleRules([
+    { match: "image comics|dark horse", format: ["cbz"], comicInfo: true },
+    { match: "o'reilly", format: ["epub", "pdf"], opf: true },
+  ]);
+
+  assertEquals(
+    resolveRule("Spawn Collection", "Image Comics", "Spawn Vol. 1")?.format,
+    ["cbz"],
+  );
+  assertEquals(
+    resolveRule("O'Reilly Security Bundle", "O'Reilly Media", "Zero Trust")
+      ?.opf,
+    true,
+  );
+  assertEquals(resolveRule("Random Bundle", "Other Pub", "Book"), undefined);
 });

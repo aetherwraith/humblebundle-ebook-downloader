@@ -329,3 +329,90 @@ Deno.test("CLI integration - bundles --field, details, search, and -i item index
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
 });
+
+Deno.test("CLI integration - duplicates, checksums --export-sums, --cookies-from-browser, and flag validation", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(join(dir, "A"), { recursive: true });
+    await Deno.mkdir(join(dir, "B"), { recursive: true });
+    await Deno.writeTextFile(
+      join(dir, "A", "book.epub"),
+      "duplicate-book-body",
+    );
+    await Deno.writeTextFile(
+      join(dir, "B", "book.epub"),
+      "duplicate-book-body",
+    );
+
+    // 1. checksums --export-sums both creates SHA1SUMS and MD5SUMS
+    const sumRes = await runCli([
+      "checksums",
+      "-d",
+      dir,
+      "--export-sums",
+      "both",
+    ]);
+    assertEquals(sumRes.code, 0, sumRes.stderr);
+    const sha1Manifest = await Deno.readTextFile(join(dir, "SHA1SUMS"));
+    const md5Manifest = await Deno.readTextFile(join(dir, "MD5SUMS"));
+    assertStringIncludes(sha1Manifest, "A/book.epub");
+    assertStringIncludes(sha1Manifest, "B/book.epub");
+    assertStringIncludes(md5Manifest, "A/book.epub");
+
+    // 2. duplicates --json detects the duplicate pair
+    const dupRes = await runCli(["duplicates", "-d", dir, "--json"]);
+    assertEquals(dupRes.code, 0, dupRes.stderr);
+    const dupJson = JSON.parse(dupRes.stdout);
+    assertEquals(dupJson.duplicateGroups.length, 1);
+    assertEquals(dupJson.totalDuplicateFiles, 1);
+    assertEquals(dupJson.wastedBytes, 19);
+
+    // 3. duplicates --dedup-disk --json hardlinks them
+    const dedupRes = await runCli([
+      "duplicates",
+      "-d",
+      dir,
+      "--dedup-disk",
+      "--json",
+    ]);
+    assertEquals(dedupRes.code, 0, dedupRes.stderr);
+    const dedupJson = JSON.parse(dedupRes.stdout);
+    assertEquals(dedupJson.hardlinkedFiles, 1);
+    assertEquals(dedupJson.reclaimedBytes, 19);
+
+    // 4. Invalid --watch (< 1m), invalid --export-sums, and invalid --cookies-from-browser fail with CLI_ERROR (3)
+    const badWatch = await runCli([
+      "ebooks",
+      "-d",
+      dir,
+      "-t",
+      "dummy",
+      "--watch",
+      "10s",
+    ]);
+    assertEquals(badWatch.code, 3);
+    assertStringIncludes(badWatch.stderr, "Invalid --watch");
+
+    const badSums = await runCli([
+      "checksums",
+      "-d",
+      dir,
+      "--export-sums",
+      "sha256",
+    ]);
+    assertEquals(badSums.code, 3);
+    assertStringIncludes(badSums.stderr, "Invalid --export-sums");
+
+    const badBrowser = await runCli([
+      "ebooks",
+      "-d",
+      dir,
+      "--cookies-from-browser",
+      "netscape",
+    ]);
+    assertEquals(badBrowser.code, 3);
+    assertStringIncludes(badBrowser.stderr, "Unsupported browser");
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});

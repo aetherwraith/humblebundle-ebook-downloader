@@ -2,6 +2,7 @@ import { yellow } from "@std/fmt/colors";
 import { extname, resolve } from "@std/path";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
 import {
+  compileBundleRules,
   compileItemFilters,
   COMPOUND_EXTENSIONS,
   detectAudioFormat,
@@ -26,7 +27,13 @@ import {
   Platform,
   SubProduct,
 } from "../types/bundle.ts";
-import { DownloadInfo, Options, Totals } from "../types/general.ts";
+import {
+  BundleRule,
+  DownloadInfo,
+  DownloadRuleOverrides,
+  Options,
+  Totals,
+} from "../types/general.ts";
 
 const VIDEO_COMPANION_RE =
   /\b(subtitles?|supplement|captions?)\b|[_-](subtitles?|supplement|captions?)(?:[_.-]|$)|\.(srt|vtt|ass|sub)$/i;
@@ -411,6 +418,35 @@ function getSharedExtSet(
   return shared;
 }
 
+function extractRuleOverrides(
+  rule?: BundleRule,
+): DownloadRuleOverrides | undefined {
+  if (!rule) return undefined;
+  const overrides: DownloadRuleOverrides = {};
+  let hasAny = false;
+  if (rule.opf !== undefined) {
+    overrides.opf = rule.opf;
+    hasAny = true;
+  }
+  if (rule.nfo !== undefined) {
+    overrides.nfo = rule.nfo;
+    hasAny = true;
+  }
+  if (rule.comicInfo !== undefined) {
+    overrides.comicInfo = rule.comicInfo;
+    hasAny = true;
+  }
+  if (rule.covers !== undefined) {
+    overrides.covers = rule.covers;
+    hasAny = true;
+  }
+  if (rule.extract !== undefined) {
+    overrides.extract = rule.extract;
+    hasAny = true;
+  }
+  return hasAny ? overrides : undefined;
+}
+
 /**
  * Constructs a DownloadInfo object for a given bundle subproduct and download structure.
  */
@@ -426,6 +462,7 @@ function createDownloadInfo(
   disambiguateHumanExt = false,
   downloadPlatform?: string,
   preferStemQualifier = false,
+  rule?: BundleRule,
 ): DownloadInfo {
   if (!struct.url) {
     throw new Error(
@@ -455,13 +492,17 @@ function createDownloadInfo(
   let downloadPath: string;
   let filePath: string;
 
-  if (options.outputTemplate) {
+  const effectiveOutputTemplate = rule?.outputTemplate !== undefined
+    ? rule.outputTemplate
+    : options.outputTemplate;
+
+  if (effectiveOutputTemplate) {
     const isoDate = isNaN(date.getTime())
       ? "0000-01-01"
       : date.toISOString().split("T")[0];
     const resolved = resolveOutputTemplate(
       options.downloadFolder,
-      options.outputTemplate,
+      effectiveOutputTemplate,
       {
         bundle: bundle.product.human_name,
         publisher: subProduct.payee?.human_name,
@@ -520,6 +561,7 @@ function createDownloadInfo(
     filePath = resolve(downloadPath, fileName);
   }
 
+  const ruleOverrides = extractRuleOverrides(rule);
   return {
     bundle: bundle.product.human_name,
     gameKey: bundle.gamekey,
@@ -540,6 +582,7 @@ function createDownloadInfo(
     structName: struct.name ?? fileName,
     date,
     file_size: struct.file_size,
+    ...(ruleOverrides ? { ruleOverrides } : {}),
   };
 }
 
@@ -576,13 +619,15 @@ export function filterBundles(
   const platformRank = new Map<string, number>();
   platforms.forEach((p, idx) => platformRank.set(p, idx));
   const filters = compileItemFilters(options);
+  const resolveRule = compileBundleRules(options.rules);
+  const ruleFormatsCache = new Map<BundleRule, string[]>();
 
   for (const bundle of bundles) {
     if (!filters.matchesBundleKey(bundle.gamekey ?? "")) continue;
     const bundleDate = new Date(bundle.created);
     const sanitizedBundleName = !options.outputTemplate && options.bundleFolders
       ? sanitizeFilename(bundle.product.human_name)
-      : "";
+      : undefined;
     for (const subProduct of bundle.subproducts) {
       if (
         !filters.matchesText(
@@ -593,10 +638,32 @@ export function filterBundles(
       ) {
         continue;
       }
+      const rule = resolveRule(
+        bundle.product.human_name,
+        subProduct.payee?.human_name,
+        subProduct.human_name,
+      );
+      const effectiveDedup = rule?.dedup ?? options.dedup;
+      let effectiveFormats = formats;
+      if (rule?.format) {
+        let cached = ruleFormatsCache.get(rule);
+        if (!cached) {
+          cached = expandFormatPreferences(rule.format);
+          ruleFormatsCache.set(rule, cached);
+        }
+        effectiveFormats = cached;
+      }
+      const effectiveAudioFormats = rule?.audioFormat ??
+        options.audioFormat ??
+        DEFAULT_AUDIO_FORMATS;
+      const effectiveVideoQuality = rule?.videoQuality ??
+        options.videoQuality ??
+        ["best"];
+
       const sanitizedProductName =
         !options.outputTemplate && options.productFolders
           ? sanitizeFilename(subProduct.human_name)
-          : "";
+          : undefined;
       const activeDownloads = subProduct.downloads
         .filter((d) => platformRank.has(d.platform))
         .sort((a, b) =>
@@ -612,8 +679,8 @@ export function filterBundles(
         let structsToAdd: DownloadStruct[] = [];
 
         if (download.platform === Platform.Ebook) {
-          if (options.dedup) {
-            for (const format of formats) {
+          if (effectiveDedup) {
+            for (const format of effectiveFormats) {
               const matchingStructs = sizeFilteredStructs.filter((s) =>
                 isMatchingEbookStruct(s, format)
               );
@@ -624,7 +691,7 @@ export function filterBundles(
             }
           } else {
             const seenStructs = new Set<DownloadStruct>();
-            for (const format of formats) {
+            for (const format of effectiveFormats) {
               for (const s of sizeFilteredStructs) {
                 if (!seenStructs.has(s) && isMatchingEbookStruct(s, format)) {
                   seenStructs.add(s);
@@ -647,8 +714,8 @@ export function filterBundles(
         ) {
           structsToAdd = selectVideoStructs(
             sizeFilteredStructs,
-            options.videoQuality ?? ["best"],
-            options.dedup,
+            effectiveVideoQuality,
+            effectiveDedup,
           );
         } else if (
           download.platform === Platform.Audio ||
@@ -657,8 +724,8 @@ export function filterBundles(
         ) {
           structsToAdd = selectAudioStructs(
             sizeFilteredStructs,
-            options.audioFormat ?? DEFAULT_AUDIO_FORMATS,
-            options.dedup,
+            effectiveAudioFormats,
+            effectiveDedup,
           );
         } else {
           // Non-ebook/non-video/non-audio platforms (games, etc.) are added directly
@@ -676,12 +743,13 @@ export function filterBundles(
           sanitizedBundleName,
           sanitizedProductName,
           totals,
+          rule,
         );
 
         for (const downloadInfo of builtItems) {
           // Check for duplicates using Maps (supports single-hash items as well as dual-hash)
           let duplicateSource: DownloadInfo | undefined;
-          if (options.dedup) {
+          if (effectiveDedup) {
             if (!options.humanFileNames) {
               duplicateSource = byFileName.get(
                 downloadInfo.fileName.toLowerCase(),
@@ -709,7 +777,7 @@ export function filterBundles(
                 downloadInfo.filePath.toLowerCase(),
                 downloadInfo,
               );
-              if (options.dedup) {
+              if (effectiveDedup) {
                 if (!options.humanFileNames) {
                   byFileName.set(
                     downloadInfo.fileName.toLowerCase(),
@@ -766,14 +834,34 @@ export function filterEbooks(
   totals: Totals,
   progress: MultiBarWrapper,
 ): DownloadInfo[] {
-  const formats = expandFormatPreferences(options.format ?? []);
-  const formatRank = new Map<string, number>();
-  formats.forEach((f, idx) => formatRank.set(f, idx));
+  const defaultFormats = expandFormatPreferences(options.format ?? []);
+  const defaultRankMap = new Map<string, number>();
+  defaultFormats.forEach((f, idx) => defaultRankMap.set(f, idx));
+  const ruleFormatCache = new Map<
+    BundleRule,
+    { formats: string[]; rankMap: Map<string, number> }
+  >();
 
-  const getStructRank = (s: DownloadStruct): number => {
+  const getRuleFormats = (rule?: BundleRule) => {
+    if (!rule?.format) {
+      return { formats: defaultFormats, rankMap: defaultRankMap };
+    }
+    let cached = ruleFormatCache.get(rule);
+    if (!cached) {
+      const fmts = expandFormatPreferences(rule.format);
+      const rankMap = new Map<string, number>();
+      fmts.forEach((f, idx) => rankMap.set(f, idx));
+      cached = { formats: fmts, rankMap };
+      ruleFormatCache.set(rule, cached);
+    }
+    return cached;
+  };
+
+  const getStructRank = (s: DownloadStruct, rule?: BundleRule): number => {
+    const { formats, rankMap } = getRuleFormats(rule);
     for (const fmt of formats) {
       if (isMatchingEbookStruct(s, fmt)) {
-        return formatRank.get(fmt) ?? Infinity;
+        return rankMap.get(fmt) ?? Infinity;
       }
     }
     return Infinity;
@@ -782,12 +870,12 @@ export function filterEbooks(
   return filterMediaByPriority(bundles, options, totals, progress, {
     mediaLabel: "ebooks",
     isMatchingDownload: (d) => d.platform === Platform.Ebook,
-    selectStructs: (structs, dedup) => {
+    selectStructs: (structs, dedup, rule) => {
       if (dedup) {
         let bestStruct: DownloadStruct | undefined;
         let minRank = Infinity;
         for (const s of structs) {
-          const rank = getStructRank(s);
+          const rank = getStructRank(s, rule);
           if (rank < minRank) {
             minRank = rank;
             bestStruct = s;
@@ -797,15 +885,15 @@ export function filterEbooks(
       }
       const matched: { struct: DownloadStruct; rank: number }[] = [];
       for (const s of structs) {
-        const rank = getStructRank(s);
+        const rank = getStructRank(s, rule);
         if (rank !== Infinity) matched.push({ struct: s, rank });
       }
       if (matched.length === 0) return [];
       matched.sort((a, b) => a.rank - b.rank);
       return matched.map((m) => m.struct);
     },
-    rankAndScore: (selectedStructs) => ({
-      rank: getStructRank(selectedStructs[0]),
+    rankAndScore: (selectedStructs, rule) => ({
+      rank: getStructRank(selectedStructs[0], rule),
       score: 0,
     }),
   });
@@ -827,9 +915,10 @@ function buildSelectedDownloadInfos(
   bundleDate: Date,
   options: Options,
   filters: ReturnType<typeof compileItemFilters>,
-  sanitizedBundleName: string,
-  sanitizedProductName: string,
+  sanitizedBundleName: string | undefined,
+  sanitizedProductName: string | undefined,
   totals: Totals,
+  rule?: BundleRule,
 ): { items: DownloadInfo[]; keptStructs: DownloadStruct[]; maxDate: Date } {
   const sharedExts = options.humanFileNames
     ? getSharedExtSet(selectedStructs, Boolean(options.torrent))
@@ -896,6 +985,7 @@ function buildSelectedDownloadInfos(
         disambiguate,
         download.platform,
         preferStem,
+        rule,
       ),
     );
   }
@@ -909,8 +999,12 @@ interface MediaFilterConfig {
   selectStructs: (
     structs: DownloadStruct[],
     dedup?: boolean,
+    rule?: BundleRule,
   ) => DownloadStruct[];
-  rankAndScore: (selectedStructs: DownloadStruct[]) => {
+  rankAndScore: (
+    selectedStructs: DownloadStruct[],
+    rule?: BundleRule,
+  ) => {
     rank: number;
     score: number;
   };
@@ -931,6 +1025,7 @@ function filterMediaByPriority(
   const byMachineName = new Map<string, SubproductGroupEntry>();
   const byFilePath = new Map<string, DownloadInfo>();
   const filters = compileItemFilters(options);
+  const resolveRule = compileBundleRules(options.rules);
   let matchingBundleCount = 0;
 
   for (const bundle of bundles) {
@@ -940,7 +1035,7 @@ function filterMediaByPriority(
     const bundleDate = new Date(bundle.created);
     const sanitizedBundleName = !options.outputTemplate && options.bundleFolders
       ? sanitizeFilename(bundle.product.human_name)
-      : "";
+      : undefined;
 
     for (const subProduct of bundle.subproducts) {
       const matchingDownloads = subProduct.downloads.filter(
@@ -956,10 +1051,16 @@ function filterMediaByPriority(
       ) {
         continue;
       }
+      const rule = resolveRule(
+        bundle.product.human_name,
+        subProduct.payee?.human_name,
+        subProduct.human_name,
+      );
+      const effectiveDedup = rule?.dedup ?? options.dedup;
       const sanitizedProductName =
         !options.outputTemplate && options.productFolders
           ? sanitizeFilename(subProduct.human_name)
-          : "";
+          : undefined;
 
       for (const download of matchingDownloads) {
         const sizeFilteredStructs = download.download_struct.filter(
@@ -968,7 +1069,8 @@ function filterMediaByPriority(
         if (sizeFilteredStructs.length === 0) continue;
         const selectedStructs = config.selectStructs(
           sizeFilteredStructs,
-          options.dedup,
+          effectiveDedup,
+          rule,
         );
         if (selectedStructs.length === 0) continue;
 
@@ -983,6 +1085,7 @@ function filterMediaByPriority(
           sanitizedBundleName,
           sanitizedProductName,
           totals,
+          rule,
         );
         if (items.length === 0) continue;
 
@@ -991,14 +1094,14 @@ function filterMediaByPriority(
           matchingBundleCount++;
         }
 
-        const { rank, score } = config.rankAndScore(keptStructs);
+        const { rank, score } = config.rankAndScore(keptStructs, rule);
         const machineKey = (
           subProduct.machine_name ||
           subProduct.entitlement_id ||
           subProduct.human_name ||
           ""
         ).toLowerCase();
-        const existing = options.dedup
+        const existing = effectiveDedup
           ? byMachineName.get(machineKey)
           : undefined;
         const sameBundleSameRank = Boolean(
@@ -1052,7 +1155,7 @@ function filterMediaByPriority(
           }
         }
 
-        if (options.dedup && keptItems.length > 0) {
+        if (effectiveDedup && keptItems.length > 0) {
           if (sameBundleSameRank && existing) {
             existing.items.push(...keptItems);
             if (maxDate > existing.date) existing.date = maxDate;
@@ -1091,18 +1194,29 @@ export function filterAudio(
   totals: Totals,
   progress: MultiBarWrapper,
 ): DownloadInfo[] {
-  const audioPrefs =
+  const defaultAudioPrefs =
     (options.audioFormat && options.audioFormat.length > 0
       ? options.audioFormat
       : DEFAULT_AUDIO_FORMATS).map(normalizeAudioFormat);
+  const ruleAudioCache = new Map<BundleRule, string[]>();
+  const getAudioPrefs = (rule?: BundleRule): string[] => {
+    if (!rule?.audioFormat) return defaultAudioPrefs;
+    let cached = ruleAudioCache.get(rule);
+    if (!cached) {
+      cached = rule.audioFormat.map(normalizeAudioFormat);
+      ruleAudioCache.set(rule, cached);
+    }
+    return cached;
+  };
 
   return filterMediaByPriority(bundles, options, totals, progress, {
     mediaLabel: "audio",
     isMatchingDownload: (d) =>
       d.platform === Platform.Audio || isComedyAudioDownload(d),
-    selectStructs: (structs, dedup) =>
-      selectAudioStructs(structs, audioPrefs, dedup),
-    rankAndScore: (selectedStructs) => {
+    selectStructs: (structs, dedup, rule) =>
+      selectAudioStructs(structs, getAudioPrefs(rule), dedup),
+    rankAndScore: (selectedStructs, rule) => {
+      const audioPrefs = getAudioPrefs(rule);
       let rank = Infinity;
       const untaggedFallbackRank = (() => {
         const mp3Idx = audioPrefs.indexOf("mp3");
@@ -1130,18 +1244,29 @@ export function filterVideos(
   totals: Totals,
   progress: MultiBarWrapper,
 ): DownloadInfo[] {
-  const videoPrefs =
+  const defaultVideoPrefs =
     (options.videoQuality && options.videoQuality.length > 0
       ? options.videoQuality
       : ["best"]).map(normalizeVideoQuality);
+  const ruleVideoCache = new Map<BundleRule, string[]>();
+  const getVideoPrefs = (rule?: BundleRule): string[] => {
+    if (!rule?.videoQuality) return defaultVideoPrefs;
+    let cached = ruleVideoCache.get(rule);
+    if (!cached) {
+      cached = rule.videoQuality.map(normalizeVideoQuality);
+      ruleVideoCache.set(rule, cached);
+    }
+    return cached;
+  };
 
   return filterMediaByPriority(bundles, options, totals, progress, {
     mediaLabel: "videos",
     isMatchingDownload: (d) =>
       d.platform === Platform.Video || isComedyVideoDownload(d),
-    selectStructs: (structs, dedup) =>
-      selectVideoStructs(structs, videoPrefs, dedup),
-    rankAndScore: (selectedStructs) => {
+    selectStructs: (structs, dedup, rule) =>
+      selectVideoStructs(structs, getVideoPrefs(rule), dedup),
+    rankAndScore: (selectedStructs, rule) => {
+      const videoPrefs = getVideoPrefs(rule);
       const primarySelected = selectedStructs.find(
         (s) => !isVideoCompanionStruct(s),
       ) ?? selectedStructs[0];

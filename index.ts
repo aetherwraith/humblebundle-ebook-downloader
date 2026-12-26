@@ -1,9 +1,11 @@
 import { newQueue } from "@henrygd/queue";
+import { delay } from "@std/async/delay";
 import { parseArgs } from "@std/cli/parse-args";
 import { WalkEntry } from "@std/fs/walk";
 import { resolve } from "@std/path";
 
 import { MultiBarWrapper, writeRawStdout } from "./utils/progressWrapper.ts";
+import { readCookiesFromBrowser } from "./utils/browserCookies.ts";
 import {
   checksum,
   getChecksumCacheKey,
@@ -14,6 +16,7 @@ import {
   cacheFileName,
   COMMAND_SCHEMA,
   COMMANDS,
+  CommandSchemaEntry,
   EXIT_CODES,
   logFileName,
   parseOptions,
@@ -34,6 +37,8 @@ import {
   computeAndPrintDiff,
   deleteEmptyFolders,
   exportCatalog,
+  exportChecksumManifests,
+  findAndDedupDuplicates,
   generateAudioPlaylists,
   printBundleDetails,
   printBundlesList,
@@ -56,7 +61,11 @@ import {
   writeJsonFile,
   writeJsonFileSync,
 } from "./utils/fsStore.ts";
-import { compileItemFilters, parseItemIndexRanges } from "./utils/generic.ts";
+import {
+  compileItemFilters,
+  parseDurationMs,
+  parseItemIndexRanges,
+} from "./utils/generic.ts";
 import {
   checkOptions,
   generateShellCompletion,
@@ -83,6 +92,7 @@ import {
   DownloadInfo,
   FailedDownload,
   Options,
+  Queues,
   Totals,
 } from "./types/general.ts";
 import { Bundle, Checksums } from "./types/bundle.ts";
@@ -91,6 +101,29 @@ import { filterTroves } from "./utils/troves.ts";
 
 let activeProgress: MultiBarWrapper | undefined;
 let activeLock: DownloadLockHandle | undefined;
+
+function formatWaitDuration(ms: number): string {
+  const totalSec = Math.max(1, Math.round(ms / 1000));
+  const days = Math.floor(totalSec / 86_400);
+  const hours = Math.floor((totalSec % 86_400) / 3_600);
+  const mins = Math.floor((totalSec % 3_600) / 60);
+  const secs = totalSec % 60;
+  const parts: string[] = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hours > 0) parts.push(`${hours}h`);
+  if (mins > 0) parts.push(`${mins}m`);
+  if (parts.length === 0 || (days === 0 && hours === 0 && secs > 0)) {
+    parts.push(`${secs}s`);
+  }
+  return parts.join(" ");
+}
+
+interface ActiveCycleState {
+  queues?: Queues;
+  checksums?: Record<string, Checksums>;
+  canSaveChecksumCache?: boolean;
+  totals?: Totals;
+}
 
 function getFailedEntryMatchKey(
   item: Pick<FailedDownload, "bundle" | "fileName" | "gameKey" | "machineName">,
@@ -144,13 +177,6 @@ async function main(): Promise<void> {
   }
 
   const behavior = COMMAND_SCHEMA[command] ?? { description: "" };
-
-  // Initialize the queues (respect low --parallel values like --parallel 1)
-  const queues = {
-    fileCheck: newQueue(options.parallel),
-    orderInfo: newQueue(Math.max(1, Math.min(options.parallel, 5))),
-    downloads: newQueue(options.parallel),
-  };
 
   setDefaultHttpTimeoutSeconds(options.httpTimeout);
   setDefaultHttpRetries(options.retries);
@@ -229,12 +255,196 @@ async function main(): Promise<void> {
     );
   }
 
+  const watchIntervalMs = options.watch
+    ? parseDurationMs(options.watch)
+    : undefined;
+  const abortController = new AbortController();
+  const activeState: ActiveCycleState = {};
+  let shuttingDown = false;
+  let pendingExitCode: number | undefined;
+
+  const createShutdownHandler = (exitCode: number) => async () => {
+    if (shuttingDown) {
+      activeLock?.release();
+      Deno.exit(exitCode);
+    }
+    shuttingDown = true;
+    pendingExitCode = exitCode;
+    abortController.abort();
+
+    if (activeState.queues) {
+      for (const queue of Object.values(activeState.queues)) {
+        try {
+          queue.clear();
+        } catch (_err) {
+          // Ignore errors when clearing queues during shutdown
+        }
+      }
+    }
+    clearExtractionQueue();
+
+    // Give aborted in-flight workers a brief window to close open file handles (important on Windows)
+    if (activeState.queues) {
+      await Promise.race([
+        activeState.queues.downloads.done().catch(() => {}),
+        new Promise<void>((r) => setTimeout(r, 250)),
+      ]);
+    }
+
+    cleanupActivePartFilesSync();
+    if (
+      activeState.canSaveChecksumCache &&
+      activeState.checksums &&
+      isChecksumCacheDirty(activeState.checksums)
+    ) {
+      try {
+        writeJsonFileSync(
+          options.downloadFolder,
+          cacheFileName,
+          activeState.checksums,
+        );
+      } catch {
+        // Ignore emergency shutdown write errors
+      }
+    }
+    activeProgress?.stop();
+    activeProgress = undefined;
+    activeLock?.release();
+    activeLock = undefined;
+    if (activeState.totals) {
+      printRunSummary(activeState.totals, Boolean(options.json));
+    }
+    Deno.exit(exitCode);
+  };
+
+  const onSigint = createShutdownHandler(EXIT_CODES.SIGINT);
+  const onSigterm = createShutdownHandler(EXIT_CODES.SIGTERM);
+  Deno.addSignalListener("SIGINT", onSigint);
+  if (Deno.build.os !== "windows") {
+    Deno.addSignalListener("SIGTERM", onSigterm);
+  }
+
+  try {
+    if (!watchIntervalMs) {
+      const code = await runCycle(
+        options,
+        command,
+        behavior,
+        abortController.signal,
+        activeState,
+      );
+      if (code !== EXIT_CODES.OK) {
+        Deno.exit(code);
+      }
+      return;
+    }
+
+    for (let cycle = 1; !abortController.signal.aborted; cycle++) {
+      let cycleOptions: Options = cycle === 1
+        ? options
+        : { ...options, update: true };
+
+      // Re-import browser cookies on subsequent watch cycles so renewed browser sessions stay valid
+      if (cycle > 1 && options.cookiesFromBrowser) {
+        try {
+          const refreshed = await readCookiesFromBrowser(
+            options.cookiesFromBrowser,
+          );
+          cycleOptions = {
+            ...cycleOptions,
+            authToken: refreshed.cookieHeader,
+          };
+        } catch (err) {
+          if (!options.json) {
+            console.warn(
+              `[Watch] Warning: Could not refresh browser cookies: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+          }
+        }
+      }
+
+      if (!options.json) {
+        console.log(
+          `[Watch] Starting sync cycle #${cycle} at ${
+            new Date().toISOString()
+          }...`,
+        );
+      }
+
+      try {
+        await runCycle(
+          cycleOptions,
+          command,
+          behavior,
+          abortController.signal,
+          activeState,
+        );
+      } catch (err) {
+        if (abortController.signal.aborted) break;
+        if (err instanceof AuthError) {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[Watch] Cycle #${cycle} failed: ${msg}`);
+      }
+
+      if (abortController.signal.aborted) break;
+
+      const jitter = Math.round((Math.random() * 0.1 - 0.05) * watchIntervalMs);
+      const sleepMs = Math.max(1_000, watchIntervalMs + jitter);
+      const nextRunAt = new Date(Date.now() + sleepMs);
+      if (!options.json) {
+        console.log(
+          `[Watch] Cycle #${cycle} complete. Next sync at ${nextRunAt.toISOString()} (in ~${
+            formatWaitDuration(sleepMs)
+          })`,
+        );
+      }
+      try {
+        await delay(sleepMs, { signal: abortController.signal });
+      } catch {
+        break;
+      }
+    }
+
+    if (pendingExitCode !== undefined) {
+      Deno.exit(pendingExitCode);
+    }
+  } finally {
+    try {
+      Deno.removeSignalListener("SIGINT", onSigint);
+      if (Deno.build.os !== "windows") {
+        Deno.removeSignalListener("SIGTERM", onSigterm);
+      }
+    } catch {
+      // Ignore signal listener cleanup errors
+    }
+  }
+}
+
+async function runCycle(
+  options: Options,
+  command: string,
+  behavior: CommandSchemaEntry,
+  signal: AbortSignal,
+  activeState: ActiveCycleState,
+): Promise<number> {
+  // Initialize the queues (respect low --parallel values like --parallel 1)
+  const queues: Queues = {
+    fileCheck: newQueue(options.parallel),
+    orderInfo: newQueue(Math.max(1, Math.min(options.parallel, 5))),
+    downloads: newQueue(options.parallel),
+  };
+
   // Acquire advisory lockfile for mutating runs to prevent overlapping cron jobs from corrupting state
   const needsLock = !options.dryRun &&
     (!behavior.readOnly ||
       command === COMMANDS.repair ||
       command === COMMANDS.checksums ||
-      command === COMMANDS.cleanupTrash);
+      command === COMMANDS.cleanupTrash ||
+      (command === COMMANDS.duplicates && Boolean(options.dedupDisk)));
   if (needsLock && options.downloadFolder) {
     activeLock = await acquireDownloadLock(options.downloadFolder, command);
   }
@@ -270,64 +480,21 @@ async function main(): Promise<void> {
   });
   activeProgress = progress;
 
-  // Load checksum cache when needed by the command
-  const checksums: Record<string, Checksums> = behavior.skipChecksumLoad
+  // Load checksum cache when needed by the command (or when --export-sums is requested)
+  const shouldSkipChecksumLoad = Boolean(
+    behavior.skipChecksumLoad && !options.exportSums,
+  );
+  const checksums: Record<string, Checksums> = shouldSkipChecksumLoad
     ? {}
     : await loadChecksumCache(options, progress);
   totals.checksumsLoaded = Object.keys(checksums).length;
 
   const canSaveChecksumCache = !options.dryRun && !behavior.skipChecksumSave;
 
-  // Handle process signals with two-stage SIGINT/SIGTERM support
-  const abortController = new AbortController();
-  const signal = abortController.signal;
-  let shuttingDown = false;
-
-  const createShutdownHandler = (exitCode: number) => async () => {
-    if (shuttingDown) {
-      activeLock?.release();
-      Deno.exit(exitCode);
-    }
-    shuttingDown = true;
-    abortController.abort();
-
-    for (const queue of Object.values(queues)) {
-      try {
-        queue.clear();
-      } catch (_err) {
-        // Ignore errors when clearing queues during shutdown
-      }
-    }
-    clearExtractionQueue();
-
-    // Give aborted in-flight workers a brief window to close open file handles (important on Windows)
-    await Promise.race([
-      queues.downloads.done().catch(() => {}),
-      new Promise<void>((r) => setTimeout(r, 250)),
-    ]);
-
-    cleanupActivePartFilesSync();
-    if (canSaveChecksumCache && isChecksumCacheDirty(checksums)) {
-      try {
-        writeJsonFileSync(options.downloadFolder, cacheFileName, checksums);
-      } catch {
-        // Ignore emergency shutdown write errors
-      }
-    }
-    progress.stop();
-    activeProgress = undefined;
-    activeLock?.release();
-    activeLock = undefined;
-    printRunSummary(totals, Boolean(options.json));
-    Deno.exit(exitCode);
-  };
-
-  const onSigint = createShutdownHandler(EXIT_CODES.SIGINT);
-  const onSigterm = createShutdownHandler(EXIT_CODES.SIGTERM);
-  Deno.addSignalListener("SIGINT", onSigint);
-  if (Deno.build.os !== "windows") {
-    Deno.addSignalListener("SIGTERM", onSigterm);
-  }
+  activeState.queues = queues;
+  activeState.checksums = checksums;
+  activeState.canSaveChecksumCache = canSaveChecksumCache;
+  activeState.totals = totals;
 
   let filteredBundles: DownloadInfo[] = [];
   let allBundles: Bundle[] = [];
@@ -349,6 +516,15 @@ async function main(): Promise<void> {
           options.dryRun ? "[Dry Run] Would remove" : "Removed"
         } ${removed} file(s) from .trash`,
       );
+    } else if (command === COMMANDS.duplicates) {
+      progress.stop();
+      await findAndDedupDuplicates(
+        checksums,
+        options.downloadFolder,
+        options,
+        progress,
+      );
+      if (options.json) printedJson = true;
     } else if (command === COMMANDS.checksums) {
       progress.log(
         `Calculating checksums of all files in ${options.downloadFolder}`,
@@ -663,6 +839,15 @@ async function main(): Promise<void> {
             options.opds ? ", and opds.xml" : ""
           } in ${options.downloadFolder}`,
         );
+        if (options.exportSums && !signal.aborted) {
+          await exportChecksumManifests(
+            checksums,
+            options.downloadFolder,
+            options.exportSums,
+            Boolean(options.dryRun),
+            progress,
+          );
+        }
       } else if (command === COMMANDS.stats || command === COMMANDS.list) {
         progress.stop();
         if (!printedDiffJson) {
@@ -821,6 +1006,20 @@ async function main(): Promise<void> {
       }
     }
 
+    if (
+      options.exportSums &&
+      command !== COMMANDS.export &&
+      !signal.aborted
+    ) {
+      await exportChecksumManifests(
+        checksums,
+        options.downloadFolder,
+        options.exportSums,
+        Boolean(options.dryRun),
+        progress,
+      );
+    }
+
     // Persist or clear failed.json without dropping un-attempted / budget-skipped failures
     if (
       !options.dryRun &&
@@ -912,21 +1111,18 @@ async function main(): Promise<void> {
     }
 
     if ((totals.failedDownloads?.length ?? 0) > 0) {
-      Deno.exit(EXIT_CODES.PARTIAL_FAILURE);
+      return EXIT_CODES.PARTIAL_FAILURE;
     }
+    return EXIT_CODES.OK;
   } finally {
     progress.stop();
     activeProgress = undefined;
     activeLock?.release();
     activeLock = undefined;
-    try {
-      Deno.removeSignalListener("SIGINT", onSigint);
-      if (Deno.build.os !== "windows") {
-        Deno.removeSignalListener("SIGTERM", onSigterm);
-      }
-    } catch {
-      // Ignore signal listener cleanup errors
-    }
+    activeState.queues = undefined;
+    activeState.checksums = undefined;
+    activeState.canSaveChecksumCache = false;
+    activeState.totals = undefined;
   }
 }
 
