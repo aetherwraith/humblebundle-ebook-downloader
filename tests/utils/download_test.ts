@@ -1,3 +1,4 @@
+import { newQueue } from "@henrygd/queue";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { exists } from "@std/fs";
 import { join } from "@std/path";
@@ -321,6 +322,100 @@ Deno.test("verifyItems - marks local mismatch as acceptedApiMismatch=false and c
     assertEquals(checksums["book.epub"]?.hashErrors, undefined);
     assertEquals(checksums["book.epub"]?.acceptedApiMismatch, undefined);
     assertEquals(totals2.doneDownloads, 1);
+
+    // 3. Accepted stale Humble API hash (`acceptedApiMismatch: true`) on a valid non-epub file
+    // passes verify without overwriting acceptedApiMismatch to false
+    const txtPath = join(dir, "guide.txt");
+    await Deno.writeTextFile(txtPath, "Hello World");
+    checksums["guide.txt"] = {
+      sha1: "0a4d55a8d778e5022fab701977c5d840bbc486d0",
+      hashErrors: 1,
+      failedApiHash: "ffffffffffffffffffffffffffffffffffffffff|",
+      acceptedApiMismatch: true,
+      verifiedSize: 11,
+    };
+    queue.pending = [];
+    const totals3 = makeTotals();
+    verifyItems(
+      [{
+        name: "Guide",
+        bundle: "Bundle",
+        gameKey: "gk",
+        machineName: "g",
+        fileName: "guide.txt",
+        downloadPath: dir,
+        filePath: txtPath,
+        url: new URL("https://cdn.example.com/guide.txt"),
+        structName: "TXT",
+        sha1: "ffffffffffffffffffffffffffffffffffffffff",
+        file_size: 11,
+        date: new Date(),
+      } as DownloadInfo],
+      progress,
+      checksums,
+      {
+        fileCheck: queue,
+        downloads: queue,
+        orderInfo: queue,
+      } as unknown as Queues,
+      totals3,
+      undefined,
+      { downloadFolder: dir } as Options,
+      false,
+    );
+    await Promise.all(queue.pending);
+    assertEquals(totals3.doneDownloads, 1);
+    assertEquals(totals3.failedDownloads?.length, 0);
+    assertEquals(checksums["guide.txt"]?.acceptedApiMismatch, true);
+  } finally {
+    progress.stop();
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("downloadItems - queue.clear() on Ctrl-C does not leak unhandled 'Queue cleared' rejections", async () => {
+  const dir = await Deno.makeTempDir();
+  const progress = new MultiBarWrapper({ quietTerminal: true });
+  const ac = new AbortController();
+  try {
+    const queues: Queues = {
+      fileCheck: newQueue(1),
+      orderInfo: newQueue(1),
+      downloads: newQueue(1),
+    };
+    const items: DownloadInfo[] = Array.from({ length: 10 }, (_, idx) => ({
+      name: `Book ${idx}`,
+      bundle: "Bundle",
+      gameKey: "gk",
+      machineName: `m_${idx}`,
+      fileName: `book_${idx}.epub`,
+      downloadPath: dir,
+      filePath: join(dir, `book_${idx}.epub`),
+      url: new URL(`https://cdn.example.com/book_${idx}.epub`),
+      structName: "EPUB",
+      file_size: 100,
+      date: new Date(),
+    }));
+    const totals = makeTotals();
+    downloadItems(
+      items,
+      progress,
+      {},
+      queues,
+      totals,
+      ac.signal,
+      { downloadFolder: dir, dryRun: true } as Options,
+    );
+    // Simulate Ctrl-C shutdown clearing pending queued items
+    ac.abort();
+    queues.fileCheck.clear();
+    queues.downloads.clear();
+    await Promise.allSettled([
+      queues.fileCheck.done(),
+      queues.downloads.done(),
+    ]);
+    // Yield a microtask/timer tick to ensure Deno catches any unhandled rejection
+    await new Promise((r) => setTimeout(r, 20));
   } finally {
     progress.stop();
     await Deno.remove(dir, { recursive: true }).catch(() => {});

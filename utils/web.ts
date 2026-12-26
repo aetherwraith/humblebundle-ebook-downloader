@@ -1721,7 +1721,7 @@ async function fetchAllLibraryItems(
       } catch {
         failedPages.push(pageNum);
       }
-    });
+    })?.catch(() => {});
   }
   await pageQueue.done();
   // Retry any transiently failed pages once so partial glitches don't truncate the library
@@ -2192,7 +2192,7 @@ export async function getAllBundles(
         } finally {
           progressBar.increment();
         }
-      });
+      })?.catch(() => {});
     }
 
     await queues.orderInfo.done();
