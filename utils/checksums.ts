@@ -3,11 +3,22 @@ import { encodeHex } from "@std/encoding/hex";
 import { yellow } from "@std/fmt/colors";
 import { dirname, relative, resolve } from "@std/path";
 import { getExtractedDirPath, isExtractableArchive } from "./archives.ts";
-import { getRawChecksumCache } from "./fsStore.ts";
+import {
+  ensureDirCached,
+  getRawChecksumCache,
+  IS_CASE_INSENSITIVE_FS,
+  normalizeFsKey,
+  renameWithWindowsRetry,
+} from "./fsStore.ts";
 import { stripFileExtension } from "./generic.ts";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
 import { StreamProgress } from "./streamProgress.ts";
-import { findZipEocd, hasZipEntry, readFileRange } from "./zipReader.ts";
+import {
+  findZipEocd,
+  hasZipEntry,
+  readFileRange,
+  verifyZipArchiveIntegrity,
+} from "./zipReader.ts";
 
 import { DownloadInfo, Totals } from "../types/general.ts";
 import { Checksums } from "../types/bundle.ts";
@@ -271,11 +282,15 @@ export async function checkSignatureMatch(
       return true;
     }
 
-    // Reuse diskHash if getOrComputeChecksum already hashed the needed algorithms;
-    // otherwise hash both algorithms once now so we don't re-read the file if it changed.
-    const needsFullRehash = !fromDisk ||
-      Boolean(previousEntry.sha1 && !hash.sha1) ||
-      Boolean(previousEntry.md5 && !hash.md5);
+    // Reuse diskHash if getOrComputeChecksum already hashed the file and it ALREADY matches
+    // previousEntry; only perform a full dual-algorithm rehash when needed.
+    const alreadyMatchesPrev = fromDisk &&
+      ((previousEntry.sha1 && previousEntry.sha1 === hash.sha1) ||
+        (previousEntry.md5 && previousEntry.md5 === hash.md5));
+    const needsFullRehash = !alreadyMatchesPrev &&
+      (!fromDisk ||
+        Boolean(previousEntry.sha1 && !hash.sha1) ||
+        Boolean(previousEntry.md5 && !hash.md5));
     rehashedFromDisk = !needsFullRehash
       ? hash
       : await checksum(download.filePath, progress, stat.size, {
@@ -372,9 +387,9 @@ async function getOrComputeChecksum(
     if (cached.verifiedMtime === undefined && fileMtime !== undefined) {
       cached.verifiedMtime = fileMtime;
     }
-    // Migrate legacy fileName key to cacheKey if different
+    // Migrate legacy fileName key to cacheKey as an independent clone
     if (cacheKey !== download.fileName && !checksums[cacheKey]) {
-      checksums[cacheKey] = cached;
+      checksums[cacheKey] = { ...cached };
     }
     return { entry: cached, fromDisk: false };
   }
@@ -482,7 +497,9 @@ function findCandidateCacheKeys(
       hashIndex.get(expMd5)?.forEach((k) => candidateKeys.add(k));
     }
   } else {
-    for (const [key, cachedHash] of Object.entries(checksums)) {
+    for (
+      const [key, cachedHash] of Object.entries(getRawChecksumCache(checksums))
+    ) {
       if (isHashVerified(download, cachedHash)) {
         candidateKeys.add(key);
       }
@@ -529,14 +546,14 @@ async function findVerifiedCandidateOnDisk(
     if (!cachedHash || !isHashVerified(download, cachedHash)) continue;
 
     const candidatePath = resolve(resolvedFolder, key);
-    const candidateLower = candidatePath.toLowerCase();
-    if (candidateLower === targetLower) continue;
-    if (activeTargetPaths?.has(candidateLower)) continue;
-    if (skipCandidates?.has(candidateLower)) continue;
-    if (activeRelocateClaims.has(candidateLower)) continue;
+    const candidateKey = normalizeFsKey(candidatePath);
+    if (candidateKey === targetLower) continue;
+    if (activeTargetPaths?.has(candidateKey)) continue;
+    if (skipCandidates?.has(candidateKey)) continue;
+    if (activeRelocateClaims.has(candidateKey)) continue;
     if (
       mode === "relocate" &&
-      (activeHardlinkReaders.get(candidateLower) ?? 0) > 0
+      (activeHardlinkReaders.get(candidateKey) ?? 0) > 0
     ) {
       continue;
     }
@@ -571,15 +588,23 @@ async function findVerifiedCandidateOnDisk(
 
 async function moveFileCrossDevice(src: string, dst: string): Promise<void> {
   try {
-    await Deno.rename(src, dst);
+    await renameWithWindowsRetry(src, dst);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (
       err instanceof Deno.errors.NotSupported ||
       /cross-device|EXDEV/i.test(msg)
     ) {
-      await Deno.copyFile(src, dst);
-      await Deno.remove(src);
+      // Atomic cross-device copy via temp file + rename so crashes never leave a truncated target
+      const tmpDst = `${dst}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+      try {
+        await Deno.copyFile(src, tmpDst);
+        await renameWithWindowsRetry(tmpDst, dst);
+        await Deno.remove(src);
+      } catch (copyErr) {
+        await Deno.remove(tmpDst).catch(() => {});
+        throw copyErr;
+      }
     } else {
       throw err;
     }
@@ -619,14 +644,31 @@ async function transferSidecars(
 ): Promise<void> {
   const candidateStem = stripFileExtension(candidatePath);
   const targetStem = stripFileExtension(targetPath);
-  const copyInsteadOfMove = mode === "relocate" &&
-    await hasSiblingMediaForStem(candidatePath, candidateStem.toLowerCase());
 
+  // Check which sidecars actually exist before spending a Deno.readDir on sibling checks
+  const existingExts: string[] = [];
   await Promise.all(
     SIDECAR_EXTENSIONS.map(async (ext) => {
       const oldSidecar = `${candidateStem}${ext}`;
       const newSidecar = `${targetStem}${ext}`;
-      if (oldSidecar.toLowerCase() === newSidecar.toLowerCase()) return;
+      if (normalizeFsKey(oldSidecar) === normalizeFsKey(newSidecar)) return;
+      try {
+        const st = await Deno.stat(oldSidecar);
+        if (st.isFile) existingExts.push(ext);
+      } catch {
+        // Sidecar not present
+      }
+    }),
+  );
+  if (existingExts.length === 0) return;
+
+  const copyInsteadOfMove = mode === "relocate" &&
+    await hasSiblingMediaForStem(candidatePath, candidateStem.toLowerCase());
+
+  await Promise.all(
+    existingExts.map(async (ext) => {
+      const oldSidecar = `${candidateStem}${ext}`;
+      const newSidecar = `${targetStem}${ext}`;
       if (mode === "relocate" && !copyInsteadOfMove) {
         await moveFileCrossDevice(oldSidecar, newSidecar).catch(() => {});
       } else if (copyInsteadOfMove) {
@@ -662,119 +704,136 @@ async function applyExistingCandidate(
   if (!downloadFolder || !hasExpectedHash(download)) return false;
 
   const targetPath = resolve(download.filePath);
-  const candidate = await findVerifiedCandidateOnDisk(
-    mode,
-    download,
-    checksums,
-    downloadFolder,
-    targetPath.toLowerCase(),
-    hashIndex,
-    mode === "relocate" ? activeTargetPaths : undefined,
-    true,
-    dryRun && mode === "relocate" ? dryRunRelocated : undefined,
+  const targetKey = normalizeFsKey(targetPath);
+  const skippedThisCall = new Set<string>(
+    dryRun && mode === "relocate" && dryRunRelocated ? dryRunRelocated : [],
   );
-  if (!candidate) return false;
 
-  const { key, cachedHash, candidatePath, stat } = candidate;
-  const claimKey = candidatePath.toLowerCase();
-  if (activeRelocateClaims.has(claimKey)) return false;
-  if (mode === "relocate") {
-    if ((activeHardlinkReaders.get(claimKey) ?? 0) > 0) return false;
-    activeRelocateClaims.add(claimKey);
-  } else {
-    activeHardlinkReaders.set(
-      claimKey,
-      (activeHardlinkReaders.get(claimKey) ?? 0) + 1,
+  // Retry remaining candidates if another concurrent worker claimed the first match
+  while (true) {
+    const candidate = await findVerifiedCandidateOnDisk(
+      mode,
+      download,
+      checksums,
+      downloadFolder,
+      targetKey,
+      hashIndex,
+      mode === "relocate" ? activeTargetPaths : undefined,
+      true,
+      skippedThisCall,
     );
-  }
+    if (!candidate) return false;
 
-  try {
-    if (dryRun) {
-      if (mode === "relocate") {
-        if (dryRunRelocated?.has(claimKey)) return false;
-        dryRunRelocated?.add(claimKey);
-        progress.log(
-          `[Dry Run] Would relocate existing file: ${key} -> ${download.filePath}`,
-        );
-        totals.movedFiles = (totals.movedFiles ?? 0) + 1;
-      } else {
-        progress.log(
-          `[Dry Run] Would hardlink duplicate file: ${key} -> ${download.filePath}`,
-        );
-        totals.linkedFiles = (totals.linkedFiles ?? 0) + 1;
+    const { key, cachedHash, candidatePath, stat } = candidate;
+    const claimKey = normalizeFsKey(candidatePath);
+    if (activeRelocateClaims.has(claimKey)) {
+      skippedThisCall.add(claimKey);
+      continue;
+    }
+    if (mode === "relocate") {
+      if ((activeHardlinkReaders.get(claimKey) ?? 0) > 0) {
+        skippedThisCall.add(claimKey);
+        continue;
       }
-      return true;
+      activeRelocateClaims.add(claimKey);
+    } else {
+      activeHardlinkReaders.set(
+        claimKey,
+        (activeHardlinkReaders.get(claimKey) ?? 0) + 1,
+      );
     }
 
-    await Deno.mkdir(resolve(download.downloadPath), { recursive: true });
-    if (mode === "relocate") {
-      await moveFileCrossDevice(candidatePath, targetPath);
-    } else {
-      try {
-        await Deno.link(candidatePath, targetPath);
-      } catch (err) {
-        if (err instanceof Deno.errors.AlreadyExists) {
-          await Deno.remove(targetPath).catch(() => {});
-          try {
-            await Deno.link(candidatePath, targetPath);
-          } catch {
+    try {
+      if (dryRun) {
+        if (mode === "relocate") {
+          if (dryRunRelocated?.has(claimKey)) {
+            skippedThisCall.add(claimKey);
+            continue;
+          }
+          dryRunRelocated?.add(claimKey);
+          progress.log(
+            `[Dry Run] Would relocate existing file: ${key} -> ${download.filePath}`,
+          );
+          totals.movedFiles = (totals.movedFiles ?? 0) + 1;
+        } else {
+          progress.log(
+            `[Dry Run] Would hardlink duplicate file: ${key} -> ${download.filePath}`,
+          );
+          totals.linkedFiles = (totals.linkedFiles ?? 0) + 1;
+        }
+        return true;
+      }
+
+      await ensureDirCached(download.downloadPath);
+      if (mode === "relocate") {
+        await moveFileCrossDevice(candidatePath, targetPath);
+      } else {
+        try {
+          await Deno.link(candidatePath, targetPath);
+        } catch (err) {
+          if (err instanceof Deno.errors.AlreadyExists) {
+            await Deno.remove(targetPath).catch(() => {});
+            try {
+              await Deno.link(candidatePath, targetPath);
+            } catch {
+              await Deno.copyFile(candidatePath, targetPath);
+            }
+          } else {
             await Deno.copyFile(candidatePath, targetPath);
           }
-        } else {
-          await Deno.copyFile(candidatePath, targetPath);
         }
       }
-    }
 
-    await transferSidecars(candidatePath, targetPath, mode);
+      await transferSidecars(candidatePath, targetPath, mode);
 
-    const newKey = getChecksumCacheKey(
-      download.filePath,
-      download.fileName,
-      downloadFolder,
-    );
-    if (mode === "relocate") {
-      checksums[newKey] = cachedHash;
-      if (newKey !== key) {
-        delete checksums[key];
-        if (hashIndex) {
-          removeChecksumFromHashIndex(hashIndex, key, cachedHash);
-          addChecksumToHashIndex(hashIndex, newKey, cachedHash);
-        }
-      }
-      totals.movedFiles = (totals.movedFiles ?? 0) + 1;
-      progressDebug(
-        progress,
-        `Relocated existing verified file: ${key} -> ${newKey}`,
+      const newKey = getChecksumCacheKey(
+        download.filePath,
+        download.fileName,
+        downloadFolder,
       );
-    } else {
-      const entryCopy: Checksums = {
+      const updatedEntry: Checksums = {
         ...cachedHash,
         verifiedSize: stat.size,
         ...(stat.mtime ? { verifiedMtime: stat.mtime.getTime() } : {}),
       };
-      checksums[newKey] = entryCopy;
-      if (hashIndex) {
-        addChecksumToHashIndex(hashIndex, newKey, entryCopy);
-      }
-      totals.linkedFiles = (totals.linkedFiles ?? 0) + 1;
-      progressDebug(
-        progress,
-        `Linked duplicate verified file: ${key} -> ${newKey}`,
-      );
-    }
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (mode === "relocate") {
-      activeRelocateClaims.delete(claimKey);
-    } else {
-      const remaining = (activeHardlinkReaders.get(claimKey) ?? 1) - 1;
-      if (remaining <= 0) {
-        activeHardlinkReaders.delete(claimKey);
+      if (mode === "relocate") {
+        checksums[newKey] = updatedEntry;
+        if (newKey !== key) {
+          delete checksums[key];
+          if (hashIndex) {
+            removeChecksumFromHashIndex(hashIndex, key, cachedHash);
+            addChecksumToHashIndex(hashIndex, newKey, updatedEntry);
+          }
+        }
+        totals.movedFiles = (totals.movedFiles ?? 0) + 1;
+        progressDebug(
+          progress,
+          `Relocated existing verified file: ${key} -> ${newKey}`,
+        );
       } else {
-        activeHardlinkReaders.set(claimKey, remaining);
+        checksums[newKey] = updatedEntry;
+        if (hashIndex) {
+          addChecksumToHashIndex(hashIndex, newKey, updatedEntry);
+        }
+        totals.linkedFiles = (totals.linkedFiles ?? 0) + 1;
+        progressDebug(
+          progress,
+          `Linked duplicate verified file: ${key} -> ${newKey}`,
+        );
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (mode === "relocate") {
+        activeRelocateClaims.delete(claimKey);
+      } else {
+        const remaining = (activeHardlinkReaders.get(claimKey) ?? 1) - 1;
+        if (remaining <= 0) {
+          activeHardlinkReaders.delete(claimKey);
+        } else {
+          activeHardlinkReaders.set(claimKey, remaining);
+        }
       }
     }
   }
@@ -863,13 +922,11 @@ export async function pruneMissingChecksums(
 
   const BATCH_SIZE = 32;
   if (seenCacheKeys) {
-    const isCaseInsensitive = Deno.build.os === "windows" ||
-      Deno.build.os === "darwin";
-    const normalizedSeen = isCaseInsensitive
+    const normalizedSeen = IS_CASE_INSENSITIVE_FS
       ? new Set([...seenCacheKeys].map((k) => k.toLowerCase()))
       : seenCacheKeys;
     const unseenKeys = keys.filter((k) =>
-      !normalizedSeen.has(isCaseInsensitive ? k.toLowerCase() : k)
+      !normalizedSeen.has(IS_CASE_INSENSITIVE_FS ? k.toLowerCase() : k)
     );
     for (let i = 0; i < unseenKeys.length; i += BATCH_SIZE) {
       const batch = unseenKeys.slice(i, i + BATCH_SIZE);
@@ -935,6 +992,7 @@ async function testArchiveIntegrity(
   try {
     const { success, code } = await new Deno.Command(command, {
       args,
+      stdin: "null",
       stdout: "null",
       stderr: "null",
     }).output();
@@ -1094,18 +1152,21 @@ export async function validateFileStructure(
       } else {
         return { valid: true };
       }
-    } else if (lower.endsWith(".bz2")) {
+    } else if (lower.endsWith(".bz2") || lower.endsWith(".tbz2")) {
       if (size < 14) return { valid: false, reason: "Bzip2 archive too small" };
       const head = await readChunk(0, 3);
       if (head[0] !== 0x42 || head[1] !== 0x5a || head[2] !== 0x68) {
         return { valid: false, reason: "Missing BZh header" };
       }
-      if (deepArchiveCheck && lower.endsWith(".tar.bz2")) {
+      if (
+        deepArchiveCheck &&
+        (lower.endsWith(".tar.bz2") || lower.endsWith(".tbz2"))
+      ) {
         pendingDeepCheck = { kind: "tar", flag: "-tjf" };
       } else {
         return { valid: true };
       }
-    } else if (lower.endsWith(".xz")) {
+    } else if (lower.endsWith(".xz") || lower.endsWith(".txz")) {
       if (size < 32) return { valid: false, reason: "XZ archive too small" };
       const head = await readChunk(0, 6);
       if (
@@ -1122,8 +1183,24 @@ export async function validateFileStructure(
       if (tail[0] !== 0x59 || tail[1] !== 0x5a) {
         return { valid: false, reason: "Missing XZ YZ stream footer" };
       }
-      if (deepArchiveCheck && lower.endsWith(".tar.xz")) {
+      if (
+        deepArchiveCheck &&
+        (lower.endsWith(".tar.xz") || lower.endsWith(".txz"))
+      ) {
         pendingDeepCheck = { kind: "tar", flag: "-tJf" };
+      } else {
+        return { valid: true };
+      }
+    } else if (lower.endsWith(".tar")) {
+      if (size < 512) return { valid: false, reason: "TAR archive too small" };
+      const ustar = latin1Decoder.decode(await readChunk(257, 5));
+      if (ustar !== "ustar") {
+        if (!deepArchiveCheck) {
+          return { valid: true };
+        }
+      }
+      if (deepArchiveCheck) {
+        pendingDeepCheck = { kind: "tar", flag: "-tf" };
       } else {
         return { valid: true };
       }
@@ -1243,7 +1320,7 @@ export async function validateFileStructure(
     file.close();
   }
 
-  // Run external / secondary deep checks after releasing `file`
+  // Run pure-Deno / external deep checks after releasing `file`
   if (pendingDeepCheck?.kind === "zip") {
     if (pendingDeepCheck.isEpub) {
       if (pendingDeepCheck.isEmptyArchive) {
@@ -1254,11 +1331,20 @@ export async function validateFileStructure(
         "META-INF/container.xml",
         true,
       );
-      if (hasContainer === false) {
-        return { valid: false, reason: "EPUB missing META-INF/container.xml" };
+      if (hasContainer !== true) {
+        return {
+          valid: false,
+          reason: hasContainer === false
+            ? "EPUB missing META-INF/container.xml"
+            : "EPUB ZIP Central Directory unreadable",
+        };
       }
     }
     if (!pendingDeepCheck.isEmptyArchive) {
+      const pureZip = await verifyZipArchiveIntegrity(filePath);
+      if (!pureZip.unsupported) {
+        return { valid: pureZip.valid, reason: pureZip.reason };
+      }
       return await testArchiveIntegrity("unzip", ["-tq", filePath]);
     }
     return { valid: true };

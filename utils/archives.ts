@@ -1,13 +1,36 @@
 import { resolve } from "@std/path";
-import { ensureDirCached, forgetEnsuredDir } from "./fsStore.ts";
+import {
+  ensureDirCached,
+  forgetEnsuredDir,
+  IS_CASE_INSENSITIVE_FS,
+} from "./fsStore.ts";
 import { MultiBarWrapper } from "./progressWrapper.ts";
-import { extractZipArchive, isSafeArchiveEntryPath } from "./zipReader.ts";
+import {
+  extractZipArchive,
+  isSafeArchiveEntryPath,
+  listZipEntries,
+} from "./zipReader.ts";
 
 const EXTRACTABLE_ARCHIVE_RE =
   /\.(zip|tar|tar\.gz|tgz|tar\.bz2|tbz2|tar\.xz|txz)$/i;
 
 // Per-destination in-flight lock so concurrent archives sharing a stem never race
 const inFlightExtractions = new Map<string, Promise<ExtractArchiveResult>>();
+const activeStagingDirs = new Set<string>();
+
+/**
+ * Removes any in-flight extraction staging directories synchronously during SIGINT/SIGTERM.
+ */
+export function cleanupActiveStagingDirsSync(): void {
+  for (const dir of activeStagingDirs) {
+    try {
+      Deno.removeSync(dir, { recursive: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+  activeStagingDirs.clear();
+}
 
 /**
  * Checks whether a file path is an extractable archive
@@ -26,43 +49,66 @@ export function getExtractedDirPath(filePath: string): string {
 
 export type ExtractArchiveResult = "extracted" | "already_exists" | "failed";
 
+// Matches GNU (`2025-01-01 12:34 path`) and BSD (`Jan  1 12:34 path` / `Jan  1  2025 path`) `tar -tvf` lines
+const TAR_TVF_ENTRY_RE =
+  /(?:\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4}))\s+(.+)$/;
+
+const FORBIDDEN_TAR_MODE_PREFIXES = new Set(["l", "h", "c", "b", "p"]);
+
 async function validateTarEntries(
   archivePath: string,
   destDir: string,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   try {
     const listCmd = new Deno.Command("tar", {
       args: ["-tvf", archivePath],
+      stdin: "null",
       stdout: "piped",
       stderr: "null",
+      signal,
     });
     const { success, stdout } = await listCmd.output();
     if (!success) return false;
     const lines = new TextDecoder().decode(stdout).split(/\r?\n/);
+    let needFallbackTf = false;
+
     for (const rawLine of lines) {
       const line = rawLine.trim();
       if (!line) continue;
-      // Reject symlinks ('l') and hardlinks ('h') in tar archives to prevent symlink escapes
-      if (line.startsWith("l") || line.startsWith("h")) {
+      // Reject symlinks ('l'), hardlinks ('h'), char/block devices ('c'/'b'), and FIFOs ('p')
+      if (FORBIDDEN_TAR_MODE_PREFIXES.has(line[0])) {
         return false;
       }
-      // `tar -tvf` typically ends with the entry path (after 5+ whitespace-separated fields).
-      // Run a second `-tf` pass below for exact filenames with spaces.
+      const m = TAR_TVF_ENTRY_RE.exec(line);
+      if (m?.[1]) {
+        const cleaned = m[1].replace(/^\.\//, "");
+        if (cleaned && !isSafeArchiveEntryPath(cleaned, destDir)) {
+          return false;
+        }
+      } else {
+        needFallbackTf = true;
+      }
     }
 
-    const nameCmd = new Deno.Command("tar", {
-      args: ["-tf", archivePath],
-      stdout: "piped",
-      stderr: "null",
-    });
-    const nameRes = await nameCmd.output();
-    if (!nameRes.success) return false;
-    const names = new TextDecoder().decode(nameRes.stdout).split(/\r?\n/);
-    for (const name of names) {
-      const cleaned = name.replace(/^\.\//, "");
-      if (!cleaned) continue;
-      if (!isSafeArchiveEntryPath(cleaned, destDir)) {
-        return false;
+    // Only run a second `-tf` decompression pass if `tar -tvf` produced an unusual line format
+    if (needFallbackTf) {
+      const nameCmd = new Deno.Command("tar", {
+        args: ["-tf", archivePath],
+        stdin: "null",
+        stdout: "piped",
+        stderr: "null",
+        signal,
+      });
+      const nameRes = await nameCmd.output();
+      if (!nameRes.success) return false;
+      const names = new TextDecoder().decode(nameRes.stdout).split(/\r?\n/);
+      for (const name of names) {
+        const cleaned = name.replace(/^\.\//, "");
+        if (!cleaned) continue;
+        if (!isSafeArchiveEntryPath(cleaned, destDir)) {
+          return false;
+        }
       }
     }
     return true;
@@ -75,7 +121,22 @@ async function runExternalZipExtract(
   archivePath: string,
   stagingDir: string,
   progress?: MultiBarWrapper,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  // Pre-validate entry paths when Central Directory is readable so external unzip/tar
+  // can never be tricked into zip-slip extraction on unsupported compression methods
+  const listed = await listZipEntries(archivePath);
+  if (listed) {
+    for (const name of listed) {
+      if (!isSafeArchiveEntryPath(name, stagingDir)) {
+        progress?.debug?.(
+          `Blocked unsafe ZIP entry path "${name}" before external extract: ${archivePath}`,
+        );
+        return false;
+      }
+    }
+  }
+
   // On Windows, `unzip` is usually unavailable while built-in `tar.exe` natively supports `.zip`
   const tryTarFirst = Deno.build.os === "windows";
   const runners: Array<() => Promise<boolean>> = [
@@ -83,10 +144,11 @@ async function runExternalZipExtract(
       try {
         const { code } = await new Deno.Command("unzip", {
           args: ["-q", "-o", archivePath, "-d", stagingDir],
+          stdin: "null",
           stdout: "null",
           stderr: "null",
+          signal,
         }).output();
-        // Info-ZIP exit code 1 indicates non-fatal warnings where extraction still succeeded
         if (code === 1) {
           progress?.debug?.(
             `unzip completed with non-fatal warnings (code 1): ${archivePath}`,
@@ -101,8 +163,10 @@ async function runExternalZipExtract(
       try {
         const { success } = await new Deno.Command("tar", {
           args: ["-xf", archivePath, "-C", stagingDir],
+          stdin: "null",
           stdout: "null",
           stderr: "null",
+          signal,
         }).output();
         return success;
       } catch {
@@ -113,6 +177,7 @@ async function runExternalZipExtract(
   if (tryTarFirst) runners.reverse();
 
   for (const run of runners) {
+    if (signal?.aborted) return false;
     if (await run()) return true;
   }
   return false;
@@ -123,7 +188,9 @@ async function runArchiveExtraction(
   destDir: string,
   overwrite: boolean,
   progress?: MultiBarWrapper,
+  signal?: AbortSignal,
 ): Promise<ExtractArchiveResult> {
+  if (signal?.aborted) return "failed";
   let dirExistedBefore = false;
   try {
     const st = await Deno.stat(destDir);
@@ -141,14 +208,13 @@ async function runArchiveExtraction(
   const stagingDir = `${destDir}.${
     crypto.randomUUID().slice(0, 8)
   }.extract.tmp`;
+  activeStagingDirs.add(stagingDir);
   let extracted = false;
 
   try {
     await Deno.mkdir(stagingDir, { recursive: true });
 
     if (lower.endsWith(".zip")) {
-      // Try pure-Deno streaming ZIP extraction first (zero external binary dependencies,
-      // built-in zip-slip/symlink/size guards).
       const pureResult = await extractZipArchive(archivePath, stagingDir);
       if (pureResult === "extracted") {
         extracted = true;
@@ -158,18 +224,17 @@ async function runArchiveExtraction(
         );
         extracted = false;
       } else if (pureResult === "unsupported") {
-        // ZIP64 or non-Deflate compression method — fall back to external unzip/tar
         extracted = await runExternalZipExtract(
           archivePath,
           stagingDir,
           progress,
+          signal,
         );
       } else {
         extracted = false;
       }
     } else {
-      // Validate tar archive entries before extracting to block tar-slip & symlink escapes
-      const safe = await validateTarEntries(archivePath, stagingDir);
+      const safe = await validateTarEntries(archivePath, stagingDir, signal);
       if (!safe) {
         progress?.debug?.(
           `Blocked unsafe or unreadable tar archive: ${filePath}`,
@@ -181,27 +246,29 @@ async function runArchiveExtraction(
           : ["--no-same-owner", "-xf", archivePath, "-C", stagingDir];
         let res = await new Deno.Command("tar", {
           args: tarArgs,
+          stdin: "null",
           stdout: "null",
           stderr: "null",
+          signal,
         }).output();
-        // BSD/minimal tar may not support --no-same-owner; retry with standard flags
-        if (!res.success && Deno.build.os !== "windows") {
+        if (!res.success && Deno.build.os !== "windows" && !signal?.aborted) {
           res = await new Deno.Command("tar", {
             args: ["-xf", archivePath, "-C", stagingDir],
+            stdin: "null",
             stdout: "null",
             stderr: "null",
+            signal,
           }).output();
         }
         extracted = res.success;
       }
     }
 
-    if (!extracted) {
+    if (!extracted || signal?.aborted) {
       await Deno.remove(stagingDir, { recursive: true }).catch(() => {});
       return "failed";
     }
 
-    // Atomically swap stagingDir into destDir
     if (dirExistedBefore) {
       const backupDir = `${destDir}.${crypto.randomUUID().slice(0, 8)}.old.tmp`;
       try {
@@ -209,7 +276,6 @@ async function runArchiveExtraction(
         await Deno.rename(stagingDir, destDir);
         await Deno.remove(backupDir, { recursive: true }).catch(() => {});
       } catch {
-        // Restore previous directory if swap failed
         await Deno.rename(backupDir, destDir).catch(() => {});
         await Deno.remove(stagingDir, { recursive: true }).catch(() => {});
         return "failed";
@@ -225,6 +291,8 @@ async function runArchiveExtraction(
     forgetEnsuredDir(stagingDir);
     await Deno.remove(stagingDir, { recursive: true }).catch(() => {});
     return "failed";
+  } finally {
+    activeStagingDirs.delete(stagingDir);
   }
 }
 
@@ -236,24 +304,31 @@ export async function extractArchiveDetailed(
   filePath: string,
   overwrite = false,
   progress?: MultiBarWrapper,
+  signal?: AbortSignal,
 ): Promise<ExtractArchiveResult> {
-  if (!isExtractableArchive(filePath)) return "failed";
+  if (!isExtractableArchive(filePath) || signal?.aborted) return "failed";
   const destDir = getExtractedDirPath(filePath);
-  const lockKey = Deno.build.os === "windows" || Deno.build.os === "darwin"
-    ? destDir.toLowerCase()
-    : destDir;
+  const lockKey = IS_CASE_INSENSITIVE_FS ? destDir.toLowerCase() : destDir;
 
   const existing = inFlightExtractions.get(lockKey);
   if (existing) {
-    return await existing;
+    const prevResult = await existing;
+    if (!overwrite || prevResult === "extracted") {
+      return prevResult;
+    }
   }
 
-  const task = runArchiveExtraction(filePath, destDir, overwrite, progress)
-    .finally(() => {
-      if (inFlightExtractions.get(lockKey) === task) {
-        inFlightExtractions.delete(lockKey);
-      }
-    });
+  const task = runArchiveExtraction(
+    filePath,
+    destDir,
+    overwrite,
+    progress,
+    signal,
+  ).finally(() => {
+    if (inFlightExtractions.get(lockKey) === task) {
+      inFlightExtractions.delete(lockKey);
+    }
+  });
   inFlightExtractions.set(lockKey, task);
   return await task;
 }

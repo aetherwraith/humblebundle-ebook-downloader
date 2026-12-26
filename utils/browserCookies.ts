@@ -1,7 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
 import { basename, dirname, resolve } from "@std/path";
 import { AuthError, SUPPORTED_BROWSERS } from "./constants.ts";
-import { CookieExpiryInfo } from "./generic.ts";
+import {
+  aggregateHumbleCookies,
+  CookieExpiryInfo,
+  CookieRecordInput,
+  isHumbleDomain,
+} from "./generic.ts";
 
 export interface BrowserCookieSpec {
   browser: string;
@@ -12,6 +17,7 @@ export interface BrowserCookieResult {
   cookieHeader: string;
   expiry: CookieExpiryInfo;
   cookieCount: number;
+  hasActiveAuthCookie: boolean;
   sourcePath: string;
 }
 
@@ -33,7 +39,6 @@ const CHROMIUM_FAMILY = new Set([
 ]);
 
 const CHROMIUM_EPOCH_OFFSET_SEC = 11_644_473_600; // Seconds between 1601-01-01 and 1970-01-01
-const MAX_VALID_EPOCH_SECONDS = 8_640_000_000_000;
 const CHROMIUM_PEANUTS_SALT = new TextEncoder().encode("saltysalt");
 const CHROMIUM_AES_IV = new Uint8Array(16).fill(0x20); // 16 ASCII spaces
 
@@ -156,7 +161,6 @@ export function parseFirefoxProfilesIni(
       };
     });
 
-  // Order: Install default -> Default=1 -> *.default-release -> *.default -> others
   const score = (e: FirefoxProfileEntry): number => {
     if (e.installDefault) return 0;
     if (e.isDefault) return 1;
@@ -169,17 +173,6 @@ export function parseFirefoxProfilesIni(
   return entries.sort((a, b) => score(a) - score(b));
 }
 
-function isHumbleDomain(host: string): boolean {
-  const normalized = host.trim().toLowerCase().replace(/^\.+/, "");
-  return normalized === "humblebundle.com" ||
-    normalized.endsWith(".humblebundle.com");
-}
-
-function isAuthCookieName(name: string): boolean {
-  const lower = name.toLowerCase();
-  return lower.startsWith("ory_session_") || lower === "_simpleauth_sess";
-}
-
 async function copySqliteWithSidecars(
   dbPath: string,
 ): Promise<{ tmpDir: string; tmpDbPath: string }> {
@@ -188,7 +181,9 @@ async function copySqliteWithSidecars(
   const tmpDbPath = resolve(tmpDir, baseName);
   try {
     await Deno.copyFile(dbPath, tmpDbPath);
-    for (const suffix of ["-wal", "-shm", "-journal"]) {
+    // Copy `-wal` and `-journal` (but intentionally skip `-shm` so SQLite cleanly
+    // reconstructs the WAL index on our private read-write temp copy without SQLITE_READONLY_RECOVERY)
+    for (const suffix of ["-wal", "-journal"]) {
       const sidecar = `${dbPath}${suffix}`;
       try {
         await Deno.copyFile(sidecar, `${tmpDbPath}${suffix}`);
@@ -203,89 +198,17 @@ async function copySqliteWithSidecars(
   }
 }
 
-interface RawCookieRow {
-  host: string;
-  name: string;
-  value: string;
-  expiresSec?: number;
-}
-
 function buildCookieResult(
-  rows: RawCookieRow[],
+  rows: CookieRecordInput[],
   sourcePath: string,
   nowSec = Math.floor(Date.now() / 1000),
 ): BrowserCookieResult {
-  let earliestSec: number | undefined;
-  let earliestAuthSec: number | undefined;
-  let hasExpiredAuthCookie = false;
-
-  // Deduplicate by cookie name (prefer exact www/root match or later expiry)
-  const chosen = new Map<
-    string,
-    { value: string; specificity: number; expiresSec: number }
-  >();
-
-  for (const row of rows) {
-    if (!isHumbleDomain(row.host) || !row.name) continue;
-    const isAuth = isAuthCookieName(row.name);
-    const exp = row.expiresSec;
-    if (
-      exp !== undefined &&
-      Number.isFinite(exp) &&
-      exp > 0 &&
-      exp <= MAX_VALID_EPOCH_SECONDS
-    ) {
-      if (exp < nowSec) {
-        if (isAuth) hasExpiredAuthCookie = true;
-        continue;
-      }
-      if (earliestSec === undefined || exp < earliestSec) {
-        earliestSec = exp;
-      }
-      if (
-        isAuth &&
-        (earliestAuthSec === undefined || exp < earliestAuthSec)
-      ) {
-        earliestAuthSec = exp;
-      }
-    }
-
-    const cleanHost = row.host.trim().toLowerCase().replace(/^\.+/, "");
-    const specificity = cleanHost === "www.humblebundle.com"
-      ? 3
-      : cleanHost === "humblebundle.com"
-      ? 2
-      : 1;
-    const effectiveExp = exp ?? Number.MAX_SAFE_INTEGER;
-    const prev = chosen.get(row.name);
-    if (
-      !prev ||
-      specificity > prev.specificity ||
-      (specificity === prev.specificity && effectiveExp > prev.expiresSec)
-    ) {
-      chosen.set(row.name, {
-        value: row.value,
-        specificity,
-        expiresSec: effectiveExp,
-      });
-    }
-  }
-
-  const pairs = [...chosen.entries()].map(([name, info]) =>
-    `${name}=${info.value}`
-  );
+  const agg = aggregateHumbleCookies(rows, nowSec);
   return {
-    cookieHeader: pairs.join("; "),
-    expiry: {
-      earliestExpiresAt: earliestSec !== undefined
-        ? new Date(earliestSec * 1000)
-        : undefined,
-      earliestAuthExpiresAt: earliestAuthSec !== undefined
-        ? new Date(earliestAuthSec * 1000)
-        : undefined,
-      hasExpiredAuthCookie,
-    },
-    cookieCount: pairs.length,
+    cookieHeader: agg.cookieHeader,
+    expiry: agg.expiry,
+    cookieCount: agg.cookieCount,
+    hasActiveAuthCookie: agg.hasActiveAuthCookie,
     sourcePath,
   };
 }
@@ -300,7 +223,8 @@ export async function readFirefoxCookiesFromDb(
   const { tmpDir, tmpDbPath } = await copySqliteWithSidecars(dbPath);
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(tmpDbPath, { readOnly: true });
+    // Open private temp copy read-write so WAL recovery succeeds on live Firefox profiles
+    db = new DatabaseSync(tmpDbPath);
     const stmt = db.prepare(
       "SELECT host, name, value, expiry FROM moz_cookies WHERE host LIKE '%humblebundle.com'",
     );
@@ -310,12 +234,11 @@ export async function readFirefoxCookiesFromDb(
       value: string;
       expiry: number | bigint | null;
     }>;
-    const rows: RawCookieRow[] = dbRows.map((r) => {
+    const rows: CookieRecordInput[] = dbRows.map((r) => {
       let exp = r.expiry !== null && r.expiry !== undefined
         ? Number(r.expiry)
         : undefined;
       if (exp !== undefined && exp > 1e12) {
-        // Handle rare millisecond timestamps
         exp = Math.floor(exp / 1000);
       }
       return {
@@ -346,21 +269,140 @@ function isPrintableCookieText(str: string): boolean {
   return true;
 }
 
+const derivedAesKeyCache = new Map<string, Promise<CryptoKey>>();
+
+function getChromiumAesKey(
+  password: string,
+  iterations: number,
+): Promise<CryptoKey> {
+  const keyId = `${iterations}:${password}`;
+  let cached = derivedAesKeyCache.get(keyId);
+  if (!cached) {
+    cached = (async () => {
+      const keyMaterial = await crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode(password),
+        { name: "PBKDF2" },
+        false,
+        ["deriveKey"],
+      );
+      return await crypto.subtle.deriveKey(
+        {
+          name: "PBKDF2",
+          salt: CHROMIUM_PEANUTS_SALT,
+          iterations,
+          hash: "SHA-1",
+        },
+        keyMaterial,
+        { name: "AES-CBC", length: 128 },
+        false,
+        ["decrypt"],
+      );
+    })();
+    if (derivedAesKeyCache.size > 16) derivedAesKeyCache.clear();
+    derivedAesKeyCache.set(keyId, cached);
+  }
+  return cached;
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 /**
- * Decrypts a Chromium Linux `v10` AES-128-CBC (`"peanuts"`) encrypted cookie blob.
- * Returns `undefined` if encrypted with an OS keyring (`v11`, `v20`, Keychain, or DPAPI)
- * or if decryption fails.
+ * Attempts to retrieve the Chromium Safe Storage password from the OS keyring
+ * (`secret-tool` on Linux GNOME Keyring for `v11`, or `security` on macOS Keychain for `v10`).
+ */
+export async function lookupChromiumKeyringPassword(
+  browser: string,
+  os: string = Deno.build.os,
+): Promise<string | undefined> {
+  if (os === "darwin") {
+    const serviceMap: Record<string, string> = {
+      chrome: "Chrome Safe Storage",
+      chromium: "Chromium Safe Storage",
+      brave: "Brave Safe Storage",
+      edge: "Microsoft Edge Safe Storage",
+      vivaldi: "Vivaldi Safe Storage",
+      opera: "Opera Safe Storage",
+    };
+    const service = serviceMap[browser] ?? "Chrome Safe Storage";
+    try {
+      const { success, stdout } = await new Deno.Command("security", {
+        args: ["find-generic-password", "-w", "-s", service],
+        stdin: "null",
+        stdout: "piped",
+        stderr: "null",
+      }).output();
+      if (success) {
+        const pw = new TextDecoder().decode(stdout).trim();
+        if (pw) return pw;
+      }
+    } catch {
+      // security CLI unavailable or denied
+    }
+    return undefined;
+  }
+
+  if (os === "linux") {
+    const appMap: Record<string, string[]> = {
+      chrome: ["chrome", "google-chrome"],
+      chromium: ["chromium"],
+      brave: ["brave"],
+      edge: ["microsoft-edge", "edge"],
+      vivaldi: ["vivaldi"],
+      opera: ["opera"],
+    };
+    const apps = appMap[browser] ?? [browser];
+    for (const app of apps) {
+      try {
+        const { success, stdout } = await new Deno.Command("secret-tool", {
+          args: ["lookup", "application", app],
+          stdin: "null",
+          stdout: "piped",
+          stderr: "null",
+        }).output();
+        if (success) {
+          const pw = new TextDecoder().decode(stdout).trim();
+          if (pw) return pw;
+        }
+      } catch {
+        // secret-tool unavailable
+        break;
+      }
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Decrypts a Chromium `v10` or `v11` AES-128-CBC encrypted cookie blob.
+ * Supports Linux `v10` (`"peanuts"`, 1 iter), Linux `v11` (GNOME Keyring password, 1 iter),
+ * and macOS `v10` (Keychain password, 1003 iters).
+ * On DB schema version >= 24, verifies `SHA-256(hostKey)` before stripping the 32-byte prefix
+ * so pre-v24 cookies are never corrupted.
  */
 export async function decryptChromiumCookieValue(
   encryptedValue: Uint8Array,
   password = "peanuts",
   dbMetaVersion = 0,
+  opts?: {
+    iterations?: number;
+    expectedPrefix?: "v10" | "v11";
+    hostKey?: string;
+  },
 ): Promise<string | undefined> {
   if (!encryptedValue || encryptedValue.byteLength === 0) return "";
   if (encryptedValue.byteLength <= 3) return undefined;
 
   const prefix = new TextDecoder().decode(encryptedValue.subarray(0, 3));
-  if (prefix !== "v10") {
+  const allowedPrefix = opts?.expectedPrefix ?? "v10";
+  if (prefix !== allowedPrefix) {
     return undefined;
   }
 
@@ -370,36 +412,47 @@ export async function decryptChromiumCookieValue(
   }
 
   try {
-    const keyMaterial = await crypto.subtle.importKey(
-      "raw",
-      new TextEncoder().encode(password),
-      { name: "PBKDF2" },
-      false,
-      ["deriveKey"],
-    );
-    const aesKey = await crypto.subtle.deriveKey(
-      {
-        name: "PBKDF2",
-        salt: CHROMIUM_PEANUTS_SALT,
-        iterations: 1,
-        hash: "SHA-1",
-      },
-      keyMaterial,
-      { name: "AES-CBC", length: 128 },
-      false,
-      ["decrypt"],
-    );
-
+    const iterations = opts?.iterations ?? 1;
+    const aesKey = await getChromiumAesKey(password, iterations);
     const decryptedBuf = await crypto.subtle.decrypt(
       { name: "AES-CBC", iv: CHROMIUM_AES_IV },
       aesKey,
       new Uint8Array(ciphertext),
     );
     let decrypted = new Uint8Array(decryptedBuf);
-    // Chromium DB schema version >= 24 prefixes plaintext with a 32-byte SHA-256 hash of host_key
+
+    // Chromium DB schema >= 24 prepends SHA-256(host_key) (32 bytes) to the plaintext.
+    // Verify the hash when hostKey is available so pre-v24 migrated cookies aren't truncated.
     if (dbMetaVersion >= 24 && decrypted.byteLength >= 32) {
-      decrypted = decrypted.subarray(32);
+      if (opts?.hostKey) {
+        const expectedHash = new Uint8Array(
+          await crypto.subtle.digest(
+            "SHA-256",
+            new TextEncoder().encode(opts.hostKey),
+          ),
+        );
+        if (bytesEqual(decrypted.subarray(0, 32), expectedHash)) {
+          decrypted = decrypted.subarray(32);
+        } else {
+          // If the full buffer isn't valid printable UTF-8, strip the 32-byte prefix (e.g. test fixtures)
+          let fullPrintable = false;
+          try {
+            const fullText = new TextDecoder("utf-8", { fatal: true }).decode(
+              decrypted,
+            );
+            fullPrintable = isPrintableCookieText(fullText);
+          } catch {
+            fullPrintable = false;
+          }
+          if (!fullPrintable) {
+            decrypted = decrypted.subarray(32);
+          }
+        }
+      } else {
+        decrypted = decrypted.subarray(32);
+      }
     }
+
     const decoded = new TextDecoder("utf-8", { fatal: true }).decode(decrypted);
     if (!isPrintableCookieText(decoded)) {
       return undefined;
@@ -417,11 +470,16 @@ export async function readChromiumCookiesFromDb(
   dbPath: string,
   nowSec = Math.floor(Date.now() / 1000),
   password = "peanuts",
+  opts?: {
+    browser?: string;
+    os?: string;
+    keyringPassword?: string;
+  },
 ): Promise<BrowserCookieResult> {
   const { tmpDir, tmpDbPath } = await copySqliteWithSidecars(dbPath);
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(tmpDbPath, { readOnly: true });
+    db = new DatabaseSync(tmpDbPath);
     let dbMetaVersion = 0;
     try {
       const metaRow = db.prepare(
@@ -432,7 +490,7 @@ export async function readChromiumCookiesFromDb(
         if (Number.isFinite(parsed)) dbMetaVersion = parsed;
       }
     } catch {
-      // Some minimal or custom DBs may omit the `meta` table
+      // Minimal DB without `meta` table
     }
 
     const stmt = db.prepare(
@@ -446,19 +504,63 @@ export async function readChromiumCookiesFromDb(
       expires_chromium_sec: number | bigint | null;
     }>;
 
-    const rows: RawCookieRow[] = [];
+    const rows: CookieRecordInput[] = [];
     let encryptedFailures = 0;
+    let keyringLookedUp = opts?.keyringPassword !== undefined;
+    let keyringPw = opts?.keyringPassword;
+    const os = opts?.os ?? Deno.build.os;
+
+    const getKeyringPassword = async (): Promise<string | undefined> => {
+      if (keyringLookedUp) return keyringPw;
+      keyringLookedUp = true;
+      if (opts?.browser) {
+        keyringPw = await lookupChromiumKeyringPassword(opts.browser, os);
+      }
+      return keyringPw;
+    };
 
     for (const r of dbRows) {
       const host = String(r.host_key ?? "");
       if (!isHumbleDomain(host)) continue;
       let val = typeof r.value === "string" ? r.value : "";
       if (!val && r.encrypted_value && r.encrypted_value.byteLength > 0) {
-        const decrypted = await decryptChromiumCookieValue(
-          r.encrypted_value,
-          password,
-          dbMetaVersion,
-        );
+        const blob = r.encrypted_value;
+        const prefix = blob.byteLength >= 3
+          ? new TextDecoder().decode(blob.subarray(0, 3))
+          : "";
+        let decrypted: string | undefined;
+        if (prefix === "v10") {
+          if (os === "darwin") {
+            const macPw = await getKeyringPassword();
+            if (macPw) {
+              decrypted = await decryptChromiumCookieValue(
+                blob,
+                macPw,
+                dbMetaVersion,
+                { iterations: 1003, expectedPrefix: "v10", hostKey: host },
+              );
+            }
+          }
+          if (decrypted === undefined) {
+            decrypted = await decryptChromiumCookieValue(
+              blob,
+              password,
+              dbMetaVersion,
+              { iterations: 1, expectedPrefix: "v10", hostKey: host },
+            );
+          }
+        } else if (prefix === "v11" && os === "linux") {
+          const linuxPw = await getKeyringPassword();
+          if (linuxPw) {
+            decrypted = await decryptChromiumCookieValue(
+              blob,
+              linuxPw,
+              dbMetaVersion,
+              { iterations: 1, expectedPrefix: "v11", hostKey: host },
+            );
+          }
+        }
+
         if (decrypted !== undefined) {
           val = decrypted;
         } else {
@@ -489,7 +591,7 @@ export async function readChromiumCookiesFromDb(
     const result = buildCookieResult(rows, dbPath, nowSec);
     if (result.cookieCount === 0 && encryptedFailures > 0) {
       throw new AuthError(
-        `Found ${encryptedFailures} encrypted Humble Bundle cookie(s) in "${dbPath}", but this browser profile uses OS keyring/Keychain/DPAPI encryption that cannot be decrypted automatically. Use "--cookies-from-browser firefox" or export a Netscape cookies.txt file instead.`,
+        `Found ${encryptedFailures} encrypted Humble Bundle cookie(s) in "${dbPath}", but this browser profile uses OS keyring/Keychain/DPAPI encryption that could not be decrypted automatically. Use "--cookies-from-browser firefox" or export a Netscape cookies.txt file instead.`,
       );
     }
     return result;
@@ -565,7 +667,6 @@ function getFirefoxBaseDirs(
     }
   }
 
-  // Linux / BSD (native, Snap, Flatpak)
   switch (browser) {
     case "firefox":
       return [
@@ -687,7 +788,6 @@ function getChromiumUserDataDirs(
     }
   }
 
-  // Linux / BSD
   const xdgConfig = env.XDG_CONFIG_HOME || resolve(home, ".config");
   switch (browser) {
     case "chrome":
@@ -797,7 +897,6 @@ async function discoverFirefoxCookieDbs(
       }
     }
 
-    // Also scan subdirectories directly (handles Firefox installations without profiles.ini)
     const scanDirs = [baseDir, resolve(baseDir, "Profiles")];
     for (const scanDir of scanDirs) {
       if (!await isDirectory(scanDir)) continue;
@@ -858,7 +957,6 @@ async function discoverChromiumCookieDbs(
       continue;
     }
 
-    // Opera stores Cookies directly under the data dir; standard Chromium uses Default / Profile *
     await addDb(resolve(dataDir, "Default", "Network", "Cookies"));
     await addDb(resolve(dataDir, "Default", "Cookies"));
     await addDb(resolve(dataDir, "Network", "Cookies"));
@@ -887,7 +985,8 @@ async function discoverChromiumCookieDbs(
 
 /**
  * Discovers and reads Humble Bundle session cookies from a local browser profile.
- * Supports `--cookies-from-browser <browser[:profile_or_path]>`.
+ * Prioritizes profiles containing an active Humble auth cookie (`ory_session_*` / `_simpleauth_sess`)
+ * over profiles that only contain non-auth cookies (such as `csrf_cookie`).
  */
 export async function readCookiesFromBrowser(
   spec: string,
@@ -922,22 +1021,38 @@ export async function readCookiesFromBrowser(
   }
 
   let lastAuthError: AuthError | undefined;
+  let lastReadError: string | undefined;
   let lastExpiredResult: BrowserCookieResult | undefined;
+  let fallbackNonAuthResult: BrowserCookieResult | undefined;
 
   for (const dbPath of dbs) {
     try {
       const result = isFirefox
         ? await readFirefoxCookiesFromDb(dbPath)
-        : await readChromiumCookiesFromDb(dbPath);
-      if (result.cookieCount > 0 && result.cookieHeader) {
+        : await readChromiumCookiesFromDb(dbPath, undefined, "peanuts", {
+          browser,
+          os,
+        });
+      if (result.hasActiveAuthCookie && result.cookieHeader) {
         return result;
       }
-      if (result.expiry.hasExpiredAuthCookie) {
+      if (result.expiry.hasExpiredAuthCookie && !lastExpiredResult) {
         lastExpiredResult = result;
+      }
+      if (
+        result.cookieCount > 0 &&
+        result.cookieHeader &&
+        !fallbackNonAuthResult
+      ) {
+        fallbackNonAuthResult = result;
       }
     } catch (err) {
       if (err instanceof AuthError) {
         lastAuthError = err;
+      } else {
+        lastReadError = `${dbPath}: ${
+          err instanceof Error ? err.message : String(err)
+        }`;
       }
     }
   }
@@ -950,6 +1065,14 @@ export async function readCookiesFromBrowser(
       `Humble Bundle session cookies in ${
         dirname(lastExpiredResult.sourcePath)
       } have expired. Please sign in to humblebundle.com in ${browser} and retry.`,
+    );
+  }
+  if (fallbackNonAuthResult) {
+    return fallbackNonAuthResult;
+  }
+  if (lastReadError) {
+    throw new AuthError(
+      `Failed to read browser cookie database (${lastReadError}). Close ${browser} or export cookies.txt if the database is exclusively locked.`,
     );
   }
   throw new AuthError(

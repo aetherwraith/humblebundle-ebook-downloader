@@ -27,11 +27,11 @@ export class BandwidthLimiter {
   }
 
   async consume(bytes: number, signal?: AbortSignal): Promise<void> {
-    if (this.bytesPerSecond <= 0 || bytes <= 0) return;
     if (signal?.aborted) {
       throw signal.reason ?? new DOMException("Aborted", "AbortError");
     }
-    const now = Date.now();
+    if (this.bytesPerSecond <= 0 || bytes <= 0) return;
+    const now = performance.now();
     const durationMs = (bytes / this.bytesPerSecond) * 1000;
     const startAt = Math.max(now, this.nextAvailableMs);
     this.nextAvailableMs = startAt + durationMs;
@@ -46,7 +46,7 @@ export class BandwidthLimiter {
           clearTimeout(timer);
           // Refund this worker's unused reservation without wiping sibling reservations
           this.nextAvailableMs = Math.max(
-            Date.now(),
+            performance.now(),
             this.nextAvailableMs - durationMs,
           );
           reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
@@ -73,15 +73,16 @@ export class RateLimitCoordinator {
   notifyRateLimited(waitMs: number): number {
     if (!Number.isFinite(waitMs) || waitMs <= 0) return 0;
     const jittered = Math.round(waitMs * (1 + Math.random() * 0.15));
-    const target = Date.now() + jittered;
+    const now = performance.now();
+    const target = now + jittered;
     if (target > this.pausedUntilMs) {
       this.pausedUntilMs = target;
     }
-    return Math.max(0, this.pausedUntilMs - Date.now());
+    return Math.max(0, this.pausedUntilMs - now);
   }
 
   getRemainingPauseMs(): number {
-    return Math.max(0, this.pausedUntilMs - Date.now());
+    return Math.max(0, this.pausedUntilMs - performance.now());
   }
 
   reset(): void {
@@ -93,7 +94,7 @@ export class RateLimitCoordinator {
       if (signal?.aborted) {
         throw signal.reason ?? new DOMException("Aborted", "AbortError");
       }
-      const remaining = this.pausedUntilMs - Date.now();
+      const remaining = this.pausedUntilMs - performance.now();
       if (remaining <= 0) return;
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -170,14 +171,13 @@ export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
 
     super({
       start() {
+        if (signal?.aborted) {
+          return;
+        }
         progressBar = progress.create(size, 0, {
           file: colour(`${operation}: ${basename(file)}`),
           type: "bytes",
         });
-        if (signal?.aborted) {
-          cleanupBar();
-          return;
-        }
         signal?.addEventListener("abort", cleanupBar, { once: true });
         armStallTimer();
       },
@@ -186,10 +186,18 @@ export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
         controller: TransformStreamDefaultController<Uint8Array>,
       ) {
         try {
+          if (signal?.aborted) {
+            cleanupBar();
+            throw signal.reason ?? new DOMException("Aborted", "AbortError");
+          }
           // Pause stall watchdog while intentionally sleeping in the bandwidth limiter
           clearStallTimer();
           if (limiter) {
             await limiter.consume(chunk.byteLength, signal);
+          }
+          if (signal?.aborted) {
+            cleanupBar();
+            throw signal.reason ?? new DOMException("Aborted", "AbortError");
           }
           progressBar?.increment(chunk.byteLength);
           opts?.onBytes?.(chunk.byteLength);

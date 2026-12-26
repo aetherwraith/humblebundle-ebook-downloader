@@ -5,6 +5,7 @@ import {
   getExtractedDirPath,
   isExtractableArchive,
 } from "../../utils/archives.ts";
+import { crc32 } from "../../utils/zipReader.ts";
 
 function buildStoredZip(
   entries: Array<{ name: string; content: string }>,
@@ -17,12 +18,14 @@ function buildStoredZip(
   for (const e of entries) {
     const nameBytes = enc.encode(e.name);
     const data = enc.encode(e.content);
+    const entryCrc = crc32(data);
 
     const lfh = new Uint8Array(30 + nameBytes.byteLength);
     const lv = new DataView(lfh.buffer);
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(4, 20, true);
     lv.setUint16(6, 0x0800, true);
+    lv.setUint32(14, entryCrc, true);
     lv.setUint32(18, data.byteLength, true);
     lv.setUint32(22, data.byteLength, true);
     lv.setUint16(26, nameBytes.byteLength, true);
@@ -35,6 +38,7 @@ function buildStoredZip(
     cv.setUint16(4, (3 << 8) | 20, true);
     cv.setUint16(6, 20, true);
     cv.setUint16(8, 0x0800, true);
+    cv.setUint32(16, entryCrc, true);
     cv.setUint32(20, data.byteLength, true);
     cv.setUint32(24, data.byteLength, true);
     cv.setUint16(28, nameBytes.byteLength, true);

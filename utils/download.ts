@@ -6,6 +6,7 @@ import { cyan } from "@std/fmt/colors";
 import { resolve } from "@std/path/resolve";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
 import {
+  cleanupActiveStagingDirsSync,
   extractArchiveDetailed,
   getExtractedDirPath,
   isExtractableArchive,
@@ -32,17 +33,15 @@ import {
   createRetryOptions,
   retryOptions,
 } from "./constants.ts";
-import {
-  downloadCoverArt,
-  getAvailableDiskSpaceBytes,
-  writeComicInfoSidecar,
-  writeNfoSidecar,
-  writeOpfSidecar,
-} from "./fileUtils.ts";
+import { getAvailableDiskSpaceBytes } from "./fileUtils.ts";
+import { applyPostDownloadSidecars, runShellHook } from "./hooks.ts";
+export { applyPostDownloadSidecars, runShellHook };
 import { formatBytes } from "./formatNumbers.ts";
 import {
   ensureDirCached,
   isChecksumCacheDirty,
+  normalizeFsKey,
+  renameWithWindowsRetry,
   writeJsonFile,
 } from "./fsStore.ts";
 import { parseSize } from "./generic.ts";
@@ -110,80 +109,21 @@ export async function waitForChecksumFlushes(): Promise<void> {
   }
 }
 
-function shellQuote(val: string): string {
-  const safeVal = val.replace(/[\r\n]+/g, " ");
-  if (Deno.build.os === "windows") {
-    // Escape `%` (env expansion), `\"`, and trailing backslashes for `cmd /s /c`
-    const escaped = safeVal
-      .replaceAll("%", "%%")
-      .replace(/(\\*)"/g, '$1$1\\"')
-      .replace(/(\\+)$/, "$1$1");
-    return `"${escaped}"`;
-  }
-  return `'${safeVal.replaceAll("'", "'\\''")}'`;
-}
-
-/**
- * Executes a user-configured shell hook (`--on-download` or `--post-sync`),
- * substituting template tokens with safely quoted values and exposing `HB_*` env vars.
- */
-export async function runShellHook(
-  template: string,
-  vars: Record<string, string>,
-  progress?: MultiBarWrapper,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  if (signal?.aborted) return false;
-  const rendered = template.replace(
-    /\{([a-zA-Z0-9_]+)\}/g,
-    (match, key) => Object.hasOwn(vars, key) ? shellQuote(vars[key]) : match,
-  );
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(vars)) {
-    env[`HB_${k.toUpperCase()}`] = v;
-  }
-  try {
-    const isWin = Deno.build.os === "windows";
-    const { success, code, stderr } = await new Deno.Command(
-      isWin ? "cmd" : "sh",
-      {
-        args: isWin ? ["/s", "/c", rendered] : ["-c", rendered],
-        env,
-        stdout: "null",
-        stderr: "piped",
-        signal,
-      },
-    ).output();
-    if (!success) {
-      const errText = new TextDecoder().decode(stderr).trim().slice(0, 300);
-      progressDebug(
-        progress,
-        `Hook exited with code ${code}: ${rendered}${
-          errText ? ` (${errText})` : ""
-        }`,
-      );
-    }
-    return success;
-  } catch (err) {
-    progressDebug(
-      progress,
-      `Hook execution failed: ${
-        err instanceof Error ? err.message : String(err)
-      }`,
-    );
-    return false;
-  }
-}
-
 async function extractAndMaybeClean(
   filePath: string,
   overwrite: boolean,
   progress: MultiBarWrapper,
   options?: Options,
   totals?: Totals,
+  signal?: AbortSignal,
 ): Promise<void> {
-  const result = await extractArchiveDetailed(filePath, overwrite, progress)
-    .catch(() => "failed" as const);
+  if (signal?.aborted) return;
+  const result = await extractArchiveDetailed(
+    filePath,
+    overwrite,
+    progress,
+    signal,
+  ).catch(() => "failed" as const);
   if (result === "extracted") {
     if (totals) {
       totals.extractedArchives = (totals.extractedArchives ?? 0) + 1;
@@ -198,8 +138,9 @@ async function extractAndMaybeClean(
 }
 
 /**
- * Removes any currently active non-resumable `.part` temp files synchronously on shutdown,
- * preserving resumable `<filePath>.part` files so subsequent runs can resume via HTTP Range.
+ * Removes any currently active non-resumable `.part` temp files and in-flight
+ * extraction staging directories synchronously on shutdown, preserving resumable
+ * `<filePath>.part` files so subsequent runs can resume via HTTP Range.
  */
 export function cleanupActivePartFilesSync(): void {
   for (const partPath of ephemeralTempPartFiles) {
@@ -208,9 +149,15 @@ export function cleanupActivePartFilesSync(): void {
     } catch {
       // Ignore if already removed or renamed
     }
+    try {
+      Deno.removeSync(`${partPath}.meta`);
+    } catch {
+      // Ignore
+    }
   }
   ephemeralTempPartFiles.clear();
   activePartFiles.clear();
+  cleanupActiveStagingDirsSync();
 }
 
 function isVaultDownload(download: DownloadInfo): boolean {
@@ -265,6 +212,11 @@ async function writeAndHashSinglePass(
       }) as unknown as AsyncIterable<BufferSource>,
     )
     : undefined;
+
+  // Attach no-op rejection handlers before streaming so mid-stream aborts
+  // never trigger unhandled rejection warnings before Promise.allSettled runs.
+  sha1Promise?.catch(() => {});
+  md5Promise?.catch(() => {});
 
   const reader = downloadStream.getReader();
   try {
@@ -370,6 +322,13 @@ export async function doDownload(
 
   let saveFile: Deno.FsFile | undefined;
   let existingPartSize = 0;
+  const partMetaPath = `${partPath}.meta`;
+  let resumeValidator: string | undefined;
+
+  const removePartAndMeta = async () => {
+    await Deno.remove(partPath).catch(() => {});
+    await Deno.remove(partMetaPath).catch(() => {});
+  };
 
   try {
     if (canResumePart) {
@@ -377,6 +336,14 @@ export async function doDownload(
         const partStat = await Deno.stat(partPath);
         if (partStat.isFile && partStat.size > 0) {
           existingPartSize = partStat.size;
+          try {
+            const rawMeta = JSON.parse(
+              await Deno.readTextFile(partMetaPath),
+            ) as { etag?: string; lastModified?: string };
+            resumeValidator = rawMeta.etag || rawMeta.lastModified || undefined;
+          } catch {
+            // Legacy .part without .meta sidecar
+          }
         }
       } catch {
         // No existing .part file
@@ -398,6 +365,9 @@ export async function doDownload(
       if (offset > 0) {
         headers.set("Range", `bytes=${offset}-`);
         headers.set("Accept-Encoding", "identity");
+        if (resumeValidator) {
+          headers.set("If-Range", resumeValidator);
+        }
       }
       let headerTimer: ReturnType<typeof setTimeout> | undefined;
       const headerController = stallTimeoutMs > 0
@@ -425,9 +395,6 @@ export async function doDownload(
       try {
         return await fetch(url, { signal: reqSignal, headers });
       } finally {
-        // Clear header timeout immediately once response headers arrive so active
-        // downloads taking longer than `stallTimeout` are NEVER aborted; mid-stream
-        // stalls are guarded per-chunk by `StreamProgress`.
         if (headerTimer !== undefined) {
           clearTimeout(headerTimer);
         }
@@ -442,9 +409,8 @@ export async function doDownload(
       if (resp.status === 416 && existingPartSize > 0) {
         const cr = resp.headers.get("content-range");
         const totalMatch = cr?.match(/\/(\d+)$/);
-        const remoteTotal = totalMatch
-          ? Number(totalMatch[1])
-          : download.file_size;
+        // Only trust server's authoritative Content-Range total (never stale API file_size)
+        const remoteTotal = totalMatch ? Number(totalMatch[1]) : undefined;
         await resp.body?.cancel().catch(() => {});
         if (
           remoteTotal && remoteTotal > 0 && existingPartSize === remoteTotal
@@ -452,8 +418,9 @@ export async function doDownload(
           alreadyCompletePart = true;
           return resp;
         }
-        await Deno.remove(partPath).catch(() => {});
+        await removePartAndMeta();
         existingPartSize = 0;
+        resumeValidator = undefined;
         return await fetchWithRange(url, 0);
       }
       return resp;
@@ -463,13 +430,29 @@ export async function doDownload(
       resp: Response,
       offset: number,
       allowRefresh = true,
+      rateLimitAttempt = 0,
     ): Promise<Response> => {
       if (resp.status === 429 || resp.status === 503) {
         const waitMs = parseRetryAfterMs(resp.headers.get("retry-after")) ??
           2000;
         await resp.body?.cancel().catch(() => {});
         globalRateLimitCoordinator.notifyRateLimited(waitMs);
-        await globalRateLimitCoordinator.waitIfPaused(signal);
+        await globalRateLimitCoordinator.waitIfPaused(effectiveSignal);
+        // Retry inline up to 3 times after coordinated pause instead of double-backing-off
+        // and consuming finite retry attempts
+        if (rateLimitAttempt < 3) {
+          const retried = await handle416(
+            await fetchWithRange(download.url, offset),
+            download.url,
+          );
+          if (alreadyCompletePart) return retried;
+          return await handleRateLimitOrRefresh(
+            retried,
+            offset,
+            allowRefresh,
+            rateLimitAttempt + 1,
+          );
+        }
         throw new Error(`HTTP ${resp.status}: ${resp.statusText}`);
       }
       if (!resp.ok) {
@@ -503,7 +486,12 @@ export async function doDownload(
           if (alreadyCompletePart) {
             return refreshed;
           }
-          return await handleRateLimitOrRefresh(refreshed, offset, false);
+          return await handleRateLimitOrRefresh(
+            refreshed,
+            offset,
+            false,
+            rateLimitAttempt,
+          );
         }
         await resp.body?.cancel().catch(() => {});
         throw new Error(
@@ -532,6 +520,8 @@ export async function doDownload(
 
     let isPartial = !alreadyCompletePart && req.status === 206 &&
       existingPartSize > 0;
+    let rangeChunkLength = 0;
+    let rangeTotalSize = 0;
     if (isPartial) {
       const cr = req.headers.get("content-range");
       const rangeMatch = cr?.match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
@@ -557,23 +547,52 @@ export async function doDownload(
         hasNonIdentityEncoding
       ) {
         await req.body?.cancel().catch(() => {});
-        await Deno.remove(partPath).catch(() => {});
+        await removePartAndMeta();
         existingPartSize = 0;
+        resumeValidator = undefined;
         isPartial = false;
         req = await handleRateLimitOrRefresh(
           await fetchWithRange(download.url, 0),
           0,
         );
+      } else {
+        rangeChunkLength = Number(rangeMatch[2]) - Number(rangeMatch[1]) + 1;
+        if (rangeMatch[3] !== "*") {
+          rangeTotalSize = Number(rangeMatch[3]);
+        }
       }
     }
-    const contentLength = alreadyCompletePart
+    const headerContentLength = alreadyCompletePart
       ? 0
       : Number(req.headers.get("content-length")) || 0;
+    const contentLength = headerContentLength > 0
+      ? headerContentLength
+      : rangeChunkLength;
     const expectedTotalSize = alreadyCompletePart
       ? existingPartSize
       : isPartial
-      ? (contentLength > 0 ? existingPartSize + contentLength : 0)
+      ? (rangeTotalSize > 0
+        ? rangeTotalSize
+        : (contentLength > 0 ? existingPartSize + contentLength : 0))
       : contentLength;
+
+    // Persist ETag / Last-Modified validator alongside resumable `.part` for safe `If-Range` resume
+    if (!alreadyCompletePart && canResumePart && !isPartial) {
+      const etag = req.headers.get("etag")?.trim();
+      const lastModified = req.headers.get("last-modified")?.trim();
+      if (etag || lastModified) {
+        await Deno.writeTextFile(
+          partMetaPath,
+          JSON.stringify({
+            ...(etag ? { etag } : {}),
+            ...(lastModified ? { lastModified } : {}),
+            ...(expectedTotalSize > 0 ? { totalSize: expectedTotalSize } : {}),
+          }),
+        ).catch(() => {});
+      } else {
+        await Deno.remove(partMetaPath).catch(() => {});
+      }
+    }
 
     // Only compute the hash algorithm(s) actually needed by `download` (handling swapped lengths)
     const hashOptions = getRequiredHashOptions(download);
@@ -690,6 +709,10 @@ export async function doDownload(
       !isCompressedResponse &&
       stat.size !== expectedTotalSize
     ) {
+      if (stat.size > expectedTotalSize) {
+        // Oversized .part is corrupt — discard before throwing so retry restarts at byte 0
+        await removePartAndMeta();
+      }
       throw new Error(
         `Incomplete download for ${download.fileName}: received ${stat.size} of ${expectedTotalSize} bytes`,
       );
@@ -709,17 +732,24 @@ export async function doDownload(
 
     hash.verifiedSize = stat.size;
     if (hasExpectedHash(download) && !isHashVerified(download, hash)) {
+      // NEVER accept a mismatched hash from a resumed/pre-existing `.part` file without
+      // first retrying a clean byte-0 download (protects against spliced or corrupt `.part`s).
+      if (isPartial || alreadyCompletePart) {
+        await removePartAndMeta();
+        throw new Error(
+          `Resumed partial download for ${download.fileName} failed checksum verification; discarded .part to retry cleanly from byte 0`,
+        );
+      }
+
       const errorCount = previousErrors + 1;
       hash.hashErrors = errorCount;
       hash.failedApiHash = getExpectedApiHashFingerprint(download);
-      // Fresh complete CDN transfer — mark as accepted API mismatch so subsequent
-      // runs skip re-downloading unless Humble updates the API hash/size.
       hash.acceptedApiMismatch = true;
       if (totals) {
         totals.hashErrors = (totals.hashErrors ?? 0) + 1;
       }
       if (options?.strictChecksums) {
-        await Deno.remove(partPath).catch(() => {});
+        await removePartAndMeta();
         throw new Error(
           `Strict checksum mismatch for ${download.fileName} (calculated sha1=${
             hash.sha1 ?? "none"
@@ -745,13 +775,18 @@ export async function doDownload(
       );
     }
 
-    await Deno.rename(partPath, filePath);
+    await renameWithWindowsRetry(partPath, filePath);
+    await Deno.remove(partMetaPath).catch(() => {});
     if (totals) {
       totals.downloadedBytes = (totals.downloadedBytes ?? 0) + stat.size;
     }
     if (options?.preserveMtime && !isNaN(download.date.getTime())) {
-      await Deno.utime(filePath, download.date, download.date).catch(() => {});
-      hash.verifiedMtime = download.date.getTime();
+      try {
+        await Deno.utime(filePath, download.date, download.date);
+        hash.verifiedMtime = download.date.getTime();
+      } catch {
+        if (stat.mtime) hash.verifiedMtime = stat.mtime.getTime();
+      }
     } else if (stat.mtime) {
       hash.verifiedMtime = stat.mtime.getTime();
     }
@@ -774,9 +809,17 @@ export async function doDownload(
     const shouldExtract = download.ruleOverrides?.extract ?? options?.extract;
     if (shouldExtract) {
       const extPromise = Promise.resolve(
-        extractionQueue.add(() =>
-          extractAndMaybeClean(filePath, true, progress, options, totals)
-        ),
+        extractionQueue.add(async () => {
+          if (signal?.aborted) return;
+          await extractAndMaybeClean(
+            filePath,
+            true,
+            progress,
+            options,
+            totals,
+            signal,
+          );
+        }),
       ).catch(() => {});
       activeExtractionPromises.add(extPromise);
       extPromise.finally(() => activeExtractionPromises.delete(extPromise));
@@ -791,44 +834,12 @@ export async function doDownload(
     }
     // Remove non-resumable unique temp files; keep resumePartPath if partial bytes were written so retry can resume
     if (partPath !== resumePartPath) {
-      await Deno.remove(partPath).catch(() => {});
+      await removePartAndMeta();
     }
     throw err;
   } finally {
     activePartFiles.delete(partPath);
     ephemeralTempPartFiles.delete(partPath);
-  }
-}
-
-async function applyPostDownloadSidecars(
-  download: DownloadInfo,
-  overwrite: boolean,
-  options?: Options,
-  signal?: AbortSignal,
-): Promise<void> {
-  const wantCovers = download.ruleOverrides?.covers ?? options?.covers;
-  const wantOpf = download.ruleOverrides?.opf ?? options?.opf;
-  const wantNfo = download.ruleOverrides?.nfo ?? options?.nfo;
-  const wantComicInfo = download.ruleOverrides?.comicInfo ?? options?.comicInfo;
-
-  // Run cover art first so `.opf` / `.nfo` can discover embedded/extracted covers on first run
-  if (wantCovers) {
-    await downloadCoverArt(download, overwrite, signal).catch(() => {});
-  }
-  const metadataTasks: Promise<unknown>[] = [];
-  if (wantOpf) {
-    metadataTasks.push(writeOpfSidecar(download, overwrite).catch(() => {}));
-  }
-  if (wantNfo) {
-    metadataTasks.push(writeNfoSidecar(download, overwrite).catch(() => {}));
-  }
-  if (wantComicInfo) {
-    metadataTasks.push(
-      writeComicInfoSidecar(download, overwrite).catch(() => {}),
-    );
-  }
-  if (metadataTasks.length > 0) {
-    await Promise.all(metadataTasks);
   }
 }
 
@@ -904,7 +915,10 @@ function enqueueDownloadWithRetry({
     options?.retries ?? retryOptions.maxAttempts,
   );
   queues.downloads.add(async () => {
-    if (signal?.aborted) return;
+    if (signal?.aborted) {
+      onFinish?.();
+      return;
+    }
     onStart?.();
 
     let abortedDuringRetry = false;
@@ -985,12 +999,14 @@ async function isExtractedArchiveVerifiedOnDisk(
     return false;
   }
   const cached = getChecksumEntry(checksums, cacheKey, download.fileName);
-  if (
-    !cached ||
-    !(hasExpectedHash(download)
-      ? isHashVerified(download, cached)
-      : Boolean(cached.verifiedSize))
-  ) {
+  const hashOk = Boolean(
+    cached &&
+      (hasExpectedHash(download)
+        ? (isHashVerified(download, cached) ||
+          (cached.acceptedApiMismatch === true && !options?.strictChecksums))
+        : Boolean(cached.verifiedSize)),
+  );
+  if (!hashOk) {
     return false;
   }
   try {
@@ -1030,7 +1046,7 @@ export function downloadItems(
 
   const hashIndex = buildChecksumHashIndex(checksums);
   const activeTargetPaths = new Set(
-    filteredBundles.map((d) => resolve(d.filePath).toLowerCase()),
+    filteredBundles.map((d) => normalizeFsKey(d.filePath)),
   );
   const dryRunRelocated = new Set<string>();
   const maybeFlushChecksums = createChecksumFlusher(options, checksums);
@@ -1041,7 +1057,7 @@ export function downloadItems(
   let queuedDownloadBytes = 0;
   let activeDownloadsCount = 0;
   let totalBytesTransferred = 0;
-  let diskSpaceExhausted = false;
+  let loggedFreeSpaceWarning = false;
   let initialFreeSpacePromise: Promise<number | undefined> | undefined;
   const startTimeMs = Date.now();
   const inFlightByHash = new Map<string, Promise<void>>();
@@ -1132,7 +1148,23 @@ export function downloadItems(
               .map((k) => inFlightByHash.get(k))
               .find(Boolean);
             if (existingWait) {
-              await existingWait;
+              if (signal) {
+                let onAbort!: () => void;
+                await Promise.race([
+                  existingWait,
+                  new Promise<void>((res) => {
+                    onAbort = res;
+                    if (signal.aborted) {
+                      res();
+                    } else {
+                      signal.addEventListener("abort", onAbort, { once: true });
+                    }
+                  }),
+                ]);
+                signal.removeEventListener("abort", onAbort);
+              } else {
+                await existingWait;
+              }
               if (signal?.aborted) return;
               continue;
             }
@@ -1167,15 +1199,11 @@ export function downloadItems(
 
         if (!match) {
           const itemSize = download.file_size ?? 0;
-          const overLimit = maxDownloads !== undefined &&
-            queuedDownloadsCount >= maxDownloads;
-          const overBytes = maxTotalBytes !== undefined &&
-            (queuedDownloadBytes >= maxTotalBytes ||
-              (itemSize > 0 && queuedDownloadBytes + itemSize > maxTotalBytes));
 
-          let overFreeSpace = diskSpaceExhausted;
+          // Await free-space snapshot BEFORE synchronous budget evaluation so concurrent
+          // fileCheck workers cannot race past --limit / --max-bytes / --min-free-space
+          let freeBytes: number | undefined;
           if (
-            !overFreeSpace &&
             !options?.dryRun &&
             minFreeSpaceBytes !== undefined &&
             options?.downloadFolder
@@ -1185,21 +1213,33 @@ export function downloadItems(
                 options.downloadFolder,
               );
             }
-            const freeBytes = await initialFreeSpacePromise;
-            if (
-              freeBytes !== undefined &&
-              freeBytes - (queuedDownloadBytes + itemSize) < minFreeSpaceBytes
-            ) {
-              diskSpaceExhausted = true;
-              overFreeSpace = true;
-              progress.log(
-                `Warning: Stopping download queue because free space (${
-                  formatBytes(freeBytes)
-                }) would drop below --min-free-space (${
-                  formatBytes(minFreeSpaceBytes)
-                })`,
-              );
+            freeBytes = await initialFreeSpacePromise;
+            if (signal?.aborted) {
+              releaseHashReservation();
+              return;
             }
+          }
+
+          const overLimit = maxDownloads !== undefined &&
+            queuedDownloadsCount >= maxDownloads;
+          const overBytes = maxTotalBytes !== undefined &&
+            (queuedDownloadBytes >= maxTotalBytes ||
+              (itemSize > 0 && queuedDownloadBytes + itemSize > maxTotalBytes));
+          const overFreeSpace = freeBytes !== undefined &&
+            minFreeSpaceBytes !== undefined &&
+            freeBytes - (queuedDownloadBytes + itemSize) < minFreeSpaceBytes;
+
+          if (
+            overFreeSpace && !loggedFreeSpaceWarning && freeBytes !== undefined
+          ) {
+            loggedFreeSpaceWarning = true;
+            progress.log(
+              `Warning: Skipping item(s) because free space (${
+                formatBytes(freeBytes)
+              }) would drop below --min-free-space (${
+                formatBytes(minFreeSpaceBytes!)
+              })`,
+            );
           }
 
           if (overLimit || overBytes || overFreeSpace) {
@@ -1264,6 +1304,7 @@ export function downloadItems(
                     progress,
                     options,
                     totals,
+                    signal,
                   );
                 }),
               ).catch(() => {});
@@ -1312,20 +1353,39 @@ export function verifyItems(
   const maybeFlushChecksums = createChecksumFlusher(options, checksums);
   const maxDownloads = options?.limit;
   const maxTotalBytes = parseSize(options?.maxBytes);
+  const minFreeSpaceBytes = parseSize(options?.minFreeSpace);
   let queuedRepairCount = 0;
   let queuedRepairBytes = 0;
+  let initialRepairFreeSpacePromise: Promise<number | undefined> | undefined;
 
   const enqueueRepairDownload = async (
     download: DownloadInfo,
     reason: string,
   ) => {
     const itemSize = download.file_size ?? 0;
+    let freeBytes: number | undefined;
+    if (
+      !options?.dryRun &&
+      minFreeSpaceBytes !== undefined &&
+      options?.downloadFolder
+    ) {
+      if (!initialRepairFreeSpacePromise) {
+        initialRepairFreeSpacePromise = getAvailableDiskSpaceBytes(
+          options.downloadFolder,
+        );
+      }
+      freeBytes = await initialRepairFreeSpacePromise;
+      if (signal?.aborted) return;
+    }
     const overLimit = maxDownloads !== undefined &&
       queuedRepairCount >= maxDownloads;
     const overBytes = maxTotalBytes !== undefined &&
       (queuedRepairBytes >= maxTotalBytes ||
         (itemSize > 0 && queuedRepairBytes + itemSize > maxTotalBytes));
-    if (overLimit || overBytes) {
+    const overFreeSpace = freeBytes !== undefined &&
+      minFreeSpaceBytes !== undefined &&
+      freeBytes - (queuedRepairBytes + itemSize) < minFreeSpaceBytes;
+    if (overLimit || overBytes || overFreeSpace) {
       totals.skippedDownloads = (totals.skippedDownloads ?? 0) + 1;
       verifyProgress.increment();
       return;
@@ -1346,8 +1406,11 @@ export function verifyItems(
       progress,
       `Queueing repair download for ${download.fileName} (${reason})`,
     );
-    // Await stale .part removal before launching doDownload so it cannot race
-    await Deno.remove(`${resolve(download.filePath)}.part`).catch(() => {});
+    const stalePartPath = `${resolve(download.filePath)}.part`;
+    if (!activePartFiles.has(stalePartPath)) {
+      await Deno.remove(stalePartPath).catch(() => {});
+      await Deno.remove(`${stalePartPath}.meta`).catch(() => {});
+    }
     enqueueDownloadWithRetry({
       download,
       progress,
@@ -1520,6 +1583,13 @@ export function verifyItems(
           );
           if (!structure.valid) {
             const reason = structure.reason ?? "Corrupt file structure";
+            if (!repair && checksums[cacheKey]?.acceptedApiMismatch) {
+              checksums[cacheKey] = {
+                ...checksums[cacheKey],
+                acceptedApiMismatch: false,
+              };
+              await maybeFlushChecksums();
+            }
             progressDebug(
               progress,
               `Structural validation failed for ${download.fileName}: ${reason}`,

@@ -51,6 +51,8 @@ export interface BundleRule {
   opf?: boolean;
   nfo?: boolean;
   comicInfo?: boolean;
+  embedComicInfo?: boolean;
+  seriesJson?: boolean;
   covers?: boolean;
   extract?: boolean;
   outputTemplate?: string;
@@ -63,6 +65,8 @@ export interface DownloadRuleOverrides {
   opf?: boolean;
   nfo?: boolean;
   comicInfo?: boolean;
+  embedComicInfo?: boolean;
+  seriesJson?: boolean;
   covers?: boolean;
   extract?: boolean;
 }
@@ -144,6 +148,13 @@ export interface Options extends Record<string, unknown> {
   dedupDisk?: boolean;
   exportSums?: "sha1" | "md5" | "both";
   cookiesFromBrowser?: string;
+  publisher?: string;
+  fix?: boolean;
+  embedComicInfo?: boolean;
+  seriesJson?: boolean;
+  port?: number;
+  host?: string;
+  sqlite?: boolean;
 }
 
 /**

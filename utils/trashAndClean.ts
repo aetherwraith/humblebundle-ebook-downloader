@@ -1,0 +1,498 @@
+import { dirname, relative, resolve } from "@std/path";
+import { getExtractedDirPath, isExtractableArchive } from "./archives.ts";
+import { getChecksumCacheKey, SIDECAR_EXTENSIONS } from "./checksums.ts";
+import { logFileName } from "./constants.ts";
+import {
+  ensureDirCached,
+  LOCK_FILE_NAME,
+  normalizeFsKey,
+  readJsonFile,
+  renameWithWindowsRetry,
+  writeJsonFile,
+} from "./fsStore.ts";
+import {
+  deleteEmptyFolders,
+  statFilesBatched,
+  walkExistingFiles,
+} from "./fsWalk.ts";
+import {
+  createFilterMatcher,
+  hasSubsetFilter,
+  replaceFileExtension,
+} from "./generic.ts";
+import {
+  MultiBarWrapper,
+  progressDebug,
+  progressLog,
+} from "./progressWrapper.ts";
+import { getPlaylistPathForFolder, isAudioFile } from "./sidecars.ts";
+import { SQLITE_CATALOG_FILENAME } from "./sqliteCatalog.ts";
+import { Checksums } from "../types/bundle.ts";
+import { DownloadInfo, Options, Totals } from "../types/general.ts";
+
+export interface TrashManifestEntry {
+  originalPath: string;
+  trashRelativePath: string;
+  trashedAt: string;
+}
+
+const TRASH_MANIFEST_NAME = "manifest.json";
+
+export function buildAllowedCleanPaths(
+  filteredBundles: DownloadInfo[],
+  options: Options,
+  activePartFiles?: ReadonlySet<string>,
+): { allowedPaths: Set<string>; extractedDirs: Set<string> } {
+  const allowedPaths = new Set<string>();
+  const extractedDirs = new Set<string>();
+  const addAllowed = (p: string) => allowedPaths.add(normalizeFsKey(p));
+
+  addAllowed(resolve(options.downloadFolder, logFileName));
+  addAllowed(resolve(options.downloadFolder, "catalog.csv"));
+  addAllowed(resolve(options.downloadFolder, "opds.xml"));
+  addAllowed(resolve(options.downloadFolder, "SHA1SUMS"));
+  addAllowed(resolve(options.downloadFolder, "MD5SUMS"));
+  addAllowed(resolve(options.downloadFolder, LOCK_FILE_NAME));
+  addAllowed(resolve(options.downloadFolder, SQLITE_CATALOG_FILENAME));
+  addAllowed(resolve(options.downloadFolder, `${SQLITE_CATALOG_FILENAME}-wal`));
+  addAllowed(resolve(options.downloadFolder, `${SQLITE_CATALOG_FILENAME}-shm`));
+  if (options.logFile) {
+    addAllowed(resolve(options.logFile));
+  }
+  if (activePartFiles) {
+    for (const part of activePartFiles) {
+      addAllowed(resolve(part));
+      addAllowed(resolve(`${part}.meta`));
+    }
+  }
+  for (const d of filteredBundles) {
+    addAllowed(resolve(d.filePath));
+    const dlDir = d.downloadPath || dirname(d.filePath);
+    addAllowed(resolve(dlDir, "series.json"));
+    for (const ext of SIDECAR_EXTENSIONS) {
+      addAllowed(resolve(replaceFileExtension(d.filePath, ext)));
+    }
+    if (isAudioFile(d.fileName)) {
+      addAllowed(getPlaylistPathForFolder(dlDir));
+      addAllowed(resolve(dlDir, "album.nfo"));
+    }
+    if (isExtractableArchive(d.filePath)) {
+      extractedDirs.add(normalizeFsKey(getExtractedDirPath(d.filePath)));
+    }
+  }
+  return { allowedPaths, extractedDirs };
+}
+
+export function isPathAllowedForClean(
+  filePath: string,
+  allowedPaths: ReadonlySet<string>,
+  extractedDirs: ReadonlySet<string>,
+): boolean {
+  const normPath = normalizeFsKey(filePath);
+  if (allowedPaths.has(normPath)) return true;
+  if (normPath.toLowerCase().endsWith(".url")) return true;
+  if (extractedDirs.size === 0) return false;
+  let dir = dirname(normPath);
+  while (true) {
+    if (extractedDirs.has(dir)) return true;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return false;
+}
+
+/**
+ * Cleans the download folder and checksum cache by removing extraneous files
+ * that are no longer part of the filtered downloads list.
+ * Records a `.trash/manifest.json` rollback log when `--backup-replaced` is used.
+ */
+export async function clean(
+  filteredBundles: DownloadInfo[],
+  checksums: Record<string, Checksums>,
+  options: Options,
+  totals: Totals,
+  progress?: MultiBarWrapper,
+  activePartFiles?: ReadonlySet<string>,
+): Promise<void> {
+  if (hasSubsetFilter(options)) {
+    progressDebug(
+      progress,
+      "Skipping cleanup of existing files because a subset filter is active.",
+    );
+    return;
+  }
+
+  progressDebug(progress, "Removing extra files...");
+
+  const { allowedPaths, extractedDirs } = buildAllowedCleanPaths(
+    filteredBundles,
+    options,
+    activePartFiles,
+  );
+  const rootFolder = resolve(options.downloadFolder);
+  const trashRoot = resolve(rootFolder, ".trash");
+
+  const extraFiles: string[] = [];
+  for await (const file of walkExistingFiles(options, true, extractedDirs)) {
+    if (!isPathAllowedForClean(file.path, allowedPaths, extractedDirs)) {
+      extraFiles.push(file.path);
+    }
+  }
+
+  const trashedEntries: TrashManifestEntry[] = [];
+  const CLEAN_BATCH_SIZE = 16;
+  for (let i = 0; i < extraFiles.length; i += CLEAN_BATCH_SIZE) {
+    const batch = extraFiles.slice(i, i + CLEAN_BATCH_SIZE);
+    await Promise.all(
+      batch.map(async (filePath) => {
+        if (options.dryRun) {
+          totals.removedFiles += 1;
+          progressLog(
+            progress,
+            options.backupReplaced
+              ? `[Dry Run] Would move extra file to .trash: ${filePath}`
+              : `[Dry Run] Would delete extra file: ${filePath}`,
+          );
+        } else if (options.backupReplaced) {
+          progressDebug(
+            progress,
+            `Backing up extra file to .trash: ${filePath}`,
+          );
+          const rel = relative(rootFolder, resolve(filePath));
+          const trashTarget = resolve(trashRoot, rel);
+          try {
+            await ensureDirCached(dirname(trashTarget));
+            await renameWithWindowsRetry(filePath, trashTarget);
+            const now = new Date();
+            await Deno.utime(trashTarget, now, now).catch(() => {});
+            totals.removedFiles += 1;
+            trashedEntries.push({
+              originalPath: resolve(filePath),
+              trashRelativePath: rel.replaceAll("\\", "/"),
+              trashedAt: now.toISOString(),
+            });
+          } catch {
+            try {
+              await ensureDirCached(dirname(trashTarget));
+              await Deno.copyFile(filePath, trashTarget);
+              await Deno.remove(filePath);
+              const now = new Date();
+              await Deno.utime(trashTarget, now, now).catch(() => {});
+              totals.removedFiles += 1;
+              trashedEntries.push({
+                originalPath: resolve(filePath),
+                trashRelativePath: rel.replaceAll("\\", "/"),
+                trashedAt: now.toISOString(),
+              });
+            } catch (err) {
+              progressDebug(
+                progress,
+                `Warning: Could not move ${filePath} to .trash: ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
+              );
+            }
+          }
+        } else {
+          progressDebug(progress, `Deleting extra file: ${filePath}`);
+          try {
+            await Deno.remove(filePath);
+            totals.removedFiles += 1;
+          } catch (err) {
+            progressDebug(
+              progress,
+              `Warning: Could not delete ${filePath}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+          }
+        }
+      }),
+    );
+  }
+
+  if (trashedEntries.length > 0 && !options.dryRun) {
+    const existingManifest = await readJsonFile<TrashManifestEntry[]>(
+      trashRoot,
+      TRASH_MANIFEST_NAME,
+    );
+    const byRel = new Map<string, TrashManifestEntry>();
+    if (Array.isArray(existingManifest)) {
+      for (const e of existingManifest) {
+        if (e?.trashRelativePath) byRel.set(e.trashRelativePath, e);
+      }
+    }
+    for (const e of trashedEntries) {
+      byRel.set(e.trashRelativePath, e);
+    }
+    await writeJsonFile(trashRoot, TRASH_MANIFEST_NAME, [...byRel.values()])
+      .catch(() => {});
+  }
+
+  progressDebug(progress, "Removing stale checksums from cache...");
+
+  const allowedCacheKeys = new Set<string>();
+  for (const d of filteredBundles) {
+    allowedCacheKeys.add(d.fileName.toLowerCase());
+    allowedCacheKeys.add(
+      getChecksumCacheKey(
+        d.filePath,
+        d.fileName,
+        options.downloadFolder,
+      ).toLowerCase(),
+    );
+  }
+
+  for (const key of Object.keys(checksums)) {
+    if (!allowedCacheKeys.has(key.toLowerCase())) {
+      progressDebug(progress, `Removing checksum from cache: ${key}`);
+      totals.removedChecksums += 1;
+      if (!options.dryRun) {
+        delete checksums[key];
+      }
+    }
+  }
+}
+
+/**
+ * Prunes files from `<downloadFolder>/.trash/` older than `maxAgeDays` days
+ * (or all `.trash/` files if `maxAgeDays === 0` or omitted), plus aged `.part` files.
+ * Never deletes files whose `mtime` is null unless explicitly purging (`maxAgeDays === 0`).
+ */
+export async function pruneTrash(
+  downloadFolder: string,
+  maxAgeDays?: number,
+  dryRun = false,
+  progress?: MultiBarWrapper,
+): Promise<number> {
+  const rootDir = resolve(downloadFolder);
+  const trashRoot = resolve(rootDir, ".trash");
+  const purgeAll = maxAgeDays === undefined || maxAgeDays <= 0;
+  const cutoffMs = !purgeAll ? Date.now() - maxAgeDays * 86_400_000 : undefined;
+  let removed = 0;
+
+  async function collectFiles(dir: string, out: string[]): Promise<void> {
+    try {
+      for await (const entry of Deno.readDir(dir)) {
+        if (entry.isSymlink) continue;
+        const full = resolve(dir, entry.name);
+        if (entry.isDirectory) {
+          await collectFiles(full, out);
+        } else if (entry.isFile) {
+          out.push(full);
+        }
+      }
+    } catch {
+      // Directory missing or unreadable
+    }
+  }
+
+  const trashFiles: string[] = [];
+  await collectFiles(trashRoot, trashFiles);
+  const trashStats = await statFilesBatched(trashFiles);
+  const removedRelSet = new Set<string>();
+
+  for (const filePath of trashFiles) {
+    if (filePath === resolve(trashRoot, TRASH_MANIFEST_NAME)) continue;
+    const st = trashStats.get(filePath);
+    if (!st || !st.isFile) continue;
+    if (cutoffMs !== undefined) {
+      // Never delete a file with unreadable/null mtime on FUSE/exFAT unless purging all
+      if (!st.mtime || st.mtime.getTime() > cutoffMs) continue;
+    }
+    if (dryRun) {
+      progressLog(progress, `[Dry Run] Would delete trashed file: ${filePath}`);
+    } else {
+      try {
+        await Deno.remove(filePath);
+        removedRelSet.add(
+          relative(trashRoot, filePath).replaceAll("\\", "/"),
+        );
+      } catch {
+        continue;
+      }
+    }
+    removed++;
+  }
+
+  // Also prune stale `.part` / `.part.meta` files across downloadFolder
+  const partFiles: string[] = [];
+  for await (
+    const file of walkExistingFiles(
+      { downloadFolder: rootDir } as Options,
+      true,
+    )
+  ) {
+    if (file.name.endsWith(".part") || file.name.endsWith(".part.meta")) {
+      partFiles.push(file.path);
+    }
+  }
+  const partStats = await statFilesBatched(partFiles);
+  for (const partPath of partFiles) {
+    const st = partStats.get(partPath);
+    if (!st || !st.isFile) continue;
+    if (cutoffMs !== undefined) {
+      if (!st.mtime || st.mtime.getTime() > cutoffMs) continue;
+    }
+    if (dryRun) {
+      progressLog(progress, `[Dry Run] Would delete stale .part: ${partPath}`);
+    } else {
+      try {
+        await Deno.remove(partPath);
+      } catch {
+        continue;
+      }
+    }
+    removed++;
+  }
+
+  if (!dryRun && removedRelSet.size > 0) {
+    const existingManifest = await readJsonFile<TrashManifestEntry[]>(
+      trashRoot,
+      TRASH_MANIFEST_NAME,
+    );
+    if (Array.isArray(existingManifest)) {
+      const remaining = existingManifest.filter(
+        (e) => !removedRelSet.has(e.trashRelativePath),
+      );
+      if (remaining.length > 0) {
+        await writeJsonFile(trashRoot, TRASH_MANIFEST_NAME, remaining).catch(
+          () => {},
+        );
+      } else {
+        await Deno.remove(resolve(trashRoot, TRASH_MANIFEST_NAME)).catch(
+          () => {},
+        );
+      }
+    }
+  }
+  if (!dryRun) {
+    await deleteEmptyFolders(trashRoot, false);
+  }
+  return removed;
+}
+
+/**
+ * Restores files from `<downloadFolder>/.trash/` back to their original paths
+ * (recorded in `.trash/manifest.json` or inferred from relative `.trash/` paths).
+ * Supports `--filter` and `--dry-run`.
+ */
+export async function restoreTrash(
+  downloadFolder: string,
+  options: Pick<Options, "dryRun" | "filter">,
+  progress?: MultiBarWrapper,
+): Promise<{ restored: number; skipped: number }> {
+  const rootDir = resolve(downloadFolder);
+  const trashRoot = resolve(rootDir, ".trash");
+  const filterMatch = createFilterMatcher(options.filter);
+
+  const manifest = await readJsonFile<TrashManifestEntry[]>(
+    trashRoot,
+    TRASH_MANIFEST_NAME,
+  );
+  const manifestByRel = new Map<string, TrashManifestEntry>();
+  if (Array.isArray(manifest)) {
+    for (const e of manifest) {
+      if (e?.trashRelativePath) manifestByRel.set(e.trashRelativePath, e);
+    }
+  }
+
+  const trashFiles: string[] = [];
+  async function walkTrash(dir: string): Promise<void> {
+    try {
+      for await (const entry of Deno.readDir(dir)) {
+        if (entry.isSymlink) continue;
+        const full = resolve(dir, entry.name);
+        if (entry.isDirectory) {
+          await walkTrash(full);
+        } else if (
+          entry.isFile &&
+          full !== resolve(trashRoot, TRASH_MANIFEST_NAME)
+        ) {
+          trashFiles.push(full);
+        }
+      }
+    } catch {
+      // No .trash dir
+    }
+  }
+  await walkTrash(trashRoot);
+
+  let restored = 0;
+  let skipped = 0;
+  const restoredRels = new Set<string>();
+
+  for (const trashFile of trashFiles) {
+    const rel = relative(trashRoot, trashFile).replaceAll("\\", "/");
+    if (!filterMatch(rel)) continue;
+    const entry = manifestByRel.get(rel);
+    const targetPath = entry?.originalPath
+      ? resolve(entry.originalPath)
+      : resolve(rootDir, rel);
+
+    // Do not clobber an existing file at targetPath
+    try {
+      const existing = await Deno.stat(targetPath);
+      if (existing.isFile) {
+        progressLog(
+          progress,
+          `Skipping restore (file already exists): ${targetPath}`,
+        );
+        skipped++;
+        continue;
+      }
+    } catch {
+      // Destination free
+    }
+
+    if (options.dryRun) {
+      progressLog(
+        progress,
+        `[Dry Run] Would restore: ${rel} -> ${targetPath}`,
+      );
+      restored++;
+      continue;
+    }
+
+    try {
+      await ensureDirCached(dirname(targetPath));
+      await renameWithWindowsRetry(trashFile, targetPath);
+      restored++;
+      restoredRels.add(rel);
+    } catch {
+      try {
+        await Deno.copyFile(trashFile, targetPath);
+        await Deno.remove(trashFile);
+        restored++;
+        restoredRels.add(rel);
+      } catch (err) {
+        progressLog(
+          progress,
+          `Warning: Could not restore ${rel}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        skipped++;
+      }
+    }
+  }
+
+  if (!options.dryRun && restoredRels.size > 0) {
+    const remaining = [...manifestByRel.values()].filter(
+      (e) => !restoredRels.has(e.trashRelativePath),
+    );
+    if (remaining.length > 0) {
+      await writeJsonFile(trashRoot, TRASH_MANIFEST_NAME, remaining).catch(
+        () => {},
+      );
+    } else {
+      await Deno.remove(resolve(trashRoot, TRASH_MANIFEST_NAME)).catch(
+        () => {},
+      );
+    }
+    await deleteEmptyFolders(trashRoot, false);
+  }
+
+  return { restored, skipped };
+}

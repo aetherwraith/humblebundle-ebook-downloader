@@ -23,6 +23,7 @@ import {
   argDescriptions,
   argNoSave,
   argRequired,
+  AuthError,
   COMMAND_ALIASES,
   COMMAND_DESCRIPTIONS,
   COMMAND_SCHEMA,
@@ -225,9 +226,19 @@ export function handleUnknownCliArg(arg: string): boolean {
 }
 
 let detectedCookieExpiry: CookieExpiryInfo | undefined;
+let detectedCookieFilePath: string | undefined;
+let detectedBrowserCookieError: Error | undefined;
 
 export function getDetectedCookieExpiry(): CookieExpiryInfo | undefined {
   return detectedCookieExpiry;
+}
+
+export function getDetectedCookieFilePath(): string | undefined {
+  return detectedCookieFilePath;
+}
+
+export function getDetectedBrowserCookieError(): Error | undefined {
+  return detectedBrowserCookieError;
 }
 
 function kebabToCamelCase(key: string): string {
@@ -255,6 +266,8 @@ const RULE_BOOLEAN_KEYS = new Set([
   "opf",
   "nfo",
   "comicInfo",
+  "embedComicInfo",
+  "seriesJson",
   "covers",
   "extract",
 ]);
@@ -283,7 +296,19 @@ function parseAndValidateBundleRules(
       );
       continue;
     }
-    const rule: BundleRule = { match: norm.match.trim() };
+    const matchPattern = norm.match.trim();
+    if (!quietWarn) {
+      try {
+        new RegExp(matchPattern, "i");
+      } catch {
+        console.warn(
+          yellow(
+            `Warning: rules[${i}].match "${matchPattern}" is not a valid regex; falling back to plain substring matching`,
+          ),
+        );
+      }
+    }
+    const rule: BundleRule = { match: matchPattern };
     for (const [k, v] of Object.entries(norm)) {
       if (k === "match" || v === undefined) continue;
       if (k === "format") {
@@ -378,9 +403,13 @@ export function applyConfigAndEnv(
 
   // 1. Apply .humblerc.json (and selected profile) values if not explicitly set on CLI
   for (const [key, value] of Object.entries(effectiveConfig)) {
-    if (key === "command" && typeof value === "string") {
-      if (!options._ || options._.length === 0) {
-        options._ = [value];
+    if (key === "command") {
+      if (typeof value === "string") {
+        if (!options._ || options._.length === 0) {
+          options._ = [value];
+        }
+      } else if (value !== undefined) {
+        optionError(`Invalid config value for "command": expected string`);
       }
       continue;
     }
@@ -433,7 +462,9 @@ export function applyConfigAndEnv(
           optionError(`Invalid boolean config value for "${key}"`);
         }
       } else if (schema?.type === "number") {
-        const num = typeof value === "number" ? value : Number(value);
+        const isNumericVal = typeof value === "number" ||
+          (typeof value === "string" && value.trim() !== "");
+        const num = isNumericVal ? Number(value) : NaN;
         if (!Number.isFinite(num)) {
           optionError(`Invalid numeric config value for "${key}": "${value}"`);
         }
@@ -463,8 +494,19 @@ export function applyConfigAndEnv(
       configuredKeys.add(optKey);
     } else if (schema.type === "boolean") {
       const lower = rawVal.toLowerCase();
-      options[optKey] = lower === "true" || lower === "1" || lower === "yes";
-      configuredKeys.add(optKey);
+      if (lower === "true" || lower === "1" || lower === "yes") {
+        options[optKey] = true;
+        configuredKeys.add(optKey);
+      } else if (lower === "false" || lower === "0" || lower === "no") {
+        options[optKey] = false;
+        configuredKeys.add(optKey);
+      } else if (!options.json) {
+        console.warn(
+          yellow(
+            `Warning: Ignoring invalid boolean env var ${envKey}="${rawVal}" (expected true/false/1/0/yes/no)`,
+          ),
+        );
+      }
     } else if (schema.type === "string[]") {
       // HTTP headers may legitimately contain commas (e.g. `Accept: text/html, application/json`);
       // split HUMBLE_WEBHOOK_HEADER on newlines instead of commas.
@@ -588,14 +630,33 @@ export async function checkOptions(options: Options): Promise<void> {
     passedFlags,
   );
 
-  if (options.extractClean) {
+  if (
+    options.extractClean &&
+    !isOptionExplicitlySet("extract", Deno.args, passedFlags)
+  ) {
     options.extract = true;
   }
-  if (options.forceUpdate) {
+  if (
+    options.forceUpdate &&
+    !isOptionExplicitlySet("update", Deno.args, passedFlags)
+  ) {
     options.update = true;
   }
 
   detectedCookieExpiry = undefined;
+  detectedCookieFilePath = undefined;
+  detectedBrowserCookieError = undefined;
+
+  const rawEarlyToken = (options._ ?? []).length === 0
+    ? COMMANDS.ebooks
+    : options._?.[0]?.toString().toLowerCase() ?? "";
+  const normEarlyToken = rawEarlyToken.replaceAll("-", "");
+  const earlyCommand = COMMAND_ALIASES[rawEarlyToken] ??
+    COMMAND_ALIASES[normEarlyToken] ??
+    normEarlyToken;
+  const earlySchema = COMMAND_SCHEMA[earlyCommand];
+  const needsAuthOrInspectsAuth = Boolean(options.checkAuth) ||
+    earlySchema?.authMode !== "never";
 
   // Validate --cookies-from-browser syntax early and import cookies if requested
   if (options.cookiesFromBrowser) {
@@ -614,16 +675,35 @@ export async function checkOptions(options: Options): Promise<void> {
       Deno.args,
       passedFlags,
     );
+    const envBrowserSet = Boolean(envObj.HUMBLE_COOKIES_FROM_BROWSER?.trim());
+    const envTokenSet = Boolean(envObj.HUMBLE_AUTH_TOKEN?.trim());
+    const preferBrowserOverConfig =
+      (explicitBrowserFlag && !explicitTokenFlag) ||
+      (envBrowserSet && !explicitTokenFlag && !envTokenSet);
+
     if (
       !options.showConfig &&
-      (!options.authToken || (explicitBrowserFlag && !explicitTokenFlag))
+      needsAuthOrInspectsAuth &&
+      (!options.authToken || preferBrowserOverConfig)
     ) {
-      const browserResult = await readCookiesFromBrowser(
-        options.cookiesFromBrowser,
-        envObj,
-      );
-      options.authToken = browserResult.cookieHeader;
-      detectedCookieExpiry = browserResult.expiry;
+      try {
+        const browserResult = await readCookiesFromBrowser(
+          options.cookiesFromBrowser,
+          envObj,
+        );
+        options.authToken = browserResult.cookieHeader;
+        detectedCookieExpiry = browserResult.expiry;
+      } catch (err) {
+        const errObj = err instanceof Error ? err : new Error(String(err));
+        detectedBrowserCookieError = errObj;
+        if (
+          !options.checkAuth &&
+          earlyCommand !== COMMANDS.doctor &&
+          earlySchema?.authMode !== "withoutCache"
+        ) {
+          throw errObj;
+        }
+      }
     }
   }
 
@@ -637,6 +717,7 @@ export async function checkOptions(options: Options): Promise<void> {
       if (await exists(candidatePath)) {
         const cookieContent = await Deno.readTextFile(candidatePath);
         detectedCookieExpiry = parseCookieExpiry(cookieContent);
+        detectedCookieFilePath = candidatePath;
         options.authToken = parseCookieInput(cookieContent);
       }
     } catch {
@@ -655,6 +736,7 @@ export async function checkOptions(options: Options): Promise<void> {
         try {
           const cookieContent = await Deno.readTextFile(candidate);
           detectedCookieExpiry = parseCookieExpiry(cookieContent);
+          detectedCookieFilePath = resolve(candidate);
           options.authToken = parseCookieInput(cookieContent);
           if (options.authToken) break;
         } catch {
@@ -689,6 +771,13 @@ export async function checkOptions(options: Options): Promise<void> {
       if (key === "help") continue;
       if (key === "authToken") {
         canonical[key] = options.authToken ? "[REDACTED]" : "";
+      } else if (key === "webhook" && typeof options.webhook === "string") {
+        try {
+          const u = new URL(options.webhook);
+          canonical[key] = `${u.protocol}//${u.host}/[REDACTED]`;
+        } catch {
+          canonical[key] = "[REDACTED]";
+        }
       } else if (
         key === "webhookHeader" && Array.isArray(options.webhookHeader)
       ) {
@@ -725,6 +814,7 @@ export async function checkOptions(options: Options): Promise<void> {
   if (
     options.downloadFolder &&
     !options.checkAuth &&
+    !options.profile &&
     hasSavedDiff &&
     !options.dryRun &&
     !cmdSchema?.readOnly
@@ -800,6 +890,14 @@ export function validateInitialOptions(options: Options): void {
   ) {
     optionError(MISSING_DOWNLOAD_FOLDER_ERROR);
   } else if (!canRunWithoutToken && !options.authToken) {
+    if (detectedBrowserCookieError) {
+      throw detectedBrowserCookieError;
+    }
+    if (detectedCookieExpiry?.hasExpiredAuthCookie) {
+      throw new AuthError(
+        "Humble Bundle session cookies in cookie.txt have expired. Please export fresh cookies.",
+      );
+    }
     optionError(MISSING_AUTH_TOKEN_ERROR);
   } else {
     options.command = commandArg;
@@ -903,6 +1001,12 @@ export function processOptions(
   }
   if (options.limit !== undefined) {
     validateNumericOption(options.limit, "--limit", 1, false, true);
+  }
+  if (options.port !== undefined) {
+    validateNumericOption(options.port, "--port", 1, false, true);
+    if (options.port > 65535) {
+      optionError(`Invalid --port value: "${options.port}" (expected 1-65535)`);
+    }
   }
   if (options.maxBytes !== undefined && options.maxBytes !== "") {
     const parsed = parseSize(options.maxBytes);
@@ -1042,10 +1146,8 @@ export function processOptions(
         `Invalid --watch interval: "${options.watch}" (minimum 1m, e.g. 30m, 6h, 1d)`,
       );
     }
-    if (
-      options.command === COMMANDS.completions ||
-      options.command === COMMANDS.doctor
-    ) {
+    const watchCmdSchema = COMMAND_SCHEMA[options.command ?? ""];
+    if (watchCmdSchema && watchCmdSchema.supportsWatch === false) {
       optionError(
         `--watch cannot be used with the "${options.command}" command`,
       );
@@ -1138,6 +1240,13 @@ export function processOptions(
       if (options[key] !== undefined) {
         optionsToSave[key] = options[key];
       }
+    } else if (
+      key === "platform" &&
+      isTroveCmd &&
+      Array.isArray(savedOptions.platform) &&
+      savedOptions.platform.length > 0
+    ) {
+      optionsToSave.platform = savedOptions.platform;
     }
   }
 }
@@ -1234,6 +1343,9 @@ function handleOptionDifferences(
       !options.yes &&
       !options.dryRun &&
       !options.json &&
+      !options.showConfig &&
+      !options.checkAuth &&
+      !COMMAND_SCHEMA[options.command ?? ""]?.readOnly &&
       Deno.stdin.isTerminal()
     ) {
       // Explicitly passed on CLI in interactive terminal, prompt to confirm override
@@ -1383,16 +1495,19 @@ export function generateShellCompletion(
     );
     for (const [key, rawDesc] of Object.entries(argDescriptions)) {
       const kebab = toKebabCase(key);
-      const desc = rawDesc.split(".")[0].replace(/'/g, "\\'");
+      const desc = rawDesc.replace(/\s+/g, " ").replace(/'/g, "\\'");
       const short = getShortAlias(key);
       const shortPart = short ? ` -s ${short}` : "";
       const valWords = valueCompletions[key];
+      const isValueFlag = OPTION_SCHEMA[key]?.type !== "boolean";
       const valPart = valWords
         ? ` -xa "${valWords}"`
         : key === "downloadFolder"
         ? ` -xa "(__fish_complete_directories)"`
         : key === "logFile" || key === "config" || key === "authToken"
         ? " -rF"
+        : isValueFlag
+        ? " -r"
         : "";
       lines.push(
         `complete -c ${programName}${shortPart} -l ${kebab}${valPart} -d '${desc}'`,
@@ -1413,16 +1528,22 @@ export function generateShellCompletion(
     const flagEntries: string[] = [];
     for (const [key, rawDesc] of Object.entries(argDescriptions)) {
       const kebab = toKebabCase(key);
-      const desc = rawDesc.split(".")[0].replace(/['[\]]/g, "");
+      const desc = rawDesc
+        .replace(/\s+/g, " ")
+        .replace(/['[\]]/g, "")
+        .replaceAll(":", "\\:");
       const short = getShortAlias(key);
       const valWords = valueCompletions[key];
       const repeatable = OPTION_SCHEMA[key]?.type === "string[]" ? "*" : "";
+      const isValueFlag = OPTION_SCHEMA[key]?.type !== "boolean";
       const action = valWords
         ? `:value:(${valWords})`
         : key === "downloadFolder"
         ? ":folder:_files -/"
         : key === "logFile" || key === "config" || key === "authToken"
         ? ":file:_files"
+        : isValueFlag
+        ? ":value:"
         : "";
       if (short) {
         const prefix = repeatable ? `'*'` : `'(-${short} --${kebab})'`;

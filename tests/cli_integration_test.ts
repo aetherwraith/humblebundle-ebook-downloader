@@ -1,5 +1,6 @@
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { join, resolve } from "@std/path";
+import { Bundle } from "../types/bundle.ts";
 
 const ENTRYPOINT = resolve("index.ts");
 
@@ -412,6 +413,128 @@ Deno.test("CLI integration - duplicates, checksums --export-sums, --cookies-from
     ]);
     assertEquals(badBrowser.code, 3);
     assertStringIncludes(badBrowser.stderr, "Unsupported browser");
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("CLI integration - doctor --fix, restore-trash, --publisher, and --sqlite FTS5 search", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const bundle: Bundle = {
+      gamekey: "11111111-1111-1111-1111-111111111111",
+      created: "2026-01-01T00:00:00Z",
+      product: {
+        machine_name: "sci_bundle",
+        human_name: "Science Bundle",
+        category: "bundle",
+        empty_tpkds: {},
+        post_purchase_text: "",
+      },
+      subproducts: [
+        {
+          machine_name: "quantum_book",
+          human_name: "Quantum Computing Essentials",
+          url: "",
+          payee: { human_name: "O'Reilly", machine_name: "oreilly" },
+          icon: "",
+          custom_download_page_box_css: "",
+          custom_download_page_box_html: "",
+          downloads: [
+            {
+              platform: "ebook",
+              machine_name: "quantum_dl",
+              download_struct: [
+                {
+                  name: "EPUB",
+                  file_size: 1000,
+                  url: { web: "https://dl.humble.com/quantum.epub" },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      tpkd_dict: { all_tpks: [] },
+    } as unknown as Bundle;
+
+    await Deno.writeTextFile(
+      join(dir, "bundles.json"),
+      JSON.stringify([bundle]),
+    );
+    await Deno.writeTextFile(join(dir, "stale.pdf.part"), "partial");
+
+    // 1. doctor --fix --json removes orphaned .part file
+    const docRes = await runCli([
+      "doctor",
+      "-d",
+      dir,
+      "--fix",
+      "--json",
+    ]);
+    assertEquals(docRes.code, 0, docRes.stderr);
+    const docJson = JSON.parse(docRes.stdout);
+    assert(docJson.fixesApplied.length >= 1);
+
+    // 2. search --sqlite --json builds library.db and returns FTS5 hits
+    const searchRes = await runCli([
+      "search",
+      "Quantum",
+      "-d",
+      dir,
+      "--sqlite",
+      "--json",
+    ]);
+    assertEquals(searchRes.code, 0, searchRes.stderr);
+    const searchJson = JSON.parse(searchRes.stdout);
+    assertEquals(searchJson.backend, "sqlite-fts5");
+    assertEquals(searchJson.count, 1);
+    assertEquals(searchJson.results[0].name, "Quantum Computing Essentials");
+
+    // 3. restore-trash restores a trashed file via CLI
+    await Deno.mkdir(join(dir, ".trash"), { recursive: true });
+    await Deno.writeTextFile(
+      join(dir, ".trash", "restored.epub"),
+      "book-bytes",
+    );
+    const restoreRes = await runCli([
+      "restore-trash",
+      "-d",
+      dir,
+      "--json",
+    ]);
+    assertEquals(restoreRes.code, 0, restoreRes.stderr);
+    const restoreJson = JSON.parse(restoreRes.stdout);
+    assertEquals(restoreJson.restored, 1);
+    assertEquals(
+      await Deno.readTextFile(join(dir, "restored.epub")),
+      "book-bytes",
+    );
+
+    // 4. --publisher filters stats output
+    const pubMiss = await runCli([
+      "stats",
+      "-d",
+      dir,
+      "--publisher",
+      "NoSuchPublisher",
+      "--json",
+    ]);
+    assertEquals(pubMiss.code, 0, pubMiss.stderr);
+    const pubMissJson = JSON.parse(pubMiss.stdout);
+    assertEquals(pubMissJson.matchedItems, 0);
+
+    const pubHit = await runCli([
+      "stats",
+      "-d",
+      dir,
+      "--publisher",
+      "O'Reilly",
+      "--json",
+    ]);
+    assertEquals(pubHit.code, 0, pubHit.stderr);
+    const pubHitJson = JSON.parse(pubHit.stdout);
+    assertEquals(pubHitJson.matchedItems, 1);
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
