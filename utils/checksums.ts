@@ -244,21 +244,19 @@ export async function checkSignatureMatch(
   // If this file previously completed a fresh download with an accepted API hash
   // mismatch (`acceptedApiMismatch !== false`) and the file on disk still matches
   // that cached entry's hash/size AND the API hash hasn't changed, skip re-downloading.
+  // Note: Do NOT compare `stat.size` against Humble's API `download.file_size`, since
+  // Humble frequently leaves both `sha1`/`md5` AND `file_size` stale when updating CDN assets.
   // Corrupt pre-existing local files (`acceptedApiMismatch === false`) are NEVER skipped.
   const expectedApiFingerprint = getExpectedApiHashFingerprint(download);
   const apiHashUnchanged = !previousEntry?.failedApiHash ||
     previousEntry.failedApiHash === expectedApiFingerprint;
-  const apiSizeUnchanged = !download.file_size ||
-    download.file_size <= 0 ||
-    download.file_size === stat.size;
   const isAcceptedMismatch = previousEntry?.acceptedApiMismatch !== false;
   let rehashedFromDisk: Checksums | undefined;
   if (
     previousEntry?.hashErrors &&
     previousEntry.hashErrors > 0 &&
     isAcceptedMismatch &&
-    apiHashUnchanged &&
-    apiSizeUnchanged
+    apiHashUnchanged
   ) {
     const fileMtime = stat.mtime?.getTime();
     // Zero-read fast path: if size and mtime match the previously verified download on disk

@@ -422,6 +422,122 @@ Deno.test("downloadItems - queue.clear() on Ctrl-C does not leak unhandled 'Queu
   }
 });
 
+Deno.test("doDownload - active download taking longer than stallTimeout succeeds without header timeout abort", async () => {
+  const dir = await Deno.makeTempDir();
+  const origFetch = globalThis.fetch;
+  const progress = new MultiBarWrapper({ quietTerminal: true });
+  try {
+    const filePath = join(dir, "big_comic.cbz");
+    const chunks = ["part1-", "part2-", "part3-", "part4-", "part5-", "part6"];
+    const fullBody = chunks.join("");
+
+    // Stream emits 6 chunks spaced 30ms apart (~180ms total) while stallTimeout is only 80ms (0.08s)
+    globalThis.fetch = () => {
+      const enc = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          for (const c of chunks) {
+            await new Promise((r) => setTimeout(r, 30));
+            controller.enqueue(enc.encode(c));
+          }
+          controller.close();
+        },
+      });
+      return Promise.resolve(
+        new Response(body, {
+          status: 200,
+          headers: { "Content-Length": String(fullBody.length) },
+        }),
+      );
+    };
+
+    const checksums: Record<string, Checksums> = {};
+    const totals = makeTotals();
+    await doDownload(
+      {
+        name: "Big Comic",
+        bundle: "Bundle",
+        gameKey: "gk",
+        machineName: "big_comic",
+        fileName: "big_comic.cbz",
+        downloadPath: dir,
+        filePath,
+        url: new URL("https://cdn.example.com/big_comic.cbz"),
+        structName: "CBZ",
+        file_size: fullBody.length,
+        date: new Date("2026-01-01T00:00:00Z"),
+      } as DownloadInfo,
+      progress,
+      checksums,
+      undefined,
+      { downloadFolder: dir, stallTimeout: 0.08 } as Options,
+      totals,
+    );
+
+    assertEquals(await Deno.readTextFile(filePath), fullBody);
+    assertEquals(totals.downloadedBytes, fullBody.length);
+  } finally {
+    progress.stop();
+    globalThis.fetch = origFetch;
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("doDownload - HTTP 206 resume succeeds even when Humble API file_size is stale", async () => {
+  const dir = await Deno.makeTempDir();
+  const origFetch = globalThis.fetch;
+  const progress = new MultiBarWrapper({ quietTerminal: true });
+  try {
+    const filePath = join(dir, "resumed.cbz");
+    const partPath = `${filePath}.part`;
+    await Deno.writeTextFile(partPath, "Hello ");
+    let seenRangeHeader: string | null = null;
+
+    globalThis.fetch = (_input, init) => {
+      const h = new Headers(init?.headers);
+      seenRangeHeader = h.get("Range");
+      return Promise.resolve(
+        new Response("World", {
+          status: 206,
+          headers: {
+            "Content-Range": "bytes 6-10/11",
+            "Content-Length": "5",
+          },
+        }),
+      );
+    };
+
+    const checksums: Record<string, Checksums> = {};
+    await doDownload(
+      {
+        name: "Resumed",
+        bundle: "Bundle",
+        gameKey: "gk",
+        machineName: "resumed",
+        fileName: "resumed.cbz",
+        downloadPath: dir,
+        filePath,
+        url: new URL("https://cdn.example.com/resumed.cbz"),
+        structName: "CBZ",
+        // Stale Humble API file_size (999999 instead of actual CDN 11 bytes)
+        file_size: 999999,
+        date: new Date("2026-01-01T00:00:00Z"),
+      } as DownloadInfo,
+      progress,
+      checksums,
+      undefined,
+      { downloadFolder: dir } as Options,
+    );
+
+    assertEquals(seenRangeHeader, "bytes=6-");
+    assertEquals(await Deno.readTextFile(filePath), "Hello World");
+  } finally {
+    progress.stop();
+    globalThis.fetch = origFetch;
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
 Deno.test("runShellHook - safely quotes template tokens and exports HB_* env vars", async () => {
   const dir = await Deno.makeTempDir();
   try {
