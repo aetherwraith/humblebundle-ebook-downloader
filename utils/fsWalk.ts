@@ -1,0 +1,191 @@
+import { WalkEntry } from "@std/fs/walk";
+import { resolve } from "@std/path";
+import { forgetEnsuredDir, LOCK_FILE_NAME, normalizeFsKey } from "./fsStore.ts";
+import { Options } from "../types/general.ts";
+
+const SKIP_FILE_EXT_RE = /\.(?:json|log|tmp|lock|ndjson)$/i;
+const SKIP_FILE_WITH_PART_EXT_RE = /\.(?:json|log|tmp|lock|ndjson|part)$/i;
+export const CHECKSUM_MANIFEST_FILES = new Set(["SHA1SUMS", "MD5SUMS"]);
+const INTERNAL_SQLITE_FILES = new Set([
+  "library.db",
+  "library.db-wal",
+  "library.db-shm",
+]);
+
+/**
+ * Async generator yielding all existing non-JSON, non-log, non-internal files in `downloadFolder`.
+ * Uses OS-aware case-sensitivity matching (`normalizeFsKey`) for `skipDirPaths`.
+ */
+export async function* walkExistingFiles(
+  options: Options,
+  includePartFiles = false,
+  skipDirPaths?: ReadonlySet<string>,
+): AsyncGenerator<WalkEntry> {
+  const extSkipRe = includePartFiles
+    ? SKIP_FILE_EXT_RE
+    : SKIP_FILE_WITH_PART_EXT_RE;
+  const rootDir = resolve(options.downloadFolder);
+
+  async function* walkDir(dir: string): AsyncGenerator<WalkEntry> {
+    let iter: AsyncIterator<Deno.DirEntry>;
+    try {
+      iter = Deno.readDir(dir)[Symbol.asyncIterator]();
+    } catch {
+      return;
+    }
+    while (true) {
+      let step: IteratorResult<Deno.DirEntry>;
+      try {
+        step = await iter.next();
+      } catch {
+        return;
+      }
+      if (step.done) break;
+      const entry = step.value;
+      if (entry.isSymlink) continue;
+      const fullPath = resolve(dir, entry.name);
+      if (entry.isDirectory) {
+        if (entry.name.toLowerCase() === ".trash") continue;
+        if (skipDirPaths && skipDirPaths.has(normalizeFsKey(fullPath))) {
+          continue;
+        }
+        yield* walkDir(fullPath);
+      } else if (entry.isFile) {
+        const lowerName = entry.name.toLowerCase();
+        if (
+          entry.name === LOCK_FILE_NAME ||
+          extSkipRe.test(entry.name) ||
+          (dir === rootDir &&
+            (CHECKSUM_MANIFEST_FILES.has(entry.name.toUpperCase()) ||
+              INTERNAL_SQLITE_FILES.has(lowerName)))
+        ) {
+          continue;
+        }
+        yield {
+          path: fullPath,
+          name: entry.name,
+          isFile: true,
+          isDirectory: false,
+          isSymlink: false,
+        };
+      }
+    }
+  }
+
+  yield* walkDir(rootDir);
+}
+
+/**
+ * Stats a list of file paths in bounded concurrent batches (avoids sequential
+ * `Deno.stat` bottlenecks on NAS / SMB / FUSE mounts).
+ */
+export async function statFilesBatched(
+  paths: string[],
+  batchSize = 32,
+): Promise<Map<string, Deno.FileInfo>> {
+  const results = new Map<string, Deno.FileInfo>();
+  for (let i = 0; i < paths.length; i += batchSize) {
+    const batch = paths.slice(i, i + batchSize);
+    await Promise.all(
+      batch.map(async (p) => {
+        try {
+          const st = await Deno.stat(p);
+          results.set(p, st);
+        } catch {
+          // File disappeared or unreadable
+        }
+      }),
+    );
+  }
+  return results;
+}
+
+/**
+ * Recursively removes empty subfolders within a directory, traversing sibling
+ * subdirectories concurrently.
+ */
+export async function deleteEmptyFolders(
+  folder: string,
+  isRoot = true,
+): Promise<void> {
+  try {
+    const subDirs: string[] = [];
+    let hasNonRemovableEntries = false;
+    for await (const entry of Deno.readDir(folder)) {
+      if (entry.isDirectory && entry.name.toLowerCase() !== ".trash") {
+        subDirs.push(resolve(folder, entry.name));
+      } else {
+        hasNonRemovableEntries = true;
+      }
+    }
+    if (subDirs.length > 0) {
+      const CONCURRENCY = 16;
+      for (let i = 0; i < subDirs.length; i += CONCURRENCY) {
+        await Promise.all(
+          subDirs.slice(i, i + CONCURRENCY).map((d) =>
+            deleteEmptyFolders(d, false)
+          ),
+        );
+      }
+    }
+
+    if (!isRoot && !hasNonRemovableEntries) {
+      await Deno.remove(folder);
+      forgetEnsuredDir(folder);
+    }
+  } catch {
+    // Suppress expected errors when directory is not empty
+  }
+}
+
+/**
+ * Returns available free disk space (in bytes) on the filesystem containing `targetDir`,
+ * or `undefined` if it cannot be determined. Handles mount names with spaces on POSIX/macOS.
+ */
+export async function getAvailableDiskSpaceBytes(
+  targetDir: string,
+): Promise<number | undefined> {
+  const resolved = resolve(targetDir);
+  try {
+    if (Deno.build.os === "windows") {
+      const driveMatch = resolved.match(/^([A-Za-z]):/);
+      if (!driveMatch) return undefined;
+      const driveLetter = driveMatch[1].toUpperCase();
+      const { success, stdout } = await new Deno.Command("powershell", {
+        args: [
+          "-NoProfile",
+          "-Command",
+          `(Get-PSDrive -Name '${driveLetter}').Free`,
+        ],
+        stdin: "null",
+        stdout: "piped",
+        stderr: "null",
+      }).output();
+      if (!success) return undefined;
+      const num = Number(new TextDecoder().decode(stdout).trim());
+      return Number.isFinite(num) && num >= 0 ? num : undefined;
+    }
+
+    const { success, stdout } = await new Deno.Command("df", {
+      args: ["-Pk", resolved],
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!success) return undefined;
+    const lines = new TextDecoder().decode(stdout).trim().split(/\r?\n/);
+    if (lines.length < 2) return undefined;
+    const dataLine = lines[lines.length - 1].trim();
+    const cols = dataLine.split(/\s+/);
+    // Anchor from the `%` capacity column so filesystem names containing spaces don't shift indices:
+    // `<fs...> <1024-blocks> <Used> <Available> <Capacity%> <Mounted on...>`
+    const pctIdx = cols.findIndex((c) => /^\d+%$/.test(c));
+    const availCol = pctIdx >= 1 ? cols[pctIdx - 1] : cols[3];
+    const availKb = Number(availCol);
+    return Number.isFinite(availKb) && availKb >= 0
+      ? availKb * 1024
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}

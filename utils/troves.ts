@@ -2,6 +2,7 @@ import { yellow } from "@std/fmt/colors";
 import { resolve } from "@std/path";
 import { MultiBarWrapper } from "./progressWrapper.ts";
 import {
+  compileBundleRules,
   compileItemFilters,
   extractLastPathSegment,
   formatHumanFilename,
@@ -10,7 +11,11 @@ import {
   sortDownloads,
   stripFileExtension,
 } from "./generic.ts";
-import { resolveUrlExtension } from "./orders.ts";
+import {
+  extractRuleOverrides,
+  resolveUrlExtension,
+  toSafePlaceholderUrl,
+} from "./orders.ts";
 
 import { DownloadInfo, Options, Totals } from "../types/general.ts";
 import { Trove } from "../types/trove.ts";
@@ -46,24 +51,37 @@ export function filterTroves(
 
   const platforms = [...new Set(options.platform ?? [])];
   const filters = compileItemFilters(options);
+  const resolveRule = compileBundleRules(options.rules);
   const resolvedDownloadFolder = resolve(options.downloadFolder);
 
   for (const trove of troves) {
+    const subProductId = trove.subProductId ??
+      trove.machine_name.replace(TROVE_SUFFIX_RE, "");
+    const publisher = trove.publishers?.[0]?.["publisher-name"] ??
+      trove.developers?.[0]?.["developer-name"];
+
     if (
-      !filters.matchesBundleKey(trove.machine_name) ||
-      !filters.matchesText(trove["human-name"], trove.machine_name)
+      (!filters.matchesBundleKey(trove.machine_name) &&
+        !filters.matchesBundleKey(subProductId)) ||
+      !filters.matchesText(trove["human-name"], trove.machine_name) ||
+      !filters.matchesPublisher(publisher)
     ) {
       continue;
     }
 
-    const publisher = trove.publishers?.[0]?.["publisher-name"] ??
-      trove.developers?.[0]?.["developer-name"];
+    const rule = resolveRule(
+      trove["human-name"],
+      publisher,
+      trove.machine_name,
+    );
+    const effectiveOutputTemplate = rule?.outputTemplate !== undefined
+      ? rule.outputTemplate
+      : options.outputTemplate;
+    const ruleOverrides = extractRuleOverrides(rule);
     const sanitizedTroveName =
-      options.outputTemplate || options.productFolders === false
+      effectiveOutputTemplate || options.productFolders === false
         ? ""
         : sanitizeFilename(trove["human-name"]);
-    const subProductId = trove.subProductId ??
-      trove.machine_name.replace(TROVE_SUFFIX_RE, "");
 
     const downloadEntries = Object.entries(trove.downloads ?? {}).filter(
       ([, d]) => Boolean(d?.url?.web),
@@ -109,10 +127,7 @@ export function filterTroves(
         const rawTargetUrl = useTorrent
           ? download.url.bittorrent!
           : download.url.web;
-        const placeholderUrl = new URL(
-          rawTargetUrl,
-          "https://www.humblebundle.com/",
-        );
+        const placeholderUrl = toSafePlaceholderUrl(rawTargetUrl);
         let rawBaseName = extractLastPathSegment(rawTargetUrl);
         if (useTorrent && !rawBaseName.toLowerCase().endsWith(".torrent")) {
           rawBaseName = `${rawBaseName}.torrent`;
@@ -145,11 +160,11 @@ export function filterTroves(
         let fileName: string;
         let downloadPath: string;
         let filePath: string;
-        if (options.outputTemplate) {
+        if (effectiveOutputTemplate) {
           const isoDate = itemDate.toISOString().split("T")[0];
           const resolved = resolveOutputTemplate(
             resolvedDownloadFolder,
-            options.outputTemplate,
+            effectiveOutputTemplate,
             {
               bundle: trove["human-name"],
               publisher,
@@ -213,6 +228,7 @@ export function filterTroves(
           structName: download.name ?? fileName,
           date: itemDate,
           file_size: download.file_size,
+          ...(ruleOverrides ? { ruleOverrides } : {}),
         });
       }
     }

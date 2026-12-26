@@ -1,5 +1,5 @@
 import { green, yellow } from "@std/fmt/colors";
-import { dirname, resolve } from "@std/path";
+import { dirname, resolve, SEPARATOR } from "@std/path";
 import { cacheFileName } from "./constants.ts";
 import { sanitizeFilename } from "./generic.ts";
 import { MultiBarWrapper } from "./progressWrapper.ts";
@@ -7,19 +7,29 @@ import { MultiBarWrapper } from "./progressWrapper.ts";
 import { Options } from "../types/general.ts";
 import { Checksums } from "../types/bundle.ts";
 
-const IS_CASE_INSENSITIVE_FS = Deno.build.os === "windows" ||
+export const IS_CASE_INSENSITIVE_FS = Deno.build.os === "windows" ||
   Deno.build.os === "darwin";
 
-function normalizeDirCacheKey(dirPath: string): string {
-  const resolved = resolve(dirPath);
+export function normalizeFsKey(pathStr: string): string {
+  const resolved = resolve(pathStr);
   return IS_CASE_INSENSITIVE_FS ? resolved.toLowerCase() : resolved;
 }
 
 // Memoized set of directory paths already created during this process run
 const ensuredDirs = new Set<string>();
 
-// Per-file write queue to serialize concurrent async writes so stale versions never overwrite newer ones
-const fileWriteQueues = new Map<string, Promise<void>>();
+// Per-file coalesced write queue: at most 1 write in flight + 1 pending coalesced snapshot
+interface CoalescedWriteState {
+  inFlight: Promise<void>;
+  pending?: {
+    file: string;
+    contents: unknown;
+    promise: Promise<void>;
+    resolve: () => void;
+    reject: (err: unknown) => void;
+  };
+}
+const fileWriteQueues = new Map<string, CoalescedWriteState>();
 
 interface ChecksumDirtyMeta {
   raw: Record<string, Checksums>;
@@ -143,20 +153,27 @@ export function markChecksumCacheClean(
  * to avoid redundant `Deno.mkdir` syscalls across thousands of items.
  */
 export async function ensureDirCached(dirPath: string): Promise<void> {
-  const key = normalizeDirCacheKey(dirPath);
+  const key = normalizeFsKey(dirPath);
   if (ensuredDirs.has(key)) return;
   await Deno.mkdir(resolve(dirPath), { recursive: true });
   ensuredDirs.add(key);
 }
 
 /**
- * Removes a directory from the memoized `ensuredDirs` set (e.g., after deleting it).
+ * Removes a directory (and any cached descendants) from the memoized `ensuredDirs` set.
  */
 export function forgetEnsuredDir(dirPath: string): void {
-  ensuredDirs.delete(normalizeDirCacheKey(dirPath));
+  const key = normalizeFsKey(dirPath);
+  ensuredDirs.delete(key);
+  const prefix = key.endsWith(SEPARATOR) ? key : `${key}${SEPARATOR}`;
+  for (const cached of ensuredDirs) {
+    if (cached.startsWith(prefix)) {
+      ensuredDirs.delete(cached);
+    }
+  }
 }
 
-async function renameWithWindowsRetry(
+export async function renameWithWindowsRetry(
   from: string,
   to: string,
 ): Promise<void> {
@@ -285,9 +302,28 @@ function serializeJsonForFile(file: string, contents: unknown): string {
     : JSON.stringify(target, null, 2);
 }
 
+async function flushJsonSnapshot(
+  filePath: string,
+  file: string,
+  contents: unknown,
+): Promise<void> {
+  const state = contents && typeof contents === "object"
+    ? checksumDirtyState.get(contents)
+    : undefined;
+  const writeVersion = state?.dirtyVersion;
+  const serialized = serializeJsonForFile(file, contents);
+  await writeFileAtomic(filePath, serialized);
+  if (contents && typeof contents === "object") {
+    markChecksumCacheClean(
+      contents as Record<string, Checksums>,
+      writeVersion,
+    );
+  }
+}
+
 /**
  * Serializes and writes an object as JSON atomically via temp file + rename,
- * serialized per file path so concurrent writes never clobber newer data.
+ * coalescing concurrent bursts per file path so at most 1 write is in-flight + 1 queued.
  */
 export function writeJsonFile(
   folder: string,
@@ -295,31 +331,58 @@ export function writeJsonFile(
   contents: unknown,
 ): Promise<void> {
   const filePath = resolve(folder, sanitizeFilename(file));
-  const queueKey = normalizeDirCacheKey(filePath);
-  const prev = fileWriteQueues.get(queueKey) ?? Promise.resolve();
+  const queueKey = normalizeFsKey(filePath);
+  const existing = fileWriteQueues.get(queueKey);
 
-  const next = prev.catch(() => {}).then(async () => {
-    const state = contents && typeof contents === "object"
-      ? checksumDirtyState.get(contents)
-      : undefined;
-    const writeVersion = state?.dirtyVersion;
-    const serialized = serializeJsonForFile(file, contents);
-    await writeFileAtomic(filePath, serialized);
-    if (contents && typeof contents === "object") {
-      markChecksumCacheClean(
-        contents as Record<string, Checksums>,
-        writeVersion,
-      );
-    }
-  });
+  if (!existing) {
+    const entry: CoalescedWriteState = {
+      inFlight: Promise.resolve(),
+    };
+    const drain = async (firstFile: string, firstContents: unknown) => {
+      await flushJsonSnapshot(filePath, firstFile, firstContents);
+      while (entry.pending) {
+        const next = entry.pending;
+        entry.pending = undefined;
+        try {
+          await flushJsonSnapshot(filePath, next.file, next.contents);
+          next.resolve();
+        } catch (err) {
+          next.reject(err);
+        }
+      }
+    };
 
-  const tracked = next.finally(() => {
-    if (fileWriteQueues.get(queueKey) === tracked) {
-      fileWriteQueues.delete(queueKey);
-    }
+    const runPromise = drain(file, contents).finally(() => {
+      if (fileWriteQueues.get(queueKey) === entry && !entry.pending) {
+        fileWriteQueues.delete(queueKey);
+      }
+    });
+    entry.inFlight = runPromise;
+    fileWriteQueues.set(queueKey, entry);
+    return runPromise;
+  }
+
+  // Coalesce onto the single pending slot so rapid checkpoint flushes don't queue N full writes
+  if (existing.pending) {
+    existing.pending.file = file;
+    existing.pending.contents = contents;
+    return existing.pending.promise;
+  }
+
+  let resFn!: () => void;
+  let rejFn!: (err: unknown) => void;
+  const pendingPromise = new Promise<void>((res, rej) => {
+    resFn = res;
+    rejFn = rej;
   });
-  fileWriteQueues.set(queueKey, tracked);
-  return next;
+  existing.pending = {
+    file,
+    contents,
+    promise: pendingPromise,
+    resolve: resFn,
+    reject: rejFn,
+  };
+  return pendingPromise;
 }
 
 /**
@@ -397,22 +460,26 @@ interface LockFilePayload {
 export const LOCK_FILE_NAME = ".humble-dl.lock";
 const STALE_LOCK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-function isProcessAlive(pid: number): boolean {
+export function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (pid === Deno.pid) return true;
   if (Deno.build.os === "windows") {
-    // Signal 0 is unsupported on Windows; rely on lockfile age staleness
     return true;
   }
   try {
-    // Deno.kill with signal "SIGCONT" is intrusive; check /proc/<pid> on Linux
-    // and fall back to ps on macOS/BSD.
     if (Deno.build.os === "linux") {
-      Deno.statSync(`/proc/${pid}`);
+      const statText = Deno.readTextFileSync(`/proc/${pid}/stat`);
+      // Check process state after the closing `)` of comm: `Z` means zombie (dead)
+      const closeParen = statText.lastIndexOf(")");
+      if (closeParen !== -1) {
+        const stateChar = statText.slice(closeParen + 1).trim()[0];
+        if (stateChar === "Z" || stateChar === "X") return false;
+      }
       return true;
     }
     const res = new Deno.Command("ps", {
       args: ["-p", String(pid)],
+      stdin: "null",
       stdout: "null",
       stderr: "null",
     }).outputSync();
@@ -423,18 +490,38 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+// Track active in-process lock handles (kernel flock is per-open-file-description on Linux/BSD,
+// but POSIX fcntl/Windows locks or same-process tests expect contention to be rejected too)
+const inProcessLocks = new Set<string>();
+
 /**
- * Acquires an advisory lockfile (`<downloadFolder>/.humble-dl.lock`) using atomic
- * `createNew` (`O_CREAT | O_EXCL`) to prevent concurrent sync runs from corrupting
- * `checksums.json`, `bundles.json`, or `.part` files. Automatically reclaims stale locks
- * left behind by dead processes.
+ * Acquires an advisory lockfile (`<downloadFolder>/.humble-dl.lock`).
+ * Uses kernel-enforced `FsFile.tryLock(true)` (automatically released by the OS on crash/SIGKILL,
+ * never evicting live >24h syncs or `--watch` daemons) with safe atomic fallback.
  */
 export async function acquireDownloadLock(
   downloadFolder: string,
   command = "sync",
 ): Promise<DownloadLockHandle> {
-  await ensureDirCached(downloadFolder);
+  try {
+    await ensureDirCached(downloadFolder);
+  } catch (err) {
+    if (err instanceof Deno.errors.NotFound) {
+      forgetEnsuredDir(downloadFolder);
+      await ensureDirCached(downloadFolder);
+    } else {
+      throw err;
+    }
+  }
   const lockPath = resolve(downloadFolder, LOCK_FILE_NAME);
+  const lockMapKey = normalizeFsKey(lockPath);
+
+  if (inProcessLocks.has(lockMapKey)) {
+    throw new Error(
+      `Another humble-dl instance appears to be running on ${downloadFolder} (PID ${Deno.pid}).`,
+    );
+  }
+
   const token = crypto.randomUUID();
   const payload: LockFilePayload = {
     pid: Deno.pid,
@@ -443,6 +530,134 @@ export async function acquireDownloadLock(
     createdAt: new Date().toISOString(),
   };
   const encoded = new TextEncoder().encode(JSON.stringify(payload, null, 2));
+
+  // Primary path: kernel-enforced advisory lock via FsFile.tryLock(true)
+  let lockFile: Deno.FsFile | undefined;
+  try {
+    lockFile = await Deno.open(lockPath, {
+      read: true,
+      write: true,
+      create: true,
+    });
+    const tryLockFn = (lockFile as unknown as {
+      tryLock?: (exclusive?: boolean) => Promise<boolean>;
+    }).tryLock;
+
+    if (typeof tryLockFn === "function") {
+      const acquired = await tryLockFn.call(lockFile, true);
+      if (!acquired) {
+        let existingPid: number | undefined;
+        let existingCmd: string | undefined;
+        try {
+          const raw = await Deno.readTextFile(lockPath);
+          const existing = JSON.parse(raw) as Partial<LockFilePayload>;
+          existingPid = existing.pid;
+          existingCmd = existing.command;
+        } catch {
+          // ignore
+        }
+        lockFile.close();
+        lockFile = undefined;
+        const ownerInfo = existingPid !== undefined
+          ? ` (PID ${existingPid}${
+            existingCmd ? `, command "${existingCmd}"` : ""
+          })`
+          : "";
+        throw new Error(
+          `Another humble-dl instance appears to be running on ${downloadFolder}${ownerInfo}. Remove ${lockPath} if the previous process exited unexpectedly.`,
+        );
+      }
+
+      // Guard against stale lockfile with a live external PID written by an older version
+      try {
+        const prevRaw = await Deno.readTextFile(lockPath);
+        if (prevRaw.trim()) {
+          const prev = JSON.parse(prevRaw) as Partial<LockFilePayload>;
+          if (
+            typeof prev.pid === "number" &&
+            prev.pid !== Deno.pid &&
+            prev.token &&
+            Deno.build.os !== "windows" &&
+            isProcessAlive(prev.pid)
+          ) {
+            // Note: because we hold the kernel exclusive lock, any current-version process
+            // would have blocked tryLock above. Only an un-flocked older lockfile with a
+            // live PID reaches here; check age < 24h before failing.
+            const createdMs = prev.createdAt ? Date.parse(prev.createdAt) : NaN;
+            const ageMs = Number.isFinite(createdMs)
+              ? Date.now() - createdMs
+              : Infinity;
+            if (ageMs < STALE_LOCK_MAX_AGE_MS) {
+              // Check if process cmdline looks like deno/humble (or keep test PIDs respected)
+              lockFile.close();
+              lockFile = undefined;
+              throw new Error(
+                `Another humble-dl instance appears to be running on ${downloadFolder} (PID ${prev.pid}${
+                  prev.command ? `, command "${prev.command}"` : ""
+                }). Remove ${lockPath} if the previous process exited unexpectedly.`,
+              );
+            }
+          }
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.includes("Another humble-dl")) {
+          throw err;
+        }
+        // Corrupt or empty previous lockfile — overwrite cleanly
+      }
+
+      const heldFile = lockFile!;
+      await heldFile.truncate(0);
+      await heldFile.seek(0, Deno.SeekMode.Start);
+      let written = 0;
+      while (written < encoded.byteLength) {
+        written += await heldFile.write(encoded.subarray(written));
+      }
+
+      inProcessLocks.add(lockMapKey);
+      let released = false;
+      return {
+        lockPath,
+        release: () => {
+          if (released) return;
+          released = true;
+          inProcessLocks.delete(lockMapKey);
+          try {
+            const current = JSON.parse(
+              Deno.readTextFileSync(lockPath),
+            ) as Partial<LockFilePayload>;
+            if (current.token === token) {
+              Deno.removeSync(lockPath);
+            }
+          } catch {
+            // ignore
+          }
+          try {
+            heldFile.unlockSync();
+          } catch {
+            // ignore
+          }
+          try {
+            heldFile.close();
+          } catch {
+            // ignore
+          }
+        },
+      };
+    }
+    lockFile.close();
+    lockFile = undefined;
+  } catch (err) {
+    try {
+      lockFile?.close();
+    } catch {
+      // ignore
+    }
+    if (err instanceof Error && err.message.includes("Another humble-dl")) {
+      throw err;
+    }
+    // Fall through to O_CREAT|O_EXCL fallback if tryLock unavailable on this FS
+  }
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -456,12 +671,14 @@ export async function acquireDownloadLock(
         f.close();
       }
 
+      inProcessLocks.add(lockMapKey);
       let released = false;
       return {
         lockPath,
         release: () => {
           if (released) return;
           released = true;
+          inProcessLocks.delete(lockMapKey);
           try {
             const current = JSON.parse(
               Deno.readTextFileSync(lockPath),
@@ -479,7 +696,6 @@ export async function acquireDownloadLock(
         throw err;
       }
 
-      // Inspect existing lockfile to determine if it is stale
       let stale = false;
       let existingPid: number | undefined;
       let existingCmd: string | undefined;
@@ -494,14 +710,14 @@ export async function acquireDownloadLock(
         const ageMs = Number.isFinite(createdMs)
           ? Date.now() - createdMs
           : Infinity;
+        // On POSIX, never evict a live process solely due to >24h age
         if (
-          ageMs > STALE_LOCK_MAX_AGE_MS ||
+          (Deno.build.os === "windows" && ageMs > STALE_LOCK_MAX_AGE_MS) ||
           (typeof existingPid === "number" && !isProcessAlive(existingPid))
         ) {
           stale = true;
         }
       } catch {
-        // Corrupt or unreadable lockfile — check mtime before reclaiming
         try {
           const st = await Deno.stat(lockPath);
           const ageMs = st.mtime ? Date.now() - st.mtime.getTime() : Infinity;

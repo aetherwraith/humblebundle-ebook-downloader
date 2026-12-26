@@ -20,20 +20,32 @@ Vault (Trove) items from your Humble Bundle account.
     `1080p`, `4k`, etc.) across video courses and stand-up comedy specials while
     preserving subtitle/supplement archives and multi-part downloads.
 - **Incremental & Migration-Safe Caching**: Caches bundle metadata
-  (`bundles.json`), preserves unmigrated legacy bundles (`bundles.legacy.json`)
-  and retired Vault items (`troves.archive.json`), and caches file hashes
+  (`bundles.json`) with smart delta sync (`--update` refreshes updated bundles
+  and `--update -k <key>` targets specific bundles), crash-safe NDJSON
+  checkpointing, optional SQLite WAL + FTS5 catalog mirror (`--sqlite` →
+  `library.db`), preserved unmigrated legacy bundles (`bundles.legacy.json`) and
+  retired Vault items (`troves.archive.json`), and cached file hashes
   (`checksums.json`).
-- **Automatic Resume & Signed URL Refresh**: Mints fresh signed CDN URLs via
-  Humble's Next.js Server Actions and resumes interrupted `.part` downloads
-  seamlessly.
+- **Validated Resume, Integrity & Signed URL Refresh**: Mints fresh signed CDN
+  URLs via Humble's Next.js Server Actions, validates resumable `.part`
+  downloads with `If-Range` (`ETag`/`Last-Modified`) sidecars, and verifies
+  ZIP/EPUB/CBZ archives with pure-Deno IEEE CRC-32 & ZIP64 support
+  (`verify --deep`).
 - **Flexible Naming, Per-Bundle Rules & Media Server Sidecars**: Organize by
-  Bundle/Product folders, custom `--output-template`, or `--human-file-names`,
-  apply per-bundle `rules` in `.humblerc.json`, and generate `.opf`, `.nfo`,
-  `ComicInfo.xml`, cover art, `.m3u8` playlists, and archive extraction.
-- **Watch Mode, Browser Cookie Import & Offline Checksums**: Run continuously
-  with `--watch <interval>`, pull session cookies directly from local browser
-  profiles via `--cookies-from-browser`, find/hardlink duplicates with
-  `duplicates --dedup-disk`, and export `SHA1SUMS`/`MD5SUMS` manifests.
+  Bundle/Product folders, custom `--output-template` (including `{author}`,
+  `{series}`, `{isbn}`), or `--human-file-names`, apply per-bundle `rules` in
+  `.humblerc.json`, generate rich `.opf` (co-authors, ISBN, description, real
+  pub date), `.nfo` (`album.nfo` + `<track>.nfo` with MP3 ID3v2 / FLAC Vorbis
+  tags), external or in-CBZ embedded `ComicInfo.xml` (`--embed-comic-info`),
+  Komga/Kavita `series.json` (`--series-json`), cover art, `.m3u8` playlists,
+  and archive extraction.
+- **Built-in OPDS 1.2 Server, Watch Mode, Browser Cookie Import & Recovery**:
+  Serve your local library over HTTP/OPDS 1.2 (`serve`), run continuously with
+  `--watch <interval>` (with `cookie.txt` hot-reload and webhook auth alerts),
+  pull session cookies from local browsers (including Linux GNOME Keyring `v11`
+  and macOS Keychain), find/hardlink duplicates (`duplicates --dedup-disk`),
+  export `SHA1SUMS`/`MD5SUMS` manifests, self-heal with `doctor --fix`, and roll
+  back trashed files with `restore-trash`.
 - **Humble Vault (Trove) Support**: Download DRM-free games and items from the
   Humble Choice Vault catalog.
 
@@ -69,32 +81,34 @@ deno run -A index.ts [command] [options]
 
 ### Commands
 
-| Command               | Description                                                                                             |
-| :-------------------- | :------------------------------------------------------------------------------------------------------ |
-| `ebooks`              | Download ebooks and comics with format prioritization (Default)                                         |
-| `audio`               | Download soundtracks, audiobooks, and comedy albums with audio format prioritization                    |
-| `videos` (or `video`) | Download videos, courses, and comedy specials with video quality prioritization                         |
-| `all`                 | Download all items matching selected platforms                                                          |
-| `trove`               | Download Humble Vault (Trove) catalog items                                                             |
-| `verify`              | Re-hash all matching local files from disk to verify integrity against Humble Bundle hashes             |
-| `repair`              | Verify all matching local files from disk and automatically re-download missing or corrupted files      |
-| `stats` / `list`      | Display library breakdown, format statistics, top publishers, and local download status                 |
-| `bundles`             | List all purchased bundles with purchase date, key/UUID, matched items, completion status, and size     |
-| `details [key]`       | Inspect a bundle's numbered items, formats, sizes, download status, and unredeemed keys                 |
-| `search <query>`      | Search across all purchased bundles, downloadable items, and unredeemed game keys                       |
-| `choices [month]`     | List Humble Choice titles for the current month or a specified month slug                               |
-| `unclaimed`           | List unclaimed Humble Choice picks, unredeemed third-party keys, and external-link-only items           |
-| `export`              | Export searchable `catalog.json`, `catalog.csv`, optional OPDS 1.2 feed (`--opds`), and checksums       |
-| `duplicates`          | Find identical files across bundles and optionally replace duplicates with hardlinks (`--dedup-disk`)   |
-| `doctor`              | Run local health checks on config, cookies, folder permissions, caches, lockfile, and free space        |
-| `checksums`           | Calculate and cache checksums of all existing files in the download folder (`--prune`, `--export-sums`) |
-| `cleanup`             | Organize files and delete items that are no longer part of your bundles                                 |
-| `cleanupaudio`        | Clean up audio downloads specifically                                                                   |
-| `cleanupebooks`       | Clean up ebook downloads specifically                                                                   |
-| `cleanuptrove`        | Clean up Trove downloads                                                                                |
-| `cleanupvideos`       | Clean up video downloads specifically                                                                   |
-| `cleanuptrash`        | Purge `.trash/` backup files older than `--trash-max-age` days                                          |
-| `completions [shell]` | Print shell tab-completion script (`bash`, `zsh`, or `fish`)                                            |
+| Command                          | Description                                                                                             |
+| :------------------------------- | :------------------------------------------------------------------------------------------------------ |
+| `ebooks`                         | Download ebooks and comics with format prioritization (Default)                                         |
+| `audio`                          | Download soundtracks, audiobooks, and comedy albums with audio format prioritization                    |
+| `videos` (or `video`)            | Download videos, courses, and comedy specials with video quality prioritization                         |
+| `all`                            | Download all items matching selected platforms                                                          |
+| `trove`                          | Download Humble Vault (Trove) catalog items                                                             |
+| `verify`                         | Re-hash all matching local files from disk to verify integrity against Humble Bundle hashes             |
+| `repair`                         | Verify all matching local files from disk and automatically re-download missing or corrupted files      |
+| `stats` / `list`                 | Display library breakdown, format statistics, top publishers, and local download status                 |
+| `bundles`                        | List all purchased bundles with purchase date, key/UUID, matched items, completion status, and size     |
+| `details [key]`                  | Inspect a bundle's numbered items, formats, sizes, download status, and unredeemed keys                 |
+| `search <query>`                 | Search across all purchased bundles, downloadable items, and unredeemed game keys                       |
+| `choices [month]`                | List Humble Choice titles for the current month or a specified month slug                               |
+| `unclaimed`                      | List unclaimed Humble Choice picks, unredeemed third-party keys, and external-link-only items           |
+| `export`                         | Export searchable `catalog.json`, `catalog.csv`, offline-ready OPDS 1.2 feed (`--opds`), and checksums  |
+| `serve` (`opds`)                 | Serve local downloaded library over HTTP with a browsable web index, OPDS 1.2 feed, and HTTP Range      |
+| `duplicates`                     | Find identical files across bundles and optionally replace duplicates with hardlinks (`--dedup-disk`)   |
+| `doctor`                         | Run local health checks on config, cookies, caches, lockfile, and free space (supports `--fix`)         |
+| `checksums`                      | Calculate and cache checksums of all existing files in the download folder (`--prune`, `--export-sums`) |
+| `cleanup`                        | Organize files and delete items that are no longer part of your bundles                                 |
+| `cleanupaudio`                   | Clean up audio downloads specifically                                                                   |
+| `cleanupebooks`                  | Clean up ebook downloads specifically                                                                   |
+| `cleanuptrove`                   | Clean up Trove downloads                                                                                |
+| `cleanupvideos`                  | Clean up video downloads specifically                                                                   |
+| `cleanuptrash`                   | Purge `.trash/` backup files older than `--trash-max-age` days                                          |
+| `restoretrash` (`restore-trash`) | Restore files from `<downloadFolder>/.trash/` using `.trash/manifest.json` (supports `-s`, `-n`)        |
+| `completions [shell]`            | Print shell tab-completion script (`bash`, `zsh`, or `fish`)                                            |
 
 ### Options
 
@@ -111,6 +125,7 @@ deno run -A index.ts [command] [options]
 | `--video-quality <quality>`                  | `-q`  | Video quality priority (`best`, `worst`, `4k`/`2160p`, `1440p`, `1080p`, `720p`, `480p`, `360p`, `hd`, `sd`). Repeatable (e.g. `-q 1080p -q best`).                                                                   | `best`                                                 |
 | `--filter <pattern>`                         | `-s`  | Case-insensitive substring or regex to filter bundle or item names                                                                                                                                                    | —                                                      |
 | `--exclude <pattern>`                        | `-x`  | Case-insensitive substring or regex to exclude bundle or item names                                                                                                                                                   | —                                                      |
+| `--publisher <pattern>`                      | —     | Case-insensitive substring or regex to filter items by publisher/author (e.g. `--publisher "O'Reilly"`)                                                                                                               | —                                                      |
 | `--since <date>`                             | —     | Only include bundles/items created or updated on or after `<date>` (e.g. `2025-01-01`)                                                                                                                                | —                                                      |
 | `--before <date>`                            | —     | Only include bundles/items created or updated on or before `<date>` (e.g. `2025-12-31`)                                                                                                                               | —                                                      |
 | `--max-size <size>`                          | `-m`  | Skip files larger than `<size>` (e.g. `500MB`, `2GB`)                                                                                                                                                                 | —                                                      |
@@ -118,7 +133,7 @@ deno run -A index.ts [command] [options]
 | `--rate-limit <speed>`                       | `-r`  | Cap total download bandwidth speed across all workers (e.g. `5MB`, `500KB`)                                                                                                                                           | —                                                      |
 | `--http-timeout <sec>`                       | —     | HTTP request timeout in seconds for API metadata calls (`0` disables)                                                                                                                                                 | `30`                                                   |
 | `--stall-timeout <sec>`                      | —     | Abort and retry a download stream if no bytes arrive for `<sec>` seconds (`0` disables)                                                                                                                               | `60`                                                   |
-| `--output-template <tpl>`                    | —     | Custom path template using `{bundle}`, `{publisher}`, `{product}`, `{title}`, `{platform}`, `{format}`, `{ext}`, `{year}`, `{month}`, `{day}`, `{date}`, `{gamekey}`, `{filename}`                                    | —                                                      |
+| `--output-template <tpl>`                    | —     | Custom path template using `{bundle}`, `{publisher}`, `{author}`, `{series}`, `{isbn}`, `{product}`, `{title}`, `{platform}`, `{format}`, `{ext}`, `{year}`, `{month}`, `{day}`, `{date}`, `{gamekey}`, `{filename}`  | —                                                      |
 | `--preserve-mtime`                           | —     | Set downloaded file modification timestamps to their Humble Bundle publication/upload date                                                                                                                            | `false`                                                |
 | `--extract`                                  | —     | Automatically extract downloaded `.zip` (pure Deno, zero external dependencies) and `.tar.*` archives into subdirectories                                                                                             | `false`                                                |
 | `--extract-clean`                            | —     | Delete the source archive after `--extract` succeeds                                                                                                                                                                  | `false`                                                |
@@ -126,6 +141,12 @@ deno run -A index.ts [command] [options]
 | `--opf`                                      | —     | Generate Calibre / Komga / Kavita `.opf` metadata sidecars alongside downloads                                                                                                                                        | `false`                                                |
 | `--nfo`                                      | —     | Generate Kodi / Jellyfin / Plex `.nfo` metadata sidecars for audio (`<album>`) and video (`<movie>`) downloads                                                                                                        | `false`                                                |
 | `--comic-info`                               | —     | Generate Komga / Kavita / Mylar `ComicInfo.xml` (`<stem>.xml`) sidecars alongside `.cbz`/`.cbr` comic downloads                                                                                                       | `false`                                                |
+| `--embed-comic-info`                         | —     | Embed `ComicInfo.xml` directly inside `.cbz` archives in pure Deno (no recompression) in addition to writing `<stem>.xml`                                                                                             | `false`                                                |
+| `--series-json`                              | —     | Generate Komga / Kavita folder-level `series.json` metadata sidecars inside bundle/series folders                                                                                                                     | `false`                                                |
+| `--sqlite`                                   | —     | Mirror catalog and checksums into `<downloadFolder>/library.db` (SQLite WAL + FTS5) and accelerate `search` via FTS5                                                                                                  | `false`                                                |
+| `--fix`                                      | —     | Auto-repair stale dead-PID lockfiles, orphaned `.part`/`.part.meta`/`.tmp` files, and back up corrupt JSON during `doctor`                                                                                            | `false`                                                |
+| `--port <port>`                              | —     | TCP port for the built-in `serve` OPDS 1.2 + local library HTTP server                                                                                                                                                | `8080`                                                 |
+| `--host <addr>`                              | —     | Bind address for the built-in `serve` HTTP server (use `0.0.0.0` for LAN access)                                                                                                                                      | `127.0.0.1`                                            |
 | `--covers`                                   | —     | Download cover art images (`.jpg`/`.png`) alongside items (or extract embedded covers from EPUB/CBZ when `icon` is omitted)                                                                                           | `false`                                                |
 | `--diff`                                     | —     | Print a summary of new/migrated bundles, new/changed files, and files to remove/trash before syncing                                                                                                                  | `false`                                                |
 | `--backup-replaced`                          | —     | Move deleted files into `<downloadFolder>/.trash/` instead of permanently deleting them during cleanup                                                                                                                | `false`                                                |
@@ -223,9 +244,10 @@ Authentication is required to access your Humble Bundle library:
      `floorp`, `zen`, `chrome`, `chromium`, `brave`, `edge`, `vivaldi`, `opera`,
      optionally with `:profile` or `:/path/to/db`).
    - Copies the browser's cookie SQLite database to a temporary directory before
-     reading so live browsers are never locked. On Linux, Chromium `v10`
-     (`peanuts`) cookies are decrypted natively via Web Crypto; if your Chromium
-     profile uses an OS keyring/Keychain/DPAPI, use Firefox or `cookie.txt`.
+     reading so live browsers are never locked. Supports Linux Chromium `v10`
+     (`peanuts`) and `v11` (GNOME Keyring via `secret-tool`), plus macOS
+     Keychain (`security find-generic-password`), natively via Web Crypto. On
+     Windows Chromium (DPAPI), use Firefox or `cookie.txt`.
 2. **Cookie File Export**:
    - Log in to
      [humblebundle.com/home/library](https://www.humblebundle.com/home/library)
@@ -260,6 +282,8 @@ The downloader stores cache and configuration files inside your
   and automatic archive of retired Vault items.
 - `checksums.json`: Precomputed SHA-1 and MD5 hashes of local files for
   instantaneous verification.
+- `library.db`: Optional SQLite WAL + FTS5 catalog & checksum mirror (created
+  when `--sqlite` is passed).
 - `filteredBundles.json`: List of resolved items prepared for downloading.
 
 ---

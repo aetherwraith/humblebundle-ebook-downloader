@@ -1613,3 +1613,114 @@ Deno.test("filterEbooks & filterBundles - applies per-bundle rules for format, d
   ]);
   assertEquals(rustItems[0].ruleOverrides, { opf: true });
 });
+
+Deno.test("filterEbooks & filterVideos - --publisher filter, relative # filename preservation, and multi-part 1080p videos", () => {
+  const bundles: Bundle[] = [
+    {
+      gamekey: "gk_pub_1",
+      created: "2026-03-01T00:00:00Z",
+      product: {
+        human_name: "Mixed Comics & Courses",
+        machine_name: "mixed",
+      },
+      subproducts: [
+        {
+          human_name: "Saga Issue #1",
+          machine_name: "saga_1",
+          payee: { human_name: "Image Comics", machine_name: "image" },
+          downloads: [
+            {
+              platform: Platform.Ebook,
+              machine_name: "saga_dl",
+              download_struct: [
+                {
+                  name: "CBZ",
+                  file_size: 1000,
+                  url: { web: "Saga Issue #1.cbz" },
+                },
+              ],
+            } as unknown as Bundle["subproducts"][0]["downloads"][0],
+          ],
+        } as unknown as Bundle["subproducts"][0],
+        {
+          human_name: "Rust Guide",
+          machine_name: "rust_1",
+          payee: { human_name: "O'Reilly", machine_name: "oreilly" },
+          downloads: [
+            {
+              platform: Platform.Ebook,
+              machine_name: "rust_dl",
+              download_struct: [
+                {
+                  name: "EPUB",
+                  file_size: 2000,
+                  url: { web: "https://dl.humble.com/rust.epub" },
+                },
+              ],
+            } as unknown as Bundle["subproducts"][0]["downloads"][0],
+          ],
+        } as unknown as Bundle["subproducts"][0],
+        {
+          human_name: "Blender Course",
+          machine_name: "blender_course",
+          payee: { human_name: "GameDev.tv", machine_name: "gamedev" },
+          downloads: [
+            {
+              platform: Platform.Video,
+              machine_name: "blender_dl",
+              download_struct: [
+                {
+                  name: "Part 1 (1080p)",
+                  file_size: 5000,
+                  url: { web: "https://dl.humble.com/Course_Part1_1080p.zip" },
+                },
+                {
+                  name: "Part 2 (1080p)",
+                  file_size: 5000,
+                  url: { web: "https://dl.humble.com/Course_Part2_1080p.zip" },
+                },
+              ],
+            } as unknown as Bundle["subproducts"][0]["downloads"][0],
+          ],
+        } as unknown as Bundle["subproducts"][0],
+      ],
+    } as unknown as Bundle,
+  ];
+
+  const totals = { preFilteredDownloads: 0, filteredDownloads: 0 } as Totals;
+  const imageOnly = filterEbooks(
+    bundles,
+    {
+      downloadFolder: "/tmp/lib",
+      platform: [Platform.Ebook],
+      format: ["cbz", "epub"],
+      publisher: "image",
+      dedup: true,
+      bundleFolders: true,
+      productFolders: false,
+      humanFileNames: false,
+    } as Options,
+    totals,
+    mockProgress,
+  );
+  assertEquals(imageOnly.length, 1);
+  assertEquals(imageOnly[0].fileName, "Saga Issue #1.cbz");
+
+  const videoParts = filterVideos(
+    bundles,
+    {
+      downloadFolder: "/tmp/lib",
+      platform: [Platform.Video],
+      format: ["zip", "mp4"],
+      videoQuality: ["best"],
+      dedup: true,
+      bundleFolders: true,
+      productFolders: false,
+      humanFileNames: false,
+    } as Options,
+    totals,
+    mockProgress,
+  );
+  // Both Part 1 and Part 2 must be preserved despite both having `1080p` in their names
+  assertEquals(videoParts.length, 2);
+});

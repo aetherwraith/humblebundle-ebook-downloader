@@ -48,10 +48,18 @@ import {
   printSearchResults,
   printUnclaimedReport,
   pruneTrash,
+  restoreTrash,
   runDoctorDiagnostics,
+  serveOpdsCatalog,
   walkExistingFiles,
   writeExternalLinkSidecars,
 } from "./utils/fileUtils.ts";
+import {
+  searchSqliteCatalog,
+  syncBundlesToSqlite,
+  syncChecksumsToSqlite,
+} from "./utils/sqliteCatalog.ts";
+import { formatWaitDuration } from "./utils/formatNumbers.ts";
 import {
   acquireDownloadLock,
   DownloadLockHandle,
@@ -62,15 +70,19 @@ import {
   writeJsonFileSync,
 } from "./utils/fsStore.ts";
 import {
-  compileItemFilters,
+  hasSubsetFilter,
+  parseCookieInput,
   parseDurationMs,
   parseItemIndexRanges,
 } from "./utils/generic.ts";
 import {
   checkOptions,
   generateShellCompletion,
+  getDetectedBrowserCookieError,
   getDetectedCookieExpiry,
+  getDetectedCookieFilePath,
   handleUnknownCliArg,
+  isOptionExplicitlySet,
 } from "./utils/options.ts";
 import {
   filterAudio,
@@ -102,20 +114,21 @@ import { filterTroves } from "./utils/troves.ts";
 let activeProgress: MultiBarWrapper | undefined;
 let activeLock: DownloadLockHandle | undefined;
 
-function formatWaitDuration(ms: number): string {
-  const totalSec = Math.max(1, Math.round(ms / 1000));
-  const days = Math.floor(totalSec / 86_400);
-  const hours = Math.floor((totalSec % 86_400) / 3_600);
-  const mins = Math.floor((totalSec % 3_600) / 60);
-  const secs = totalSec % 60;
-  const parts: string[] = [];
-  if (days > 0) parts.push(`${days}d`);
-  if (hours > 0) parts.push(`${hours}h`);
-  if (mins > 0) parts.push(`${mins}m`);
-  if (parts.length === 0 || (days === 0 && hours === 0 && secs > 0)) {
-    parts.push(`${secs}s`);
+/**
+ * Sleeps for `totalMs` in chunks of at most 24 hours so delays >= 24.85 days
+ * never overflow V8/Deno's 32-bit `setTimeout` limit.
+ */
+async function sleepAbortable(
+  totalMs: number,
+  signal: AbortSignal,
+): Promise<void> {
+  const MAX_CHUNK_MS = 24 * 60 * 60 * 1000;
+  let remaining = totalMs;
+  while (remaining > 0 && !signal.aborted) {
+    const step = Math.min(remaining, MAX_CHUNK_MS);
+    await delay(step, { signal });
+    remaining -= step;
   }
-  return parts.join(" ");
 }
 
 interface ActiveCycleState {
@@ -193,7 +206,11 @@ async function main(): Promise<void> {
   );
 
   if (command === COMMANDS.doctor) {
-    const report = await runDoctorDiagnostics(options, cookieExpiry);
+    const report = await runDoctorDiagnostics(
+      options,
+      cookieExpiry,
+      getDetectedBrowserCookieError(),
+    );
     Deno.exit(report.healthy ? EXIT_CODES.OK : EXIT_CODES.PARTIAL_FAILURE);
   }
 
@@ -205,9 +222,11 @@ async function main(): Promise<void> {
   }
 
   if (options.checkAuth) {
-    const status = options.authToken
-      ? await checkAuthStatus(options)
-      : { authenticated: false, reason: "No authentication token found" };
+    const browserErr = getDetectedBrowserCookieError();
+    const status = options.authToken ? await checkAuthStatus(options) : {
+      authenticated: false,
+      reason: browserErr?.message ?? "No authentication token found",
+    };
     const enrichedStatus = {
       ...status,
       ...(authCookieAlreadyExpired ? { expired: true } : {}),
@@ -333,34 +352,56 @@ async function main(): Promise<void> {
         abortController.signal,
         activeState,
       );
+      if (pendingExitCode !== undefined) {
+        Deno.exit(pendingExitCode);
+      }
       if (code !== EXIT_CODES.OK) {
         Deno.exit(code);
       }
       return;
     }
 
+    const explicitTokenCli = isOptionExplicitlySet("authToken", Deno.args);
+    const cookieFilePath = getDetectedCookieFilePath();
+
     for (let cycle = 1; !abortController.signal.aborted; cycle++) {
+      // Never repeat --force-update on cycle 2+; switch to incremental --update
       let cycleOptions: Options = cycle === 1
         ? options
-        : { ...options, update: true };
+        : { ...options, update: true, forceUpdate: false };
 
-      // Re-import browser cookies on subsequent watch cycles so renewed browser sessions stay valid
-      if (cycle > 1 && options.cookiesFromBrowser) {
-        try {
-          const refreshed = await readCookiesFromBrowser(
-            options.cookiesFromBrowser,
-          );
-          cycleOptions = {
-            ...cycleOptions,
-            authToken: refreshed.cookieHeader,
-          };
-        } catch (err) {
-          if (!options.json) {
-            console.warn(
-              `[Watch] Warning: Could not refresh browser cookies: ${
-                err instanceof Error ? err.message : String(err)
-              }`,
+      // Refresh cookies on cycle 2+ from browser or cookie.txt (unless user passed an inline CLI -t token)
+      if (cycle > 1) {
+        if (options.cookiesFromBrowser && !explicitTokenCli) {
+          try {
+            const refreshed = await readCookiesFromBrowser(
+              options.cookiesFromBrowser,
             );
+            cycleOptions = {
+              ...cycleOptions,
+              authToken: refreshed.cookieHeader,
+            };
+          } catch (err) {
+            if (!options.json) {
+              console.warn(
+                `[Watch] Warning: Could not refresh browser cookies: ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
+              );
+            }
+          }
+        } else if (cookieFilePath) {
+          try {
+            const rawCookieText = await Deno.readTextFile(cookieFilePath);
+            const refreshedHeader = parseCookieInput(rawCookieText);
+            if (refreshedHeader) {
+              cycleOptions = {
+                ...cycleOptions,
+                authToken: refreshedHeader,
+              };
+            }
+          } catch {
+            // Keep existing token if cookie.txt is temporarily unreadable
           }
         }
       }
@@ -384,6 +425,35 @@ async function main(): Promise<void> {
       } catch (err) {
         if (abortController.signal.aborted) break;
         if (err instanceof AuthError) {
+          // Notify webhook before exiting watch mode so operators know cookies expired
+          if (options.webhook && !options.dryRun) {
+            await sendCompletionWebhook(
+              options.webhook,
+              `${command} (auth-expired)`,
+              {
+                bundles: 0,
+                checksums: 0,
+                checksumsLoaded: 0,
+                hashErrors: 0,
+                preFilteredDownloads: 0,
+                filteredDownloads: 0,
+                removedFiles: 0,
+                removedChecksums: 0,
+                downloads: 0,
+                doneDownloads: 0,
+                failedDownloads: [
+                  {
+                    fileName: "authentication",
+                    bundle: "Humble Bundle Session",
+                    error: err.message,
+                  },
+                ],
+              },
+              undefined,
+              options.webhookHeader,
+              options.webhookFormat ?? "generic",
+            ).catch(() => {});
+          }
           throw err;
         }
         const msg = err instanceof Error ? err.message : String(err);
@@ -403,7 +473,7 @@ async function main(): Promise<void> {
         );
       }
       try {
-        await delay(sleepMs, { signal: abortController.signal });
+        await sleepAbortable(sleepMs, abortController.signal);
       } catch {
         break;
       }
@@ -440,10 +510,8 @@ async function runCycle(
 
   // Acquire advisory lockfile for mutating runs to prevent overlapping cron jobs from corrupting state
   const needsLock = !options.dryRun &&
-    (!behavior.readOnly ||
-      command === COMMANDS.repair ||
-      command === COMMANDS.checksums ||
-      command === COMMANDS.cleanupTrash ||
+    (Boolean(behavior.requiresLock) ||
+      !behavior.readOnly ||
       (command === COMMANDS.duplicates && Boolean(options.dedupDisk)));
   if (needsLock && options.downloadFolder) {
     activeLock = await acquireDownloadLock(options.downloadFolder, command);
@@ -516,6 +584,32 @@ async function runCycle(
           options.dryRun ? "[Dry Run] Would remove" : "Removed"
         } ${removed} file(s) from .trash`,
       );
+    } else if (command === COMMANDS.restoreTrash) {
+      const { restored, skipped } = await restoreTrash(
+        options.downloadFolder,
+        options,
+        progress,
+      );
+      if (options.json) {
+        writeRawStdout(
+          `${
+            JSON.stringify(
+              { restored, skipped, dryRun: Boolean(options.dryRun) },
+              null,
+              2,
+            )
+          }\n`,
+        );
+        printedJson = true;
+      } else {
+        progress.log(
+          `${
+            options.dryRun ? "[Dry Run] Would restore" : "Restored"
+          } ${restored} file(s) from .trash${
+            skipped > 0 ? ` (${skipped} skipped)` : ""
+          }`,
+        );
+      }
     } else if (command === COMMANDS.duplicates) {
       progress.stop();
       await findAndDedupDuplicates(
@@ -548,9 +642,6 @@ async function runCycle(
             const existing = checksums[cacheKey] ?? checksums[file.name];
             const st = await Deno.stat(file.path);
             seenCacheKeys.add(cacheKey);
-            if (cacheKey !== file.name) {
-              seenCacheKeys.add(file.name);
-            }
             if (
               !options.update &&
               existing?.sha1 &&
@@ -576,11 +667,12 @@ async function runCycle(
             }
 
             const computed = await checksum(file.path, progress, st.size);
+            // Fresh hash from disk clears stale API error metadata
             checksums[cacheKey] = {
-              ...existing,
-              ...computed,
+              sha1: computed.sha1,
+              md5: computed.md5,
               verifiedSize: st.size,
-              verifiedMtime: st.mtime?.getTime(),
+              ...(st.mtime ? { verifiedMtime: st.mtime.getTime() } : {}),
             };
             totals.checksums++;
             await maybeFlushChecksums();
@@ -786,15 +878,18 @@ async function runCycle(
               .filter((f) => f.gameKey && f.machineName)
               .map((f) => getFailedEntryMatchKey(f)),
           );
+          // Only entries lacking gameKey/machineName fall back to bundle::fileName matching
           const legacyKeys = new Set(
-            rawFailed.map((f) => getFailedLegacyMatchKey(f)),
+            rawFailed
+              .filter((f) => !f.gameKey || !f.machineName)
+              .map((f) => getFailedLegacyMatchKey(f)),
           );
           filteredBundles = filteredBundles.filter((d) => {
             const strict = getFailedEntryMatchKey(d);
             const legacy = getFailedLegacyMatchKey(d);
             if (strictKeys.has(strict) || legacyKeys.has(legacy)) {
               attemptedFailedKeys.add(strict);
-              attemptedFailedKeys.add(legacy);
+              if (legacyKeys.has(legacy)) attemptedFailedKeys.add(legacy);
               return true;
             }
             return false;
@@ -814,7 +909,8 @@ async function runCycle(
         options.diff &&
         command !== COMMANDS.trove &&
         command !== COMMANDS.cleanupTrove &&
-        command !== COMMANDS.unclaimed
+        command !== COMMANDS.unclaimed &&
+        command !== COMMANDS.search
       ) {
         await computeAndPrintDiff(
           previousBundlesForDiff,
@@ -831,23 +927,31 @@ async function runCycle(
       }
 
       if (command === COMMANDS.export) {
-        await exportCatalog(filteredBundles, options.downloadFolder, {
-          opds: Boolean(options.opds),
-        });
-        progress.log(
-          `Exported ${filteredBundles.length} items to catalog.json, catalog.csv${
-            options.opds ? ", and opds.xml" : ""
-          } in ${options.downloadFolder}`,
-        );
-        if (options.exportSums && !signal.aborted) {
-          await exportChecksumManifests(
-            checksums,
-            options.downloadFolder,
-            options.exportSums,
-            Boolean(options.dryRun),
-            progress,
+        if (options.dryRun) {
+          progress.log(
+            `[Dry Run] Would export ${filteredBundles.length} items to catalog.json, catalog.csv${
+              options.opds ? ", and opds.xml" : ""
+            } in ${options.downloadFolder}`,
+          );
+        } else {
+          await exportCatalog(filteredBundles, options.downloadFolder, {
+            opds: Boolean(options.opds),
+          });
+          progress.log(
+            `Exported ${filteredBundles.length} items to catalog.json, catalog.csv${
+              options.opds ? ", and opds.xml" : ""
+            } in ${options.downloadFolder}`,
           );
         }
+      } else if (command === COMMANDS.serve) {
+        progress.stop();
+        await serveOpdsCatalog(
+          filteredBundles,
+          options.downloadFolder,
+          options,
+          signal,
+        );
+        return EXIT_CODES.OK;
       } else if (command === COMMANDS.stats || command === COMMANDS.list) {
         progress.stop();
         if (!printedDiffJson) {
@@ -886,7 +990,7 @@ async function runCycle(
           );
           if (options.json) printedJson = true;
           if (!ok) {
-            Deno.exitCode = EXIT_CODES.CLI_ERROR;
+            return EXIT_CODES.CLI_ERROR;
           }
         }
       } else if (command === COMMANDS.search) {
@@ -895,13 +999,49 @@ async function runCycle(
           const positionalQuery = options._?.slice(1).map(String).join(" ") ??
             "";
           const query = positionalQuery || options.filter || "";
-          printSearchResults(
-            allBundles,
-            query,
-            Boolean(options.json),
-            options,
-          );
-          if (options.json) printedJson = true;
+          if (options.sqlite && query) {
+            if (!options.dryRun && allBundles.length > 0) {
+              await syncBundlesToSqlite(options.downloadFolder, allBundles)
+                .catch(() => {});
+            }
+            const hits = searchSqliteCatalog(options.downloadFolder, query);
+            if (options.json) {
+              writeRawStdout(
+                `${
+                  JSON.stringify(
+                    {
+                      query,
+                      backend: "sqlite-fts5",
+                      count: hits.length,
+                      results: hits,
+                    },
+                    null,
+                    2,
+                  )
+                }\n`,
+              );
+              printedJson = true;
+            } else {
+              console.log(
+                `SQLite FTS5 Search for "${query}": ${hits.length} match(es)`,
+              );
+              for (const h of hits) {
+                console.log(
+                  `  ${h.name} — ${h.bundleTitle}${
+                    h.publisher ? ` (${h.publisher})` : ""
+                  }${h.formats ? ` [${h.formats}]` : ""}`,
+                );
+              }
+            }
+          } else {
+            printSearchResults(
+              allBundles,
+              query,
+              Boolean(options.json),
+              options,
+            );
+            if (options.json) printedJson = true;
+          }
         }
       } else if (command === COMMANDS.unclaimed) {
         progress.stop();
@@ -941,14 +1081,20 @@ async function runCycle(
     await waitForExtractions();
     await waitForChecksumFlushes();
 
+    // CRITICAL: Stop immediately if aborted by SIGINT/SIGTERM so clean(), hooks,
+    // webhooks, and failed.json mutations NEVER race with signal shutdown.
+    if (signal.aborted) {
+      return EXIT_CODES.SIGINT;
+    }
+
     if (!behavior.printsJsonDirectly) {
       progress.stop();
     }
 
-    const hasSubsetFilter = compileItemFilters(options).hasSubsetFilter;
+    const subsetFilterActive = hasSubsetFilter(options);
 
     if (!behavior.readOnly) {
-      if (options.playlists && !hasSubsetFilter) {
+      if (options.playlists) {
         const generated = await generateAudioPlaylists(
           filteredBundles,
           Boolean(options.dryRun),
@@ -975,7 +1121,7 @@ async function runCycle(
           );
         }
       }
-      if (!options.dryRun && !hasSubsetFilter) {
+      if (!options.dryRun && !subsetFilterActive) {
         await writeJsonFile(
           options.downloadFolder,
           "filteredBundles.json",
@@ -1006,9 +1152,23 @@ async function runCycle(
       }
     }
 
+    // Mirror catalog & checksums into SQLite WAL + FTS5 (`library.db`) when `--sqlite` is enabled
+    if (options.sqlite && !options.dryRun && options.downloadFolder) {
+      if (allBundles.length > 0) {
+        await syncBundlesToSqlite(options.downloadFolder, allBundles).catch(
+          () => {},
+        );
+      }
+      if (Object.keys(checksums).length > 0) {
+        await syncChecksumsToSqlite(options.downloadFolder, checksums).catch(
+          () => {},
+        );
+      }
+    }
+
     if (
       options.exportSums &&
-      command !== COMMANDS.export &&
+      behavior.supportsExportSums &&
       !signal.aborted
     ) {
       await exportChecksumManifests(
@@ -1063,7 +1223,7 @@ async function runCycle(
           "failed.json",
           currentFailed,
         ).catch(() => {});
-      } else if (!hasSubsetFilter && (totals.skippedDownloads ?? 0) === 0) {
+      } else if (!subsetFilterActive && (totals.skippedDownloads ?? 0) === 0) {
         // Clean up stale failed.json after a full, clean run
         await Deno.remove(
           resolve(options.downloadFolder, "failed.json"),

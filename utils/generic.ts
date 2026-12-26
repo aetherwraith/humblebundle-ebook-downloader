@@ -101,7 +101,117 @@ interface NetscapeCookieRecord {
   value: string;
 }
 
-const MAX_VALID_EPOCH_SECONDS = 8_640_000_000_000;
+export const MAX_VALID_EPOCH_SECONDS = 8_640_000_000_000;
+
+export function isHumbleDomain(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\.+/, "");
+  return normalized === "humblebundle.com" ||
+    normalized.endsWith(".humblebundle.com");
+}
+
+export function isAuthCookieName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.startsWith("ory_session_") || lower === "_simpleauth_sess";
+}
+
+export interface CookieRecordInput {
+  host: string;
+  name: string;
+  value: string;
+  expiresSec?: number;
+}
+
+/**
+ * Shared cookie header builder & expiry aggregator used by both Netscape `cookies.txt`
+ * parsing and local browser SQLite imports. Deduplicates cookie names by domain specificity
+ * and expiry, and detects whether an active auth cookie (`ory_session_*` / `_simpleauth_sess`)
+ * is present.
+ */
+export function aggregateHumbleCookies(
+  records: CookieRecordInput[],
+  nowSec = Math.floor(Date.now() / 1000),
+): {
+  cookieHeader: string;
+  expiry: CookieExpiryInfo;
+  cookieCount: number;
+  hasActiveAuthCookie: boolean;
+} {
+  let earliestSec: number | undefined;
+  let earliestAuthSec: number | undefined;
+  let hasExpiredAuthCookie = false;
+  let hasActiveAuthCookie = false;
+
+  const chosen = new Map<
+    string,
+    { value: string; specificity: number; expiresSec: number }
+  >();
+
+  for (const row of records) {
+    if (!isHumbleDomain(row.host) || !row.name) continue;
+    const isAuth = isAuthCookieName(row.name);
+    const exp = row.expiresSec;
+    if (
+      exp !== undefined &&
+      Number.isFinite(exp) &&
+      exp > 0 &&
+      exp <= MAX_VALID_EPOCH_SECONDS
+    ) {
+      if (exp < nowSec) {
+        if (isAuth) hasExpiredAuthCookie = true;
+        continue;
+      }
+      if (earliestSec === undefined || exp < earliestSec) {
+        earliestSec = exp;
+      }
+      if (
+        isAuth &&
+        (earliestAuthSec === undefined || exp < earliestAuthSec)
+      ) {
+        earliestAuthSec = exp;
+      }
+    }
+
+    if (isAuth) hasActiveAuthCookie = true;
+    const cleanHost = row.host.trim().toLowerCase().replace(/^\.+/, "");
+    const specificity = cleanHost === "www.humblebundle.com"
+      ? 3
+      : cleanHost === "humblebundle.com"
+      ? 2
+      : 1;
+    // Session cookies (exp === undefined or exp === 0) get MAX_SAFE_INTEGER uniformly across browsers
+    const effectiveExp = exp && exp > 0 ? exp : Number.MAX_SAFE_INTEGER;
+    const prev = chosen.get(row.name);
+    if (
+      !prev ||
+      specificity > prev.specificity ||
+      (specificity === prev.specificity && effectiveExp > prev.expiresSec)
+    ) {
+      chosen.set(row.name, {
+        value: row.value,
+        specificity,
+        expiresSec: effectiveExp,
+      });
+    }
+  }
+
+  const pairs = [...chosen.entries()].map(([name, info]) =>
+    `${name}=${info.value}`
+  );
+  return {
+    cookieHeader: pairs.join("; "),
+    expiry: {
+      earliestExpiresAt: earliestSec !== undefined
+        ? new Date(earliestSec * 1000)
+        : undefined,
+      earliestAuthExpiresAt: earliestAuthSec !== undefined
+        ? new Date(earliestAuthSec * 1000)
+        : undefined,
+      hasExpiredAuthCookie,
+    },
+    cookieCount: pairs.length,
+    hasActiveAuthCookie,
+  };
+}
 
 function parseNetscapeCookieLines(
   trimmed: string,
@@ -115,15 +225,13 @@ function parseNetscapeCookieLines(
     const parts = clean.split("\t");
     if (parts.length >= 7) {
       const domain = parts[0].toLowerCase();
-      if (
-        domain === "humblebundle.com" ||
-        domain.endsWith(".humblebundle.com")
-      ) {
+      const name = parts[5].trim();
+      if (isHumbleDomain(domain) && name) {
         const expires = Number(parts[4]);
         records.push({
           domain,
           expires,
-          name: parts[5].trim(),
+          name,
           value: parts[6].trim(),
         });
       }
@@ -146,48 +254,15 @@ export function parseCookieExpiry(input: string): CookieExpiryInfo {
   if (!trimmed || (!trimmed.includes("\t") && !trimmed.startsWith("#"))) {
     return { hasExpiredAuthCookie: false };
   }
-  const nowSec = Math.floor(Date.now() / 1000);
-  let earliestSec: number | undefined;
-  let earliestAuthSec: number | undefined;
-  let hasExpiredAuthCookie = false;
-
   const { records } = parseNetscapeCookieLines(trimmed);
-  for (const rec of records) {
-    const expires = rec.expires;
-    const lowerName = rec.name.toLowerCase();
-    const isAuthCookie = lowerName.startsWith("ory_session_") ||
-      lowerName === "_simpleauth_sess";
-    if (
-      !Number.isFinite(expires) ||
-      expires <= 0 ||
-      expires > MAX_VALID_EPOCH_SECONDS
-    ) {
-      continue;
-    }
-    if (expires < nowSec) {
-      if (isAuthCookie) hasExpiredAuthCookie = true;
-      continue;
-    }
-    if (earliestSec === undefined || expires < earliestSec) {
-      earliestSec = expires;
-    }
-    if (
-      isAuthCookie &&
-      (earliestAuthSec === undefined || expires < earliestAuthSec)
-    ) {
-      earliestAuthSec = expires;
-    }
-  }
-
-  return {
-    earliestExpiresAt: earliestSec !== undefined
-      ? new Date(earliestSec * 1000)
-      : undefined,
-    earliestAuthExpiresAt: earliestAuthSec !== undefined
-      ? new Date(earliestAuthSec * 1000)
-      : undefined,
-    hasExpiredAuthCookie,
-  };
+  return aggregateHumbleCookies(
+    records.map((r) => ({
+      host: r.domain,
+      name: r.name,
+      value: r.value,
+      expiresSec: r.expires,
+    })),
+  ).expiry;
 }
 
 export function parseCookieInput(input: string): string {
@@ -196,24 +271,17 @@ export function parseCookieInput(input: string): string {
 
   // 1. Netscape cookies.txt format (tab-separated or starting with `#`)
   if (trimmed.includes("\t") || trimmed.startsWith("#")) {
-    const nowSec = Math.floor(Date.now() / 1000);
     const { records, fallbackPairs } = parseNetscapeCookieLines(trimmed);
-    const pairs: string[] = [];
-    for (const rec of records) {
-      if (
-        Number.isFinite(rec.expires) &&
-        rec.expires > 0 &&
-        rec.expires < nowSec
-      ) {
-        continue;
-      }
-      pairs.push(`${rec.name}=${rec.value}`);
-    }
-    pairs.push(...fallbackPairs);
-    if (pairs.length > 0) {
-      return pairs.join("; ");
-    }
-    return "";
+    const { cookieHeader } = aggregateHumbleCookies(
+      records.map((r) => ({
+        host: r.domain,
+        name: r.name,
+        value: r.value,
+        expiresSec: r.expires,
+      })),
+    );
+    const combined = [cookieHeader, ...fallbackPairs].filter(Boolean);
+    return combined.join("; ");
   }
 
   // 2. Raw Cookie header or semicolon/newline-separated `key=value` pairs
@@ -416,15 +484,26 @@ export function safeDecodeURIComponent(value: string): string {
 }
 
 export function extractLastPathSegment(urlPath: string): string {
-  const qIdx = urlPath.indexOf("?");
-  const hIdx = urlPath.indexOf("#");
-  let end = urlPath.length;
-  if (qIdx !== -1 && qIdx < end) end = qIdx;
-  if (hIdx !== -1 && hIdx < end) end = hIdx;
-  const cleanPath = urlPath.slice(0, end);
+  const isFullUrl = /^https?:\/\//i.test(urlPath);
+  let cleanPath = urlPath;
+  if (isFullUrl) {
+    const qIdx = urlPath.indexOf("?");
+    const hIdx = urlPath.indexOf("#");
+    let end = urlPath.length;
+    if (qIdx !== -1 && qIdx < end) end = qIdx;
+    if (hIdx !== -1 && hIdx < end) end = hIdx;
+    cleanPath = urlPath.slice(0, end);
+  } else {
+    // Migrated Humble API relative filenames may legitimately contain `#` or `?`
+    // (e.g. `Issue #1.cbz`, `C# in Depth.pdf`). Only strip a real query string (`?k=v`).
+    const qIdx = urlPath.indexOf("?");
+    if (qIdx !== -1 && urlPath.indexOf("=", qIdx) !== -1) {
+      cleanPath = urlPath.slice(0, qIdx);
+    }
+  }
   const slashIdx = cleanPath.lastIndexOf("/");
   const rawSeg = slashIdx === -1 ? cleanPath : cleanPath.slice(slashIdx + 1);
-  return safeDecodeURIComponent(rawSeg);
+  return isFullUrl ? safeDecodeURIComponent(rawSeg) : rawSeg;
 }
 
 export function detectAudioFormat(
@@ -748,6 +827,9 @@ export function stripAnsi(str: string): string {
 export interface OutputTemplateVars {
   bundle: string;
   publisher?: string;
+  author?: string;
+  series?: string;
+  isbn?: string;
   product: string;
   format: string;
   ext: string;
@@ -761,12 +843,12 @@ export interface OutputTemplateVars {
 }
 
 const TEMPLATE_TOKEN_RE =
-  /\{(bundle|publisher|product|title|format|ext|year|month|day|date|gamekey|platform|filename)\}/gi;
+  /\{(bundle|publisher|author|series|isbn|product|title|format|ext|year|month|day|date|gamekey|platform|filename)\}/gi;
 const PATH_SPLIT_RE = /[/\\]+/;
 
 /**
  * Resolves a custom `--output-template` string into `{ downloadPath, fileName, filePath }`.
- * Supported placeholders: `{bundle}`, `{publisher}`, `{product}` (or `{title}`), `{format}`, `{ext}`, `{year}`, `{month}`, `{day}`, `{date}`, `{gamekey}`, `{platform}`, `{filename}`.
+ * Supported placeholders: `{bundle}`, `{publisher}`, `{author}`, `{series}`, `{isbn}`, `{product}` (or `{title}`), `{format}`, `{ext}`, `{year}`, `{month}`, `{day}`, `{date}`, `{gamekey}`, `{platform}`, `{filename}`.
  */
 export function resolveOutputTemplate(
   downloadFolder: string,
@@ -788,6 +870,17 @@ export function resolveOutputTemplate(
       case "publisher":
         val = sanitizeFilename(vars.publisher || "Unknown Publisher") ||
           "Unknown Publisher";
+        break;
+      case "author":
+        val = sanitizeFilename(
+          vars.author || vars.publisher || "Unknown Author",
+        ) || "Unknown Author";
+        break;
+      case "series":
+        val = sanitizeFilename(vars.series || vars.bundle) || "Unknown Series";
+        break;
+      case "isbn":
+        val = sanitizeFilename(vars.isbn || "") || "unknown-isbn";
         break;
       case "product":
       case "title":
@@ -855,23 +948,39 @@ export function resolveOutputTemplate(
   if (dotExt) {
     const lowerSegment = rawFileSegment.toLowerCase();
     const lowerExt = dotExt.toLowerCase();
-    let rawBase: string;
-    if (lowerSegment.endsWith(lowerExt)) {
-      rawBase = rawFileSegment.slice(0, rawFileSegment.length - dotExt.length);
-    } else if (lowerExt === ".hd.pdf" && lowerSegment.endsWith(".pdf")) {
-      rawBase = rawFileSegment.slice(0, rawFileSegment.length - 4);
-    } else if (
-      lowerExt === ".hd.pdf.torrent" && lowerSegment.endsWith(".pdf.torrent")
-    ) {
-      rawBase = rawFileSegment.slice(0, rawFileSegment.length - 12);
+    const templateUsedFilename = /\{filename\}\s*$/i.test(template.trim());
+    const alreadyHasAnyExt = /\.[a-z0-9]{1,8}$/i.test(lowerSegment);
+    const isHdPdfUpgrade =
+      (lowerExt === ".hd.pdf" && lowerSegment.endsWith(".pdf")) ||
+      (lowerExt === ".hd.pdf.torrent" &&
+        lowerSegment.endsWith(".pdf.torrent"));
+    if (templateUsedFilename && alreadyHasAnyExt && !isHdPdfUpgrade) {
+      fileName = sanitizeFilename(rawFileSegment) || `file${dotExt}`;
     } else {
-      rawBase = rawFileSegment;
+      let rawBase: string;
+      if (lowerSegment.endsWith(lowerExt)) {
+        rawBase = rawFileSegment.slice(
+          0,
+          rawFileSegment.length - dotExt.length,
+        );
+      } else if (lowerExt === ".hd.pdf" && lowerSegment.endsWith(".pdf")) {
+        rawBase = rawFileSegment.slice(0, rawFileSegment.length - 4);
+      } else if (
+        lowerExt === ".hd.pdf.torrent" && lowerSegment.endsWith(".pdf.torrent")
+      ) {
+        rawBase = rawFileSegment.slice(0, rawFileSegment.length - 12);
+      } else {
+        rawBase = rawFileSegment;
+      }
+      const extBytes = textEncoder.encode(dotExt).length;
+      const maxBaseBytes = Math.max(1, 255 - extBytes);
+      // Sanitize BEFORE truncating so illegal characters don't eat into the 255-byte budget
+      const sanitizedBase = sanitizeFilename(rawBase);
+      const basePart =
+        sanitizeFilename(truncateUtf8Bytes(sanitizedBase, maxBaseBytes)) ||
+        "file";
+      fileName = sanitizeFilename(`${basePart}${dotExt}`) || `file${dotExt}`;
     }
-    const extBytes = textEncoder.encode(dotExt).length;
-    const maxBaseBytes = Math.max(1, 255 - extBytes);
-    const basePart =
-      sanitizeFilename(truncateUtf8Bytes(rawBase, maxBaseBytes)) || "file";
-    fileName = sanitizeFilename(`${basePart}${dotExt}`) || `file${dotExt}`;
   } else {
     fileName = sanitizeFilename(rawFileSegment) || "file";
   }
@@ -884,8 +993,36 @@ export interface CompiledItemFilters {
   hasSubsetFilter: boolean;
   matchesBundleKey: (gameKey: string) => boolean;
   matchesText: (...candidates: (string | undefined)[]) => boolean;
+  matchesPublisher: (publisher?: string) => boolean;
   matchesSize: (fileSize?: number) => boolean;
   matchesDate: (date: Date) => boolean;
+}
+
+/**
+ * Lightweight check for whether any subset filter is active (without compiling regexes).
+ */
+export function hasSubsetFilter(options: Partial<Options>): boolean {
+  const hasItemRanges = Boolean(
+    options.items &&
+      (Array.isArray(options.items)
+        ? options.items.some((v) => String(v).trim().length > 0)
+        : String(options.items).trim().length > 0),
+  );
+  const hasBundleKey = Boolean(
+    options.bundleKey && options.bundleKey.some((k) => k.trim().length > 0),
+  );
+  return Boolean(
+    hasBundleKey ||
+      options.filter?.trim() ||
+      options.exclude?.trim() ||
+      options.publisher?.trim() ||
+      options.since?.trim() ||
+      options.before?.trim() ||
+      options.maxSize?.trim() ||
+      options.minSize?.trim() ||
+      options.retryFailed ||
+      hasItemRanges,
+  );
 }
 
 /**
@@ -946,35 +1083,20 @@ export function compileItemFilters(
   const bundleKeySet = parseBundleKeys(options.bundleKey);
   const filterMatch = createFilterMatcher(options.filter);
   const excludeMatch = createExcludeMatcher(options.exclude);
+  const publisherMatch = createFilterMatcher(options.publisher);
   const maxBytes = parseSize(options.maxSize);
   const minBytes = parseSize(options.minSize);
   const sinceDate = parseDateOption(options.since, false);
   const beforeDate = parseDateOption(options.before, true);
-  const hasItemRanges = Boolean(
-    options.items &&
-      (Array.isArray(options.items)
-        ? options.items.some((v) => String(v).trim().length > 0)
-        : String(options.items).trim().length > 0),
-  );
-
-  const hasSubsetFilter = Boolean(
-    bundleKeySet ||
-      options.filter ||
-      options.exclude ||
-      options.since ||
-      options.before ||
-      options.maxSize ||
-      options.minSize ||
-      options.retryFailed ||
-      hasItemRanges,
-  );
 
   return {
-    hasSubsetFilter,
+    hasSubsetFilter: hasSubsetFilter(options),
     matchesBundleKey: (gameKey: string) =>
       !bundleKeySet || bundleKeySet.has(gameKey.toLowerCase()),
     matchesText: (...candidates: (string | undefined)[]) =>
       filterMatch(...candidates) && !excludeMatch(...candidates),
+    matchesPublisher: (publisher?: string) =>
+      !options.publisher?.trim() || publisherMatch(publisher),
     matchesSize: (fileSize?: number) => {
       if (fileSize === undefined) return true;
       if (maxBytes !== undefined && fileSize > maxBytes) return false;

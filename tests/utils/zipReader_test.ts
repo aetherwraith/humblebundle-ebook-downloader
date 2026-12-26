@@ -1,12 +1,15 @@
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import {
+  appendOrReplaceZipEntry,
+  crc32,
   extractZipArchive,
   findZipEocd,
   hasZipEntry,
   isSafeArchiveEntryPath,
   listZipEntries,
   readZipEntry,
+  verifyZipArchiveIntegrity,
   withZipArchive,
 } from "../../utils/zipReader.ts";
 
@@ -70,6 +73,7 @@ async function buildTestZip(
 
     const uncompSize = e.overrideUncompressedSize ?? e.data.byteLength;
     const compSize = compressed.byteLength;
+    const entryCrc = crc32(e.data);
 
     const lfh = new Uint8Array(30 + nameBytes.byteLength);
     const lv = new DataView(lfh.buffer);
@@ -77,6 +81,7 @@ async function buildTestZip(
     lv.setUint16(4, 20, true);
     lv.setUint16(6, flags, true);
     lv.setUint16(8, method, true);
+    lv.setUint32(14, entryCrc, true);
     lv.setUint32(18, compSize, true);
     lv.setUint32(22, uncompSize, true);
     lv.setUint16(26, nameBytes.byteLength, true);
@@ -91,6 +96,7 @@ async function buildTestZip(
     cv.setUint16(6, 20, true);
     cv.setUint16(8, flags, true);
     cv.setUint16(10, method, true);
+    cv.setUint32(16, entryCrc, true);
     cv.setUint32(20, compSize, true);
     cv.setUint32(24, uncompSize, true);
     cv.setUint16(28, nameBytes.byteLength, true);
@@ -333,6 +339,65 @@ Deno.test("zipReader - rejects encrypted entries, ZIP64 sentinels, zip-slip, and
       await Deno.readTextFile(join(outDir, "nested", "hello.txt")),
       "pure deno zip!",
     );
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("zipReader - verifies CRC-32 integrity and supports appendOrReplaceZipEntry", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const cbzPath = join(dir, "issue1.cbz");
+    await Deno.writeFile(
+      cbzPath,
+      await buildTestZip([
+        {
+          name: "page01.jpg",
+          data: new TextEncoder().encode("fake-jpeg-bytes"),
+          method: 8,
+        },
+      ]),
+    );
+
+    assertEquals((await verifyZipArchiveIntegrity(cbzPath)).valid, true);
+
+    // Embed ComicInfo.xml directly inside the CBZ without recompressing page01.jpg
+    const ok1 = await appendOrReplaceZipEntry(
+      cbzPath,
+      "ComicInfo.xml",
+      "<ComicInfo><Title>Issue 1</Title></ComicInfo>",
+    );
+    assertEquals(ok1, true);
+    assertEquals((await verifyZipArchiveIntegrity(cbzPath)).valid, true);
+    assertEquals(
+      new TextDecoder().decode(await readZipEntry(cbzPath, "ComicInfo.xml")),
+      "<ComicInfo><Title>Issue 1</Title></ComicInfo>",
+    );
+    assertEquals(
+      new TextDecoder().decode(await readZipEntry(cbzPath, "page01.jpg")),
+      "fake-jpeg-bytes",
+    );
+
+    // Replace existing ComicInfo.xml case-insensitively without duplicating it
+    const ok2 = await appendOrReplaceZipEntry(
+      cbzPath,
+      "ComicInfo.xml",
+      "<ComicInfo><Title>Issue 1 Revised</Title></ComicInfo>",
+    );
+    assertEquals(ok2, true);
+    const entries = await listZipEntries(cbzPath);
+    assertEquals(entries, ["page01.jpg", "ComicInfo.xml"]);
+    assertEquals(
+      new TextDecoder().decode(await readZipEntry(cbzPath, "ComicInfo.xml")),
+      "<ComicInfo><Title>Issue 1 Revised</Title></ComicInfo>",
+    );
+
+    // Corrupt a payload byte -> verifyZipArchiveIntegrity catches CRC-32 mismatch
+    const corrupted = await Deno.readFile(cbzPath);
+    const idx = new TextDecoder("latin1").decode(corrupted).indexOf("Revised");
+    corrupted[idx] ^= 0xff;
+    await Deno.writeFile(cbzPath, corrupted);
+    assertEquals((await verifyZipArchiveIntegrity(cbzPath)).valid, false);
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }

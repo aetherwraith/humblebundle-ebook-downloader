@@ -519,3 +519,16 @@ Deno.test("fetchHumbleChoices - parses subscriptionProducts from RSC payload", a
     await server.finished;
   }
 });
+
+Deno.test("rscFlight - preserves literal T text chunks starting with '$' without resolving them as Flight refs", () => {
+  const payload = new TextEncoder().encode(
+    `2:T6,$5 off1:{"promo":"$2","ref":"$3"}\n3:{"ok":true}\n`,
+  );
+  const chunks = parseRscStream(payload);
+  const resolved = resolveFlightRefs(chunks.get("1"), chunks) as Record<
+    string,
+    unknown
+  >;
+  assertEquals(resolved.promo, "$5 off");
+  assertEquals(resolved.ref, { ok: true });
+});

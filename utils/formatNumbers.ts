@@ -55,3 +55,22 @@ export function formatTime(seconds: number): string {
   }
   return `${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
 }
+
+/**
+ * Formats a duration in milliseconds into a compact human-readable string (e.g. "1h 30m", "2d 4h").
+ */
+export function formatWaitDuration(ms: number): string {
+  const totalSec = Math.max(1, Math.round(ms / 1000));
+  const days = Math.floor(totalSec / 86_400);
+  const hours = Math.floor((totalSec % 86_400) / 3_600);
+  const mins = Math.floor((totalSec % 3_600) / 60);
+  const secs = totalSec % 60;
+  const parts: string[] = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hours > 0) parts.push(`${hours}h`);
+  if (mins > 0) parts.push(`${mins}m`);
+  if (parts.length === 0 || (days === 0 && hours === 0 && secs > 0)) {
+    parts.push(`${secs}s`);
+  }
+  return parts.join(" ");
+}

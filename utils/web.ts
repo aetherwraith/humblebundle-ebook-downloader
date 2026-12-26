@@ -1,10 +1,9 @@
 import { newQueue } from "@henrygd/queue";
 import { delay } from "@std/async/delay";
-import { basename } from "@std/path";
+import { basename, resolve } from "@std/path";
 import {
   MultiBarWrapper,
   progressDebug,
-  progressLog,
   SingleBarWrapper,
 } from "./progressWrapper.ts";
 import {
@@ -14,7 +13,6 @@ import {
   retryOptions,
   userAgent,
 } from "./constants.ts";
-import { formatBytes } from "./formatNumbers.ts";
 import { readJsonFile, writeJsonFile } from "./fsStore.ts";
 import {
   isMigratedPlatformKey,
@@ -23,9 +21,30 @@ import {
   parseCookieInput,
   safeDecodeURIComponent,
 } from "./generic.ts";
+import {
+  encodeRfc3986Path,
+  extractFlightBytesFromHtml,
+  findObjectWithKeys,
+  parseRscStream,
+  resolveFlightRefs,
+} from "./rscFlight.ts";
 import { globalRateLimitCoordinator } from "./streamProgress.ts";
+import {
+  buildWebhookRequest,
+  sendCompletionWebhook as sendWebhookWithFetcher,
+  WebhookFormat,
+} from "./webhooks.ts";
 
-export { isMigratedPlatformKey };
+export {
+  buildWebhookRequest,
+  encodeRfc3986Path,
+  extractFlightBytesFromHtml,
+  findObjectWithKeys,
+  isMigratedPlatformKey,
+  parseRscStream,
+  resolveFlightRefs,
+};
+export type { WebhookFormat };
 
 import { DownloadInfo, Options, Queues, Totals } from "../types/general.ts";
 import { Download as TroveDownload, Trove } from "../types/trove.ts";
@@ -58,180 +77,20 @@ interface CachedSignedMap {
 }
 const vaultSignedUrlsCache = new Map<string, Promise<CachedSignedMap>>();
 const entitlementSignedUrlsCache = new Map<string, Promise<CachedSignedMap>>();
-
-const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-/**
- * Encodes each `/`-separated path segment per RFC 3986 (matching Humble's Next.js client lookup key).
- */
-export function encodeRfc3986Path(relUrl: string): string {
-  return relUrl
-    .split("/")
-    .map((seg) =>
-      encodeURIComponent(seg).replace(
-        /[!'()*]/g,
-        (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
-      )
-    )
-    .join("/");
-}
+let lastSignedCacheAuthToken: string | undefined;
 
-/**
- * Extracts concatenated React Flight (`self.__next_f.push([1, "..."])`) bytes from a Next.js HTML document.
- */
-export function extractFlightBytesFromHtml(html: string): Uint8Array {
-  const chunks: string[] = [];
-  const re = /self\.__next_f\.push\(\[\s*1\s*,\s*("(?:\\.|[^"\\])*")\s*\]\)/g;
-  for (const m of html.matchAll(re)) {
-    try {
-      chunks.push(JSON.parse(m[1]));
-    } catch {
-      // Ignore malformed script fragment
-    }
+function ensureSignedCachesForToken(authToken: string): void {
+  if (
+    lastSignedCacheAuthToken !== undefined &&
+    lastSignedCacheAuthToken !== authToken
+  ) {
+    entitlementSignedUrlsCache.clear();
+    vaultSignedUrlsCache.clear();
+    refreshedBundlesCache.clear();
   }
-  return textEncoder.encode(chunks.join(""));
-}
-
-/**
- * Byte-accurate React Flight (Next.js RSC / Server Action response) stream parser.
- * Supports both raw UTF-8 byte length chunks (`<id>:T<hexLen>,<bytes>`) and JSON rows (`<id>:<json>\n`).
- */
-export function parseRscStream(bytes: Uint8Array): Map<string, unknown> {
-  const rows = new Map<string, unknown>();
-  let pos = 0;
-  const len = bytes.length;
-
-  while (pos < len) {
-    let colon = pos;
-    while (colon < len && bytes[colon] !== 0x3a && bytes[colon] !== 0x0a) {
-      colon++;
-    }
-    if (colon >= len) break;
-    if (bytes[colon] === 0x0a) {
-      pos = colon + 1;
-      continue;
-    }
-    const id = textDecoder.decode(bytes.subarray(pos, colon)).trim();
-    pos = colon + 1;
-    if (pos >= len) break;
-
-    // Raw text chunk: `T<hexByteLength>,<utf8Bytes>`
-    if (bytes[pos] === 0x54 /* 'T' */) {
-      let comma = pos + 1;
-      while (comma < len && bytes[comma] !== 0x2c && comma - pos < 16) {
-        comma++;
-      }
-      if (comma < len && bytes[comma] === 0x2c) {
-        const hexStr = textDecoder.decode(bytes.subarray(pos + 1, comma));
-        if (/^[0-9a-f]+$/i.test(hexStr)) {
-          const byteLen = parseInt(hexStr, 16);
-          if (!isNaN(byteLen) && byteLen >= 0) {
-            const start = comma + 1;
-            const end = Math.min(len, start + byteLen);
-            rows.set(id, textDecoder.decode(bytes.subarray(start, end)));
-            pos = end;
-            continue;
-          }
-        }
-      }
-    }
-
-    let nl = pos;
-    while (nl < len && bytes[nl] !== 0x0a) nl++;
-    const rawVal = textDecoder
-      .decode(bytes.subarray(pos, nl))
-      .replace(/\r$/, "");
-    pos = nl + 1;
-
-    const fc = rawVal[0];
-    if (
-      fc === "[" ||
-      fc === "{" ||
-      fc === '"' ||
-      rawVal === "true" ||
-      rawVal === "false" ||
-      rawVal === "null" ||
-      /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(rawVal)
-    ) {
-      try {
-        rows.set(id, JSON.parse(rawVal));
-      } catch {
-        rows.set(id, rawVal);
-      }
-    } else {
-      rows.set(id, rawVal);
-    }
-  }
-
-  return rows;
-}
-
-/**
- * Resolves `$` Flight row references (`$undefined`, `$Lxx`, `$@xx`, `$xx`) within a parsed RSC value.
- */
-export function resolveFlightRefs(
-  val: unknown,
-  rows: Map<string, unknown>,
-  depth = 0,
-  memo = new Map<string, unknown>(),
-  visiting = new Set<string>(),
-  state: { impure: boolean } = { impure: false },
-): unknown {
-  if (depth > 16) {
-    state.impure = true;
-    return val;
-  }
-  if (typeof val === "string") {
-    if (val === "$undefined") return undefined;
-    if (val.startsWith("$$")) return val.slice(1);
-    if (val.startsWith("$D") && val.length > 2) return val.slice(2);
-    if (val.startsWith("$")) {
-      const refId = val.slice(1).replace(/^[L@]/, "");
-      if (memo.has(refId)) return memo.get(refId);
-      if (visiting.has(refId)) {
-        state.impure = true;
-        return undefined;
-      }
-      if (rows.has(refId)) {
-        visiting.add(refId);
-        const childState = { impure: false };
-        try {
-          const rawRef = rows.get(refId);
-          const resolved = resolveFlightRefs(
-            rawRef,
-            rows,
-            depth + 1,
-            memo,
-            visiting,
-            childState,
-          );
-          if (childState.impure) {
-            state.impure = true;
-          } else if (depth < 12) {
-            memo.set(refId, resolved);
-          }
-          return resolved;
-        } finally {
-          visiting.delete(refId);
-        }
-      }
-    }
-    return val;
-  }
-  if (Array.isArray(val)) {
-    return val.map((v) =>
-      resolveFlightRefs(v, rows, depth + 1, memo, visiting, state)
-    );
-  }
-  if (val && typeof val === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      out[k] = resolveFlightRefs(v, rows, depth + 1, memo, visiting, state);
-    }
-    return out;
-  }
-  return val;
+  lastSignedCacheAuthToken = authToken;
 }
 
 function extractScriptChunkPaths(text: string): string[] {
@@ -374,6 +233,7 @@ function getMemoizedCookieHeader(authToken: string): string {
 }
 
 export function getRequestHeaders(options: Options): Headers {
+  ensureSignedCachesForToken(options.authToken);
   const headers = new Headers();
   headers.set("Accept", "application/json");
   headers.set("Accept-Charset", "utf-8");
@@ -510,7 +370,7 @@ async function resolveNextActionId(
           for (const js of texts) {
             for (
               const m of js.matchAll(
-                /createServerReference\)?\(["']([a-f0-9]+)["'][^)]*?["']([^"']+)["']\)/g,
+                /createServerReference\)?\(\s*["']([a-f0-9]+)["']\s*,[\s\S]{0,200}?,\s*["']([^"']+)["']\s*\)/g,
               )
             ) {
               if (nextActionIdCache.get(m[2]) !== m[1]) {
@@ -521,7 +381,7 @@ async function resolveNextActionId(
             const cachedAfterScan = nextActionIdCache.get(actionName);
             if (cachedAfterScan) {
               if (discoveredNew) await persistActionIds(options);
-              chunkTextCache.clear();
+              if (chunkTextCache.size > 64) chunkTextCache.clear();
               return cachedAfterScan;
             }
           }
@@ -661,6 +521,24 @@ async function executeServerActionRsc(
       continue;
     }
 
+    if (resp.status === 401 || resp.status === 403) {
+      await resp.body?.cancel().catch(() => {});
+      throw new AuthError(
+        `${errorLabel} unauthorized: HTTP ${resp.status} ${resp.statusText}`,
+      );
+    }
+
+    const redirectHdr = resp.headers.get("x-nextjs-redirect") ?? "";
+    if (
+      (resp.url && /\/login\b/i.test(resp.url)) ||
+      /\/login\b/i.test(redirectHdr)
+    ) {
+      await resp.body?.cancel().catch(() => {});
+      throw new AuthError(
+        `${errorLabel} redirected to login — Humble Bundle session expired`,
+      );
+    }
+
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(
@@ -775,7 +653,7 @@ interface RawLibraryItem {
 }
 
 function encodeLibraryKeyPath(gameKey: string): string {
-  if (gameKey.startsWith("group/")) {
+  if (/^group\//i.test(gameKey)) {
     return `/home/library/group/${encodeURIComponent(gameKey.slice(6))}`;
   }
   return `/home/library/${encodeURIComponent(gameKey)}`;
@@ -784,27 +662,6 @@ function encodeLibraryKeyPath(gameKey: string): string {
 interface RawUserLibraryProps {
   vaultItems?: RawLibraryItem[];
   bundleItems?: RawLibraryItem[];
-}
-
-function findObjectWithKeys(
-  node: unknown,
-  requiredKeys: string[],
-): Record<string, unknown> | undefined {
-  if (!node || typeof node !== "object") return undefined;
-  if (Array.isArray(node)) {
-    for (const item of node) {
-      const found = findObjectWithKeys(item, requiredKeys);
-      if (found) return found;
-    }
-    return undefined;
-  }
-  const rec = node as Record<string, unknown>;
-  if (requiredKeys.every((k) => k in rec)) return rec;
-  for (const val of Object.values(rec)) {
-    const found = findObjectWithKeys(val, requiredKeys);
-    if (found) return found;
-  }
-  return undefined;
 }
 
 async function decodeRscOrHtmlResponse(
@@ -988,9 +845,7 @@ export function extractInlineSignedUrls(
   const rawExp = typeof rec.expiresAt === "string"
     ? Date.parse(rec.expiresAt)
     : NaN;
-  const expiresAtMs = Number.isFinite(rawExp)
-    ? Math.max(rawExp, now + 6 * 60_000)
-    : now + 30 * 60_000;
+  const expiresAtMs = Number.isFinite(rawExp) ? rawExp : now + 30 * 60_000;
 
   return { signedUrls: validated, expiresAtMs };
 }
@@ -1699,14 +1554,14 @@ async function fetchFilteredLibraryPage(
  */
 async function fetchAllLibraryItems(
   options: Options,
-): Promise<RawLibraryItem[]> {
+): Promise<{ items: RawLibraryItem[]; complete: boolean }> {
   const firstPage = await fetchFilteredLibraryPage(1, options);
   if (!firstPage.success || !firstPage.results) {
-    return [];
+    return { items: [], complete: false };
   }
   const totalPages = firstPage.pagination?.totalPages ?? 1;
   if (totalPages <= 1) {
-    return firstPage.results;
+    return { items: firstPage.results, complete: true };
   }
 
   const allItems: RawLibraryItem[] = [...firstPage.results];
@@ -1724,16 +1579,16 @@ async function fetchAllLibraryItems(
     })?.catch(() => {});
   }
   await pageQueue.done();
-  // Retry any transiently failed pages once so partial glitches don't truncate the library
+  let stillFailed = 0;
   for (const pageNum of failedPages) {
     try {
       const retried = await fetchFilteredLibraryPage(pageNum, options);
       if (retried.results) allItems.push(...retried.results);
     } catch {
-      // Keep the items we already gathered
+      stillFailed++;
     }
   }
-  return allItems;
+  return { items: allItems, complete: stillFailed === 0 };
 }
 
 /**
@@ -1801,7 +1656,7 @@ function enrichMigratedBundlesFromLegacy(
   const needsEnrichment = liveBundles.some((b) =>
     !b.created ||
     b.created === "1970-01-01T00:00:00.000Z" ||
-    b.subproducts.some((sp) => !sp.icon || !sp.url || !sp.payee?.human_name)
+    b.subproducts.some((sp) => !sp.icon || !sp.payee?.human_name)
   );
   if (!needsEnrichment) return;
 
@@ -1984,6 +1839,8 @@ export async function getAllBundles(
   const downloadableBundleIds = new Set<string>();
   const allLiveTitlesLower = new Set<string>();
   const liveTitleById = new Map<string, string>();
+  const liveMetaUpdatedAtById = new Map<string, number>();
+  let isCompleteLiveCatalog = false;
 
   if (allTargetsAreExplicitUuids) {
     for (const k of rawRequestedKeys) {
@@ -1997,9 +1854,12 @@ export async function getAllBundles(
         progress,
         "Scanning full Humble library via filterUserLibrary...",
       );
-      allItems = await fetchAllLibraryItems(options);
+      const res = await fetchAllLibraryItems(options);
+      allItems = res.items;
+      isCompleteLiveCatalog = res.complete && allItems.length > 0;
     } catch {
       allItems = [];
+      isCompleteLiveCatalog = false;
     }
 
     if (allItems.length > 0) {
@@ -2015,6 +1875,15 @@ export async function getAllBundles(
           allLiveTitlesLower.add(lower);
           liveTitleById.set(id, lower);
         }
+        const metaTs = Date.parse(
+          (item as unknown as { updatedAt?: string }).updatedAt ||
+            item.choiceDate ||
+            item.releaseDate ||
+            "",
+        );
+        if (Number.isFinite(metaTs)) {
+          liveMetaUpdatedAtById.set(id.toLowerCase(), metaTs);
+        }
         if (
           item.type === "download_drm_free" ||
           item.deliveryMethods?.includes("download") ||
@@ -2024,7 +1893,7 @@ export async function getAllBundles(
         }
       }
     } else {
-      // Fallback to /home/library RSC payload if filterUserLibrary returned nothing
+      isCompleteLiveCatalog = false;
       let libProps: RawUserLibraryProps;
       try {
         libProps = await fetchUserLibraryProps(options);
@@ -2064,7 +1933,33 @@ export async function getAllBundles(
     }
   }
 
-  // Archive pre-migration legacy bundles to `bundles.legacy.json` before `bundles.json` transitions to UUIDs
+  // Recover any bundles saved in an interrupted NDJSON checkpoint journal
+  const checkpointPath = options.downloadFolder
+    ? resolve(options.downloadFolder, "bundles.checkpoint.ndjson")
+    : undefined;
+  if (checkpointPath && !options.forceUpdate) {
+    try {
+      const rawJournal = await Deno.readTextFile(checkpointPath);
+      for (const line of rawJournal.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        try {
+          const recovered = JSON.parse(line) as Bundle;
+          if (recovered?.gamekey && isMigratedPlatformKey(recovered.gamekey)) {
+            const lk = recovered.gamekey.toLowerCase();
+            if (!priorMigratedByKey.has(lk)) {
+              priorMigratedByKey.set(lk, recovered);
+              cachedBundles.push(recovered);
+            }
+          }
+        } catch {
+          // Ignore trailing partial journal line
+        }
+      }
+    } catch {
+      // No checkpoint journal exists
+    }
+  }
+
   if (
     !options.dryRun &&
     diskMainHadLegacy &&
@@ -2082,17 +1977,38 @@ export async function getAllBundles(
     cmd === COMMANDS.search ||
     cmd === COMMANDS.unclaimed ||
     Boolean(options.externalLinks);
-  const cachedKeysLower = new Set(
-    cachedBundles.map((b) => b.gamekey.toLowerCase()),
-  );
+  const cachedByKeyLower = new Map<string, Bundle>();
+  for (const b of cachedBundles) {
+    cachedByKeyLower.set(b.gamekey.toLowerCase(), b);
+  }
   const allLiveBundleIdsLower = new Set(
     [...allLiveBundleIds].map((id) => id.toLowerCase()),
   );
 
+  // Smart incremental delta sync:
+  // 1) `--update -k <key>` always refreshes explicitly targeted bundles even if cached.
+  // 2) `--update` also re-fetches cached bundles whose catalog timestamp advanced.
   const idsToFetch = [...allLiveBundleIds].filter((id) => {
     const lowerId = id.toLowerCase();
-    if (cachedKeysLower.has(lowerId)) return false;
     if (targetBundleKeys && !targetBundleKeys.has(lowerId)) {
+      return false;
+    }
+    const existing = cachedByKeyLower.get(lowerId);
+    if (existing) {
+      if (options.update && targetBundleKeys?.has(lowerId)) {
+        return true;
+      }
+      if (options.update) {
+        const liveUpdatedMs = liveMetaUpdatedAtById.get(lowerId);
+        const cachedCreatedMs = Date.parse(existing.created) || 0;
+        if (
+          liveUpdatedMs !== undefined &&
+          cachedCreatedMs > 0 &&
+          liveUpdatedMs > cachedCreatedMs + 60_000
+        ) {
+          return true;
+        }
+      }
       return false;
     }
     if (!needsKeyOnlyBundles && !downloadableBundleIds.has(id)) {
@@ -2100,14 +2016,18 @@ export async function getAllBundles(
     }
     return true;
   });
+  const idsToFetchLower = new Set(idsToFetch.map((id) => id.toLowerCase()));
 
-  const liveBundles: Bundle[] = cachedBundles.filter(
-    (b) =>
-      allLiveBundleIdsLower.has(b.gamekey.toLowerCase()) &&
-      (!targetBundleKeys || targetBundleKeys.has(b.gamekey.toLowerCase())),
-  );
+  const liveBundles: Bundle[] = cachedBundles.filter((b) => {
+    const lowerKey = b.gamekey.toLowerCase();
+    if (idsToFetchLower.has(lowerKey)) return false;
+    if (targetBundleKeys && !targetBundleKeys.has(lowerKey)) return false;
+    if (isCompleteLiveCatalog && !allLiveBundleIdsLower.has(lowerKey)) {
+      return false;
+    }
+    return true;
+  });
 
-  let bundlesFlushPromise: Promise<void> | undefined;
   if (idsToFetch.length > 0) {
     const headers = getRequestHeaders(options);
     const progressBar: SingleBarWrapper = progress.create(
@@ -2117,7 +2037,20 @@ export async function getAllBundles(
         file: "Bundles",
       },
     );
-    let newlyFetchedSinceCheckpoint = 0;
+    let journalChain: Promise<void> = Promise.resolve();
+    const appendToCheckpoint = (bundle: Bundle) => {
+      if (options.dryRun || !checkpointPath) return;
+      const line = `${JSON.stringify(bundle)}\n`;
+      journalChain = journalChain
+        .catch(() => {})
+        .then(() =>
+          Deno.writeTextFile(checkpointPath, line, {
+            append: true,
+            create: true,
+          })
+        )
+        .catch(() => {});
+    };
 
     for (const bundleId of idsToFetch) {
       queues.orderInfo.add(async () => {
@@ -2130,7 +2063,6 @@ export async function getAllBundles(
               headers,
             );
           } catch (fetchErr) {
-            // If user passed a bare UUID for a Choice `group/<uuid>` bundle, retry with `group/` prefix
             if (
               allTargetsAreExplicitUuids &&
               !bundleId.startsWith("group/") &&
@@ -2147,39 +2079,14 @@ export async function getAllBundles(
             }
           }
           liveBundles.push(bundleDetails);
-          newlyFetchedSinceCheckpoint++;
-          if (
-            !options.dryRun &&
-            !targetBundleKeys &&
-            newlyFetchedSinceCheckpoint >= 40 &&
-            !bundlesFlushPromise
-          ) {
-            newlyFetchedSinceCheckpoint = 0;
-            const retainedForCheckpoint = mergeUnmigratedLegacyBundles(
-              liveBundles,
-              legacyPool,
-              allLiveTitlesLower,
-            );
-            const snapshot = [...liveBundles, ...retainedForCheckpoint];
-            bundlesFlushPromise = writeJsonFile(
-              options.downloadFolder,
-              "bundles.json",
-              snapshot,
-            )
-              .catch(() => {})
-              .finally(() => {
-                bundlesFlushPromise = undefined;
-              });
-          }
+          appendToCheckpoint(bundleDetails);
         } catch (err) {
           const priorCached = priorMigratedByKey.get(bundleId.toLowerCase());
           if (priorCached) {
-            // Preserve prior cached metadata on --force-update partial failure
             liveBundles.push(priorCached);
           }
           const failedTitle = liveTitleById.get(bundleId);
           if (failedTitle && !priorCached) {
-            // Allow legacyPool fallback for this run so clean() protects any local files from this bundle
             allLiveTitlesLower.delete(failedTitle);
           }
           progress.log(
@@ -2196,6 +2103,7 @@ export async function getAllBundles(
     }
 
     await queues.orderInfo.done();
+    await journalChain;
     progressBar.stop();
     progress.remove(progressBar);
   }
@@ -2217,18 +2125,21 @@ export async function getAllBundles(
 
   if (filteredLegacy.length > 0 && !targetBundleKeys) {
     progress.log(
-      `Preserved ${filteredLegacy.length} unmigrated legacy bundle(s) from local cache alongside ${allLiveBundleIds.size} migrated Humble library bundles`,
+      `Preserved ${filteredLegacy.length} unmigrated legacy bundle(s) from local cache alongside ${
+        Math.max(allLiveBundleIds.size, liveBundles.length)
+      } migrated Humble library bundles`,
     );
   }
 
   totals.bundles = targetBundleKeys
     ? liveBundles.length + filteredLegacy.length
-    : allLiveBundleIds.size + filteredLegacy.length;
+    : Math.max(allLiveBundleIds.size, liveBundles.length) +
+      filteredLegacy.length;
 
   const combinedBundles = [...liveBundles, ...filteredLegacy];
 
   if (!options.dryRun && (idsToFetch.length > 0 || diskMainHadLegacy)) {
-    if (targetBundleKeys) {
+    if (targetBundleKeys || !isCompleteLiveCatalog) {
       const mergedMap = new Map<string, Bundle>();
       for (const b of existingDiskBundles) {
         if (b.gamekey) {
@@ -2237,19 +2148,20 @@ export async function getAllBundles(
       }
       for (const b of liveBundles) mergedMap.set(b.gamekey.toLowerCase(), b);
       for (const b of filteredLegacy) mergedMap.set(b.gamekey.toLowerCase(), b);
-      if (bundlesFlushPromise) await bundlesFlushPromise;
       await writeJsonFile(
         options.downloadFolder,
         "bundles.json",
         [...mergedMap.values()],
       );
     } else {
-      if (bundlesFlushPromise) await bundlesFlushPromise;
       await writeJsonFile(
         options.downloadFolder,
         "bundles.json",
         combinedBundles,
       );
+    }
+    if (checkpointPath) {
+      await Deno.remove(checkpointPath).catch(() => {});
     }
   }
 
@@ -2481,115 +2393,7 @@ export async function getTroveURL(
   return new URL(signed);
 }
 
-export type WebhookFormat = "generic" | "discord" | "slack" | "ntfy" | "gotify";
-
-/**
- * Formats a completion webhook payload & headers for generic JSON, Discord, Slack, ntfy, or Gotify.
- */
-export function buildWebhookRequest(
-  command: string,
-  totals: Totals,
-  format: WebhookFormat = "generic",
-  customHeaders?: string[],
-): { body: string; headers: Headers } {
-  const failedCount = totals.failedDownloads?.length ?? 0;
-  const transferred = totals.downloadedBytes
-    ? ` (${formatBytes(totals.downloadedBytes)})`
-    : "";
-  const summaryLine =
-    `Humble Bundle "${command}" completed: ${totals.doneDownloads}/${totals.downloads} downloaded${transferred}, ${totals.bundles} bundles, ${failedCount} failed.`;
-
-  const headers = new Headers();
-  headers.set("User-Agent", userAgent);
-  let body: string;
-
-  switch (format) {
-    case "discord":
-      headers.set("Content-Type", "application/json");
-      body = JSON.stringify({
-        content: summaryLine,
-        embeds: [
-          {
-            title: `Humble Bundle Sync (${command})`,
-            color: failedCount > 0 ? 0xe67e22 : 0x2ecc71,
-            fields: [
-              { name: "Bundles", value: String(totals.bundles), inline: true },
-              {
-                name: "Downloaded",
-                value: `${totals.doneDownloads}/${totals.downloads}`,
-                inline: true,
-              },
-              { name: "Failed", value: String(failedCount), inline: true },
-              ...(totals.downloadedBytes
-                ? [{
-                  name: "Transferred",
-                  value: formatBytes(totals.downloadedBytes),
-                  inline: true,
-                }]
-                : []),
-            ],
-            timestamp: new Date().toISOString(),
-          },
-        ],
-      });
-      break;
-    case "slack":
-      headers.set("Content-Type", "application/json");
-      body = JSON.stringify({
-        text: summaryLine,
-        blocks: [
-          {
-            type: "section",
-            text: { type: "mrkdwn", text: `*${summaryLine}*` },
-          },
-        ],
-      });
-      break;
-    case "ntfy":
-      headers.set("Content-Type", "text/plain; charset=utf-8");
-      headers.set("Title", `Humble Bundle Sync (${command})`);
-      headers.set(
-        "Tags",
-        failedCount > 0 ? "warning" : "books,white_check_mark",
-      );
-      body = summaryLine;
-      break;
-    case "gotify":
-      headers.set("Content-Type", "application/json");
-      body = JSON.stringify({
-        title: `Humble Bundle Sync (${command})`,
-        message: summaryLine,
-        priority: failedCount > 0 ? 7 : 4,
-      });
-      break;
-    default:
-      headers.set("Content-Type", "application/json");
-      body = JSON.stringify({
-        event: "humblebundle.sync.completed",
-        command,
-        timestamp: new Date().toISOString(),
-        totals,
-      });
-      break;
-  }
-
-  for (const raw of customHeaders ?? []) {
-    const idx = raw.indexOf(":");
-    if (idx > 0) {
-      const name = raw.slice(0, idx).trim();
-      const val = raw.slice(idx + 1).trim();
-      if (name) headers.set(name, val);
-    }
-  }
-
-  return { body, headers };
-}
-
-/**
- * Posts a run-completion payload to `webhookUrl` (for triggering Komga/Kavita/Audiobookshelf
- * scans or Discord/Slack/ntfy/Gotify notifications). Never throws on network or HTTP errors.
- */
-export async function sendCompletionWebhook(
+export function sendCompletionWebhook(
   webhookUrl: string,
   command: string,
   totals: Totals,
@@ -2597,42 +2401,15 @@ export async function sendCompletionWebhook(
   customHeaders?: string[],
   webhookFormat: WebhookFormat = "generic",
 ): Promise<boolean> {
-  try {
-    const { body, headers } = buildWebhookRequest(
-      command,
-      totals,
-      webhookFormat,
-      customHeaders,
-    );
-    const resp = await fetchWithRetry(
-      webhookUrl,
-      {
-        method: "POST",
-        headers,
-        body,
-      },
-      2,
-    );
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      progressLog(
-        progress,
-        `Warning: Webhook returned HTTP ${resp.status} ${resp.statusText}`,
-      );
-      return false;
-    }
-    await resp.body?.cancel().catch(() => {});
-    progressDebug(progress, `Sent completion webhook to ${webhookUrl}`);
-    return true;
-  } catch (err) {
-    progressLog(
-      progress,
-      `Warning: Webhook delivery failed: ${
-        err instanceof Error ? err.message : String(err)
-      }`,
-    );
-    return false;
-  }
+  return sendWebhookWithFetcher(
+    webhookUrl,
+    command,
+    totals,
+    progress,
+    customHeaders,
+    webhookFormat,
+    (url, init) => fetchWithRetry(url, init, 2),
+  );
 }
 
 export interface HumbleChoiceProduct {

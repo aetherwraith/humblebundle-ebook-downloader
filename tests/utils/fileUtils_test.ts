@@ -18,6 +18,7 @@ import {
   loadChecksumCache,
   pruneTrash,
   readJsonFile,
+  restoreTrash,
   runDoctorDiagnostics,
   walkExistingFiles,
   writeComicInfoSidecar,
@@ -26,7 +27,14 @@ import {
   writeJsonFileSync,
   writeNfoSidecar,
   writeOpfSidecar,
+  writeSeriesJsonSidecar,
 } from "../../utils/fileUtils.ts";
+import {
+  crc32,
+  verifyZipArchiveIntegrity,
+  withZipArchive,
+} from "../../utils/zipReader.ts";
+import { LOCK_FILE_NAME } from "../../utils/fsStore.ts";
 import { DownloadInfo, Options, Totals } from "../../types/general.ts";
 import { Bundle, Checksums } from "../../types/bundle.ts";
 import { MultiBarWrapper } from "../../utils/progressWrapper.ts";
@@ -1156,5 +1164,149 @@ Deno.test("findAndDedupDuplicates - detects duplicates, skips existing hardlinks
     );
     assertEquals(rescan.totalDuplicateFiles, 0);
     assertEquals(rescan.wastedBytes, 0);
+  });
+});
+
+Deno.test("clean --backup-replaced & restoreTrash - records .trash/manifest.json and restores files", async () => {
+  await withTempDir(async (dir) => {
+    const bundleDir = join(dir, "My Bundle");
+    await Deno.mkdir(bundleDir, { recursive: true });
+    const keep = join(bundleDir, "keep.epub");
+    const extra = join(bundleDir, "deleted_book.epub");
+    await Deno.writeTextFile(keep, "keep");
+    await Deno.writeTextFile(extra, "restore-me");
+
+    const totals = { removedFiles: 0, removedChecksums: 0 } as Totals;
+    await clean(
+      [{
+        filePath: keep,
+        downloadPath: bundleDir,
+        fileName: "keep.epub",
+      } as DownloadInfo],
+      {},
+      { downloadFolder: dir, backupReplaced: true } as Options,
+      totals,
+    );
+
+    assertEquals(await exists(extra), false);
+    assertEquals(
+      await exists(join(dir, ".trash", "manifest.json")),
+      true,
+    );
+
+    // Dry-run restore does not move file yet
+    const dryRes = await restoreTrash(dir, { dryRun: true });
+    assertEquals(dryRes.restored, 1);
+    assertEquals(await exists(extra), false);
+
+    // Real restore puts file back and cleans manifest
+    const realRes = await restoreTrash(dir, { dryRun: false });
+    assertEquals(realRes.restored, 1);
+    assertEquals(await exists(extra), true);
+    assertEquals(await Deno.readTextFile(extra), "restore-me");
+  });
+});
+
+Deno.test("runDoctorDiagnostics --fix - cleans stale lock, orphaned .part/.part.meta, and backs up corrupt JSON", async () => {
+  await withTempDir(async (dir) => {
+    await Deno.writeTextFile(
+      join(dir, LOCK_FILE_NAME),
+      JSON.stringify({ pid: 999_999_999, createdAt: "2020-01-01T00:00:00Z" }),
+    );
+    await Deno.writeTextFile(join(dir, "broken.pdf.part"), "partial");
+    await Deno.writeTextFile(join(dir, "broken.pdf.part.meta"), "{}");
+    await Deno.writeTextFile(join(dir, "checksums.json"), "{corrupt");
+
+    const report = await runDoctorDiagnostics({
+      downloadFolder: dir,
+      fix: true,
+      json: true,
+    } as Options);
+
+    assert(report.fixesApplied && report.fixesApplied.length >= 3);
+    assertEquals(await exists(join(dir, LOCK_FILE_NAME)), false);
+    assertEquals(await exists(join(dir, "broken.pdf.part")), false);
+    assertEquals(await exists(join(dir, "broken.pdf.part.meta")), false);
+    assertEquals(await exists(join(dir, "checksums.json")), false);
+  });
+});
+
+Deno.test("writeComicInfoSidecar (embedInCbz) & writeSeriesJsonSidecar - embeds ComicInfo.xml in CBZ and writes series.json", async () => {
+  await withTempDir(async (dir) => {
+    const enc = new TextEncoder();
+    const pageBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+    const nameBytes = enc.encode("001.jpg");
+    const checksum = crc32(pageBytes);
+    const lh = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(lh.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint32(14, checksum, true);
+    lv.setUint32(18, pageBytes.length, true);
+    lv.setUint32(22, pageBytes.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lh.set(nameBytes, 30);
+
+    const cd = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint32(16, checksum, true);
+    cv.setUint32(20, pageBytes.length, true);
+    cv.setUint32(24, pageBytes.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cd.set(nameBytes, 46);
+
+    const eocd = new Uint8Array(22);
+    const ev = new DataView(eocd.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(8, 1, true);
+    ev.setUint16(10, 1, true);
+    ev.setUint32(12, cd.length, true);
+    ev.setUint32(16, lh.length + pageBytes.length, true);
+
+    const cbzBytes = new Uint8Array(
+      lh.length + pageBytes.length + cd.length + eocd.length,
+    );
+    cbzBytes.set(lh, 0);
+    cbzBytes.set(pageBytes, lh.length);
+    cbzBytes.set(cd, lh.length + pageBytes.length);
+    cbzBytes.set(eocd, lh.length + pageBytes.length + cd.length);
+
+    const cbzPath = join(dir, "Saga Vol. 1.cbz");
+    await Deno.writeFile(cbzPath, cbzBytes);
+
+    const item: DownloadInfo = {
+      name: "Saga Vol. 1",
+      bundle: "Image Comics Bundle",
+      publisher: "Image Comics",
+      gameKey: "gk_saga",
+      machineName: "saga_1",
+      fileName: "Saga Vol. 1.cbz",
+      downloadPath: dir,
+      filePath: cbzPath,
+      url: new URL("https://example.com/saga1.cbz"),
+      structName: "CBZ",
+      date: new Date("2025-05-01T00:00:00Z"),
+    };
+
+    await writeComicInfoSidecar(item, true, true);
+    await writeSeriesJsonSidecar(item, true);
+
+    const integrity = await verifyZipArchiveIntegrity(cbzPath);
+    assertEquals(integrity.valid, true);
+    const embedded = await withZipArchive(cbzPath, async (archive) => {
+      const bytes = await archive.readEntry("ComicInfo.xml");
+      return bytes ? new TextDecoder().decode(bytes) : undefined;
+    });
+    assert(embedded?.includes("<Title>Saga Vol. 1</Title>"));
+    assert(embedded?.includes("<Number>1</Number>"));
+
+    const seriesJson = await readJsonFile<{ metadata: { name: string } }>(
+      dir,
+      "series.json",
+    );
+    assertEquals(seriesJson.metadata.name, "Image Comics Bundle");
   });
 });

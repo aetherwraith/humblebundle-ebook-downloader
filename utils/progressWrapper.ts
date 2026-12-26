@@ -37,30 +37,53 @@ export function writeRawStdout(text: string): void {
   }
 }
 
+function charDisplayWidth(cp: number): number {
+  // Zero-width combining diacritics & variation selectors
+  if (
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    cp === 0x200d
+  ) {
+    return 0;
+  }
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3ffff)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
 /**
  * Estimates terminal display width of a plain (ANSI-stripped) string,
- * counting CJK/fullwidth code points as 2 columns to avoid cursor wrap drift.
+ * counting CJK/fullwidth/emoji code points as 2 columns to avoid cursor wrap drift.
  */
 function estimateDisplayWidth(plain: string): number {
   let width = 0;
   for (const ch of plain) {
-    const cp = ch.codePointAt(0) ?? 0;
-    if (
-      (cp >= 0x1100 && cp <= 0x115f) ||
-      (cp >= 0x2e80 && cp <= 0xa4cf) ||
-      (cp >= 0xac00 && cp <= 0xd7a3) ||
-      (cp >= 0xf900 && cp <= 0xfaff) ||
-      (cp >= 0xfe10 && cp <= 0xfe6f) ||
-      (cp >= 0xff00 && cp <= 0xff60) ||
-      (cp >= 0xffe0 && cp <= 0xffe6) ||
-      (cp >= 0x20000 && cp <= 0x3ffff)
-    ) {
-      width += 2;
-    } else {
-      width += 1;
-    }
+    width += charDisplayWidth(ch.codePointAt(0) ?? 0);
   }
   return width;
+}
+
+function truncateToDisplayWidth(plain: string, maxCols: number): string {
+  let width = 0;
+  let out = "";
+  for (const ch of plain) {
+    const w = charDisplayWidth(ch.codePointAt(0) ?? 0);
+    if (width + w > maxCols) break;
+    out += ch;
+    width += w;
+  }
+  return out;
 }
 
 /**
@@ -209,7 +232,7 @@ export class MultiBarWrapper {
   ): SingleBarWrapper {
     const bar = new SingleBarWrapper(this, total, startValue, payload);
     this.bars.push(bar);
-    this.render(true);
+    this.render();
     return bar;
   }
 
@@ -217,7 +240,7 @@ export class MultiBarWrapper {
     const index = this.bars.indexOf(bar);
     if (index > -1) {
       this.bars.splice(index, 1);
-      this.render(true);
+      this.render();
     }
   }
 
@@ -308,7 +331,7 @@ export class MultiBarWrapper {
   }
 
   render(force = false) {
-    if (this.stopped) return;
+    if (this.stopped || this.quietTerminal || !this.isTerminal) return;
     const now = Date.now();
     const elapsed = now - this.lastRender;
     if (!force && elapsed < 100) {
@@ -369,7 +392,7 @@ export class MultiBarWrapper {
       const maxLen = Math.max(1, columns - 1);
       const plainSummary = stripAnsi(resolvedSummary);
       const safeSummary = estimateDisplayWidth(plainSummary) > maxLen
-        ? plainSummary.slice(0, maxLen)
+        ? truncateToDisplayWidth(plainSummary, maxLen)
         : resolvedSummary;
       lines.push(safeSummary);
     }

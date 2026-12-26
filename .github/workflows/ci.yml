@@ -1,9 +1,8 @@
 name: CI
 
+# Disabled automatic push/PR runs for personal use; trigger manually via Actions tab if needed.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   lint-and-format:

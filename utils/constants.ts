@@ -97,6 +97,21 @@ export class AuthError extends Error {
 }
 
 /**
+ * Typed CLI/config validation error so `options.ts` can be tested and invoked
+ * programmatically (e.g. from a future GUI) without calling `Deno.exit()` directly.
+ */
+export class CliOptionError extends Error {
+  readonly exitCode: number;
+  readonly showUsage: boolean;
+  constructor(message: string, exitCode = 3, showUsage = true) {
+    super(message);
+    this.name = "CliOptionError";
+    this.exitCode = exitCode;
+    this.showUsage = showUsage;
+  }
+}
+
+/**
  * Valid CLI command identifiers.
  */
 export const COMMANDS = {
@@ -119,7 +134,9 @@ export const COMMANDS = {
   export: "export",
   list: "list",
   repair: "repair",
+  restoreTrash: "restoretrash",
   search: "search",
+  serve: "serve",
   stats: "stats",
   trove: "trove",
   unclaimed: "unclaimed",
@@ -146,6 +163,14 @@ export interface CommandSchemaEntry {
   offlineCacheable?: boolean;
   allowWithoutTokenAlways?: boolean;
   allowWithoutTokenWithCache?: boolean;
+  /** Whether the command writes library state and should acquire `.humble-dl.lock`. */
+  requiresLock?: boolean;
+  /** Whether the command supports `--watch <interval>` daemon mode (default true). */
+  supportsWatch?: boolean;
+  /** Whether `--export-sums` runs automatically at the end of this command. */
+  supportsExportSums?: boolean;
+  /** Authentication requirement level. */
+  authMode?: "always" | "withoutCache" | "optional" | "never";
 }
 
 export const COMMAND_ALIASES: Record<string, string> = {
@@ -174,6 +199,10 @@ export const COMMAND_ALIASES: Record<string, string> = {
   diagnose: COMMANDS.doctor,
   dupes: COMMANDS.duplicates,
   dedup: COMMANDS.duplicates,
+  "restore-trash": COMMANDS.restoreTrash,
+  untrash: COMMANDS.restoreTrash,
+  opds: COMMANDS.serve,
+  server: COMMANDS.serve,
   "cleanup-audio": COMMANDS.cleanupAudio,
   "cleanup-ebooks": COMMANDS.cleanupEbooks,
   "cleanup-trash": COMMANDS.cleanupTrash,
@@ -184,32 +213,59 @@ export const COMMAND_ALIASES: Record<string, string> = {
 export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
   [COMMANDS.ebooks]: {
     description: "Download ebooks with format prioritization (Default)",
+    requiresLock: true,
+    supportsWatch: true,
+    supportsExportSums: true,
+    authMode: "always",
   },
   [COMMANDS.audio]: {
     description:
       "Download soundtracks and audiobooks with audio format prioritization",
+    requiresLock: true,
+    supportsWatch: true,
+    supportsExportSums: true,
+    authMode: "always",
   },
   [COMMANDS.videos]: {
     description:
       "Download videos and comedy specials with quality prioritization",
+    requiresLock: true,
+    supportsWatch: true,
+    supportsExportSums: true,
+    authMode: "always",
   },
   [COMMANDS.all]: {
     description: "Download all items matching selected platforms",
+    requiresLock: true,
+    supportsWatch: true,
+    supportsExportSums: true,
+    authMode: "always",
   },
   [COMMANDS.trove]: {
     description: "Download Humble Trove catalog items",
+    requiresLock: true,
+    supportsWatch: true,
+    supportsExportSums: true,
+    authMode: "always",
   },
   [COMMANDS.verify]: {
     description:
       "Re-hash local files from disk to verify integrity against Humble Bundle",
     readOnly: true,
+    requiresLock: true,
+    supportsWatch: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
+    authMode: "withoutCache",
   },
   [COMMANDS.repair]: {
     description:
       "Verify local files and automatically re-download missing/corrupted files",
     readOnly: true,
+    requiresLock: true,
+    supportsWatch: true,
+    supportsExportSums: true,
+    authMode: "always",
   },
   [COMMANDS.bundles]: {
     description:
@@ -219,6 +275,8 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     printsJsonDirectly: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
   },
   [COMMANDS.details]: {
     description:
@@ -228,6 +286,8 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     printsJsonDirectly: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
   },
   [COMMANDS.search]: {
     description:
@@ -238,6 +298,8 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     printsJsonDirectly: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
   },
   [COMMANDS.choices]: {
     description:
@@ -246,6 +308,8 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     skipChecksumSave: true,
     skipChecksumLoad: true,
     printsJsonDirectly: true,
+    supportsWatch: false,
+    authMode: "always",
   },
   [COMMANDS.unclaimed]: {
     description:
@@ -256,6 +320,8 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     printsJsonDirectly: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
   },
   [COMMANDS.stats]: {
     description:
@@ -265,6 +331,8 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     printsJsonDirectly: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
   },
   [COMMANDS.list]: {
     description: "Alias for stats",
@@ -273,24 +341,43 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     printsJsonDirectly: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
   },
   [COMMANDS.export]: {
     description:
       "Export searchable catalog.json, catalog.csv, and optional OPDS 1.2 feed (--opds)",
     readOnly: true,
+    requiresLock: true,
     skipChecksumSave: true,
     skipChecksumLoad: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
+    supportsWatch: true,
+    supportsExportSums: true,
+    authMode: "withoutCache",
+  },
+  [COMMANDS.serve]: {
+    description:
+      "Serve local OPDS 1.2 catalog feed and library files over HTTP (--port, --host)",
+    readOnly: true,
+    skipChecksumSave: true,
+    skipChecksumLoad: true,
+    offlineCacheable: true,
+    allowWithoutTokenWithCache: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
   },
   [COMMANDS.doctor]: {
     description:
-      "Run local health checks on config, cookies, folder permissions, caches, and free disk space",
+      "Run local health checks on config, cookies, folder permissions, caches, and free disk space (--fix to auto-repair)",
     readOnly: true,
     skipChecksumSave: true,
     skipChecksumLoad: true,
     printsJsonDirectly: true,
     allowWithoutTokenAlways: true,
+    supportsWatch: false,
+    authMode: "optional",
   },
   [COMMANDS.duplicates]: {
     description:
@@ -299,50 +386,85 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     skipChecksumSave: true,
     printsJsonDirectly: true,
     allowWithoutTokenAlways: true,
+    supportsWatch: false,
+    authMode: "never",
   },
   [COMMANDS.checksums]: {
     description:
       "Calculate and cache checksums of all existing files in download folder",
     readOnly: true,
+    requiresLock: true,
     allowWithoutTokenAlways: true,
+    supportsWatch: true,
+    supportsExportSums: true,
+    authMode: "never",
   },
   [COMMANDS.cleanup]: {
     description:
       "Organize files and delete items no longer part of your bundles",
     cleanupOnly: true,
+    requiresLock: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
+    supportsWatch: true,
+    authMode: "withoutCache",
   },
   [COMMANDS.cleanupAudio]: {
     description: "Clean up audio downloads specifically",
     cleanupOnly: true,
+    requiresLock: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
+    supportsWatch: true,
+    authMode: "withoutCache",
   },
   [COMMANDS.cleanupEbooks]: {
     description: "Clean up ebook downloads specifically",
     cleanupOnly: true,
+    requiresLock: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
+    supportsWatch: true,
+    authMode: "withoutCache",
   },
   [COMMANDS.cleanupTrash]: {
     description: "Prune or empty files in <downloadFolder>/.trash/",
     readOnly: true,
+    requiresLock: true,
     skipChecksumSave: true,
     skipChecksumLoad: true,
     allowWithoutTokenAlways: true,
+    supportsWatch: false,
+    authMode: "never",
+  },
+  [COMMANDS.restoreTrash]: {
+    description:
+      "Restore files moved to <downloadFolder>/.trash/ back to their original paths",
+    readOnly: true,
+    requiresLock: true,
+    skipChecksumSave: true,
+    skipChecksumLoad: true,
+    allowWithoutTokenAlways: true,
+    supportsWatch: false,
+    authMode: "never",
   },
   [COMMANDS.cleanupTrove]: {
     description: "Clean up Trove downloads",
     cleanupOnly: true,
+    requiresLock: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
+    supportsWatch: true,
+    authMode: "withoutCache",
   },
   [COMMANDS.cleanupVideos]: {
     description: "Clean up video downloads specifically",
     cleanupOnly: true,
+    requiresLock: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
+    supportsWatch: true,
+    authMode: "withoutCache",
   },
   [COMMANDS.completions]: {
     description: "Generate shell tab-completions (bash, zsh, fish)",
@@ -350,6 +472,8 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     skipChecksumSave: true,
     skipChecksumLoad: true,
     allowWithoutTokenAlways: true,
+    supportsWatch: false,
+    authMode: "never",
   },
 };
 
@@ -631,7 +755,7 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   outputTemplate: {
     type: "string",
     description:
-      "Custom path template using {bundle}, {publisher}, {product}, {title}, {platform}, {format}, {ext}, {year}, {month}, {day}, {date}, {gamekey}, {filename}",
+      "Custom path template using {bundle}, {publisher}, {author}, {series}, {isbn}, {product}, {title}, {platform}, {format}, {ext}, {year}, {month}, {day}, {date}, {gamekey}, {filename}",
   },
   json: {
     type: "boolean",
@@ -639,7 +763,7 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     alias: "j",
     noSave: true,
     description:
-      "Output machine-readable JSON to stdout (for stats, list, bundles, unclaimed, verify, doctor, diff)",
+      "Output machine-readable JSON to stdout (stats, list, bundles, details, search, choices, unclaimed, duplicates, verify, doctor, diff, show-config, check-auth, version)",
   },
   verbose: {
     type: "boolean",
@@ -837,7 +961,54 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     type: "string",
     noSave: true,
     description:
-      "Import Humble Bundle cookies directly from a local browser profile (e.g. firefox, firefox:default-release, chrome, chromium, brave, edge, vivaldi, opera, librewolf, zen)",
+      "Import Humble Bundle cookies directly from a local browser profile (firefox, librewolf, waterfox, floorp, zen, chrome, chromium, brave, edge, vivaldi, opera; optional :profile or :path)",
+  },
+  publisher: {
+    type: "string",
+    noSave: true,
+    description:
+      'Case-insensitive substring or regex to filter items by publisher/payee name (e.g. "O\'Reilly|No Starch")',
+  },
+  fix: {
+    type: "boolean",
+    default: false,
+    noSave: true,
+    description:
+      "Auto-repair stale lockfiles, orphaned .part files, and corrupt cache backups during `doctor`",
+  },
+  embedComicInfo: {
+    type: "boolean",
+    default: false,
+    noSave: true,
+    description:
+      "Embed ComicInfo.xml directly inside downloaded .cbz comic archives (pure Deno, no recompression)",
+  },
+  seriesJson: {
+    type: "boolean",
+    default: false,
+    noSave: true,
+    description:
+      "Generate Komga/Kavita folder-level series.json metadata alongside bundle folders",
+  },
+  port: {
+    type: "number",
+    default: 8080,
+    noSave: true,
+    description: "Port for the built-in OPDS/library HTTP server (`serve`)",
+  },
+  host: {
+    type: "string",
+    default: "127.0.0.1",
+    noSave: true,
+    description:
+      "Bind address for the built-in OPDS/library HTTP server (`serve`, default 127.0.0.1)",
+  },
+  sqlite: {
+    type: "boolean",
+    default: false,
+    noSave: true,
+    description:
+      "Sync and query a local SQLite FTS5 catalog database (<downloadFolder>/library.db)",
   },
 };
 
