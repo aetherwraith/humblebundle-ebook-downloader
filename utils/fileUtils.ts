@@ -32,6 +32,7 @@ import {
   normalizeBundleKey,
   parseSize,
 } from "./generic.ts";
+import { getHashBackendInfo } from "./hasher.ts";
 import {
   MultiBarWrapper,
   progressLog,
@@ -1594,6 +1595,15 @@ export async function runDoctorDiagnostics(
       detail: `${formatBytes(freeBytes)} available`,
     });
   }
+
+  // 7. Hardware checksum acceleration status
+  const hashInfo = getHashBackendInfo();
+  checks.push({
+    name: "hashEngines",
+    status: "ok",
+    detail:
+      `SHA-1=${hashInfo.sha1Streaming}, MD5=${hashInfo.md5}, CRC-32=${hashInfo.crc32}`,
+  });
 
   const healthy = !checks.some((c) => c.status === "error");
   const report: DoctorReport = {

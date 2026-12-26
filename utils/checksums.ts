@@ -1,5 +1,3 @@
-import { crypto } from "@std/crypto";
-import { encodeHex } from "@std/encoding/hex";
 import { yellow } from "@std/fmt/colors";
 import { dirname, relative, resolve } from "@std/path";
 import { getExtractedDirPath, isExtractableArchive } from "./archives.ts";
@@ -11,6 +9,7 @@ import {
   renameWithWindowsRetry,
 } from "./fsStore.ts";
 import { stripFileExtension } from "./generic.ts";
+import { createStreamHasher, hashBuffer } from "./hasher.ts";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
 import { StreamProgress } from "./streamProgress.ts";
 import {
@@ -113,9 +112,12 @@ export function getChecksumEntry(
   return checksums[cacheKey] ?? checksums[fileName];
 }
 
+const ONE_SHOT_HASH_MAX_BYTES = 16 * 1024 * 1024;
+
 /**
- * Computes SHA-1 and/or MD5 hashes from a readable byte stream.
- * If only one algorithm is requested, avoids teeing the stream for lower memory & CPU overhead.
+ * Computes SHA-1 and/or MD5 hashes from a readable byte stream in a single pass
+ * without `ReadableStream.tee()`, using hardware-accelerated SHA-1 (OpenSSL FFI when
+ * available) and native Rust MD5 (`node:crypto`).
  *
  * @param stream ReadableStream of file chunks
  * @param hashOptions Optional flags indicating which hashes to compute (defaults to both)
@@ -125,44 +127,31 @@ export async function computeFileHash(
   stream: ReadableStream<Uint8Array>,
   hashOptions: HashOptions = { sha1: true, md5: true },
 ): Promise<Checksums> {
-  const needSha1 = hashOptions.sha1 ?? true;
-  const needMd5 = hashOptions.md5 ?? true;
-
-  if (needSha1 && !needMd5) {
-    const shaHashBuffer = await crypto.subtle.digest(
-      "SHA-1",
-      stream as unknown as AsyncIterable<BufferSource>,
-    );
-    return { sha1: encodeHex(shaHashBuffer) };
+  const hasher = createStreamHasher(hashOptions);
+  const reader = stream.getReader();
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        hasher.update(value);
+      }
+    }
+    return await hasher.digest();
+  } catch (err) {
+    hasher.dispose();
+    await reader.cancel(err).catch(() => {});
+    throw err;
+  } finally {
+    hasher.dispose();
+    reader.releaseLock();
   }
-
-  if (needMd5 && !needSha1) {
-    const md5HashBuffer = await crypto.subtle.digest(
-      "MD5",
-      stream as unknown as AsyncIterable<BufferSource>,
-    );
-    return { md5: encodeHex(md5HashBuffer) };
-  }
-
-  const [shaStream, md5Stream] = stream.tee();
-  const [shaHashBuffer, md5HashBuffer] = await Promise.all([
-    crypto.subtle.digest(
-      "SHA-1",
-      shaStream as unknown as AsyncIterable<BufferSource>,
-    ),
-    crypto.subtle.digest(
-      "MD5",
-      md5Stream as unknown as AsyncIterable<BufferSource>,
-    ),
-  ]);
-  return {
-    sha1: encodeHex(shaHashBuffer),
-    md5: encodeHex(md5HashBuffer),
-  };
 }
 
 /**
  * Calculates the checksum of a file on disk while displaying progress.
+ * Uses a fast single-read hardware WebCrypto/OpenSSL path for files <= 16 MiB
+ * and constant-memory streaming for larger files.
  *
  * @param file Absolute or relative path to the file
  * @param progress MultiBarWrapper instance to display hashing progress
@@ -178,6 +167,12 @@ export async function checksum(
 ): Promise<Checksums> {
   const filePath = resolve(file);
   const size = knownSize ?? (await Deno.stat(filePath)).size;
+
+  if (size <= ONE_SHOT_HASH_MAX_BYTES) {
+    const bytes = await Deno.readFile(filePath);
+    return await hashBuffer(bytes, hashOptions);
+  }
+
   const fileStream = await Deno.open(filePath, { read: true });
   try {
     const pipedStreams = fileStream.readable.pipeThrough(

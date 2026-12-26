@@ -1,10 +1,9 @@
 import { newQueue } from "@henrygd/queue";
 import { retry, RetryError } from "@std/async";
-import { crypto } from "@std/crypto";
-import { encodeHex } from "@std/encoding/hex";
 import { cyan } from "@std/fmt/colors";
 import { resolve } from "@std/path/resolve";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
+import { createStreamHasher } from "./hasher.ts";
 import {
   cleanupActiveStagingDirsSync,
   extractArchiveDetailed,
@@ -176,8 +175,8 @@ async function writeAllToFsFile(
 
 /**
  * Single-pass streaming writer + hasher: reads chunks from `downloadStream`,
- * writes directly to `saveFile`, and feeds requested SHA-1 / MD5 digest streams
- * concurrently without `ReadableStream.tee()` buffering or locked-branch leaks.
+ * writes directly to `saveFile`, and hashes SHA-1 (hardware OpenSSL FFI when
+ * available) / MD5 (native Rust `node:crypto`) inline without `ReadableStream.tee()`.
  */
 async function writeAndHashSinglePass(
   downloadStream: ReadableStream<Uint8Array>,
@@ -185,39 +184,7 @@ async function writeAndHashSinglePass(
   hashOptions: HashOptions,
   onAbort?: () => void,
 ): Promise<Checksums> {
-  const needSha1 = hashOptions.sha1 ?? true;
-  const needMd5 = hashOptions.md5 ?? true;
-
-  let sha1Ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
-  let md5Ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
-
-  const sha1Promise = needSha1
-    ? crypto.subtle.digest(
-      "SHA-1",
-      new ReadableStream<Uint8Array>({
-        start(c) {
-          sha1Ctrl = c;
-        },
-      }) as unknown as AsyncIterable<BufferSource>,
-    )
-    : undefined;
-
-  const md5Promise = needMd5
-    ? crypto.subtle.digest(
-      "MD5",
-      new ReadableStream<Uint8Array>({
-        start(c) {
-          md5Ctrl = c;
-        },
-      }) as unknown as AsyncIterable<BufferSource>,
-    )
-    : undefined;
-
-  // Attach no-op rejection handlers before streaming so mid-stream aborts
-  // never trigger unhandled rejection warnings before Promise.allSettled runs.
-  sha1Promise?.catch(() => {});
-  md5Promise?.catch(() => {});
-
+  const hasher = createStreamHasher(hashOptions);
   const reader = downloadStream.getReader();
   try {
     while (true) {
@@ -225,40 +192,17 @@ async function writeAndHashSinglePass(
       if (done) break;
       if (value && value.byteLength > 0) {
         await writeAllToFsFile(saveFile, value);
-        sha1Ctrl?.enqueue(value);
-        md5Ctrl?.enqueue(value);
+        hasher.update(value);
       }
     }
-    sha1Ctrl?.close();
-    md5Ctrl?.close();
-
-    const [shaBuf, md5Buf] = await Promise.all([
-      sha1Promise ?? Promise.resolve(undefined),
-      md5Promise ?? Promise.resolve(undefined),
-    ]);
-    const result: Checksums = {};
-    if (shaBuf) result.sha1 = encodeHex(shaBuf);
-    if (md5Buf) result.md5 = encodeHex(md5Buf);
-    return result;
+    return await hasher.digest();
   } catch (err) {
     onAbort?.();
-    try {
-      sha1Ctrl?.error(err);
-    } catch {
-      // ignore
-    }
-    try {
-      md5Ctrl?.error(err);
-    } catch {
-      // ignore
-    }
+    hasher.dispose();
     await reader.cancel(err).catch(() => {});
-    await Promise.allSettled([
-      sha1Promise ?? Promise.resolve(),
-      md5Promise ?? Promise.resolve(),
-    ]);
     throw err;
   } finally {
+    hasher.dispose();
     reader.releaseLock();
   }
 }
