@@ -1,5 +1,7 @@
 import { dirname, isAbsolute, relative, resolve } from "@std/path";
 import { renameWithWindowsRetry } from "./fsStore.ts";
+import { crc32, crc32Update } from "./hasher.ts";
+export { crc32, crc32Update };
 
 /**
  * Pure-Deno ZIP Central Directory reader, CRC-32 verifier, ZIP64 parser,
@@ -54,31 +56,6 @@ const STREAM_CHUNK_SIZE = 64 * 1024;
 const utf8Decoder = new TextDecoder("utf-8");
 const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
 const latin1Decoder = new TextDecoder("iso-8859-1");
-
-// Standard IEEE 802.3 CRC-32 lookup table
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let k = 0; k < 8; k++) {
-      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    }
-    table[i] = c >>> 0;
-  }
-  return table;
-})();
-
-export function crc32Update(crc: number, data: Uint8Array): number {
-  let c = (crc ^ 0xffffffff) >>> 0;
-  for (let i = 0; i < data.byteLength; i++) {
-    c = CRC32_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-export function crc32(data: Uint8Array): number {
-  return crc32Update(0, data);
-}
 
 /**
  * Reads up to `length` bytes from `file` starting at `offset`.
