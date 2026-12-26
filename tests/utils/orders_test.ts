@@ -1500,3 +1500,116 @@ Deno.test("filterVideos & filterAudio - omits orphan companions on unmatched qua
   assertEquals(audioRes.length, 1);
   assertEquals(audioRes[0].fileName, "ost.zip");
 });
+
+Deno.test("filterEbooks & filterBundles - applies per-bundle rules for format, dedup, outputTemplate, and sidecars", () => {
+  const bundles: Bundle[] = [
+    {
+      gamekey: "gk_comics",
+      created: "2026-02-01T00:00:00Z",
+      product: { human_name: "Image Comics Mega Bundle", machine_name: "ic" },
+      subproducts: [
+        {
+          human_name: "Saga Vol. 1",
+          machine_name: "saga_1",
+          url: "",
+          payee: { human_name: "Image Comics", machine_name: "image" },
+          downloads: [
+            {
+              platform: Platform.Ebook,
+              machine_name: "saga_dl",
+              download_struct: [
+                {
+                  name: "PDF",
+                  file_size: 200,
+                  url: { web: "https://dl.humble.com/saga1.pdf" },
+                },
+                {
+                  name: "CBZ",
+                  file_size: 300,
+                  url: { web: "https://dl.humble.com/saga1.cbz" },
+                },
+                {
+                  name: "EPUB",
+                  file_size: 150,
+                  url: { web: "https://dl.humble.com/saga1.epub" },
+                },
+              ],
+            } as unknown as Bundle["subproducts"][0]["downloads"][0],
+          ],
+        } as unknown as Bundle["subproducts"][0],
+      ],
+    } as unknown as Bundle,
+    {
+      gamekey: "gk_tech",
+      created: "2026-02-02T00:00:00Z",
+      product: { human_name: "O'Reilly Systems Bundle", machine_name: "or" },
+      subproducts: [
+        {
+          human_name: "Rust Programming",
+          machine_name: "rust_prog",
+          url: "",
+          payee: { human_name: "O'Reilly", machine_name: "oreilly" },
+          downloads: [
+            {
+              platform: Platform.Ebook,
+              machine_name: "rust_dl",
+              download_struct: [
+                {
+                  name: "PDF",
+                  file_size: 400,
+                  url: { web: "https://dl.humble.com/rust.pdf" },
+                },
+                {
+                  name: "EPUB",
+                  file_size: 100,
+                  url: { web: "https://dl.humble.com/rust.epub" },
+                },
+              ],
+            } as unknown as Bundle["subproducts"][0]["downloads"][0],
+          ],
+        } as unknown as Bundle["subproducts"][0],
+      ],
+    } as unknown as Bundle,
+  ];
+
+  const totals = { preFilteredDownloads: 0, filteredDownloads: 0 } as Totals;
+  const options = {
+    downloadFolder: "/tmp/lib",
+    platform: [Platform.Ebook],
+    format: ["pdf", "epub"],
+    dedup: true,
+    bundleFolders: true,
+    productFolders: true,
+    humanFileNames: false,
+    rules: [
+      {
+        match: "image comics",
+        format: ["cbz"],
+        comicInfo: true,
+        covers: true,
+        outputTemplate: "Comics/{product}.{ext}",
+      },
+      {
+        match: "o'reilly",
+        format: ["epub", "pdf"],
+        dedup: false,
+        opf: true,
+      },
+    ],
+  } as Options;
+
+  const ebooks = filterEbooks(bundles, options, totals, mockProgress);
+  assertEquals(ebooks.length, 3);
+
+  const saga = ebooks.find((d) => d.machineName === "saga_1");
+  assertEquals(saga?.fileName, "Saga Vol. 1.cbz");
+  assertEquals(saga?.filePath, "/tmp/lib/Comics/Saga Vol. 1.cbz");
+  assertEquals(saga?.ruleOverrides, { comicInfo: true, covers: true });
+
+  const rustItems = ebooks.filter((d) => d.machineName === "rust_prog");
+  assertEquals(rustItems.map((d) => d.fileName).sort(), [
+    "rust.epub",
+    "rust.pdf",
+  ]);
+  assertEquals(rustItems[0].ruleOverrides, { opf: true });
+});

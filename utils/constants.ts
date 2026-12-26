@@ -63,6 +63,20 @@ export const SUPPORTED_BUNDLE_FIELDS = [
   "claimed",
   "legacy",
 ] as const;
+export const SUPPORTED_EXPORT_SUMS = ["sha1", "md5", "both"] as const;
+export const SUPPORTED_BROWSERS = [
+  "firefox",
+  "librewolf",
+  "waterfox",
+  "floorp",
+  "zen",
+  "chrome",
+  "chromium",
+  "brave",
+  "edge",
+  "vivaldi",
+  "opera",
+] as const;
 
 export const optionsFileName = "options.json";
 export const cacheFileName = "checksums.json";
@@ -100,6 +114,7 @@ export const COMMANDS = {
   completions: "completions",
   details: "details",
   doctor: "doctor",
+  duplicates: "duplicates",
   ebooks: "ebooks",
   export: "export",
   list: "list",
@@ -157,6 +172,8 @@ export const COMMAND_ALIASES: Record<string, string> = {
   find: COMMANDS.search,
   diag: COMMANDS.doctor,
   diagnose: COMMANDS.doctor,
+  dupes: COMMANDS.duplicates,
+  dedup: COMMANDS.duplicates,
   "cleanup-audio": COMMANDS.cleanupAudio,
   "cleanup-ebooks": COMMANDS.cleanupEbooks,
   "cleanup-trash": COMMANDS.cleanupTrash,
@@ -272,6 +289,14 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     readOnly: true,
     skipChecksumSave: true,
     skipChecksumLoad: true,
+    printsJsonDirectly: true,
+    allowWithoutTokenAlways: true,
+  },
+  [COMMANDS.duplicates]: {
+    description:
+      "Find identical files across bundles and optionally replace duplicates with hardlinks (--dedup-disk)",
+    readOnly: true,
+    skipChecksumSave: true,
     printsJsonDirectly: true,
     allowWithoutTokenAlways: true,
   },
@@ -788,6 +813,31 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     noSave: true,
     description:
       "Select specific 1-based item indices or ranges to download (e.g. -i 1,3,5-10; matches `details` numbering when used with -k)",
+  },
+  watch: {
+    type: "string",
+    noSave: true,
+    description:
+      "Run continuously in watch/daemon mode at this interval (e.g. 6h, 30m, 1d; minimum 1m)",
+  },
+  dedupDisk: {
+    type: "boolean",
+    default: false,
+    noSave: true,
+    description:
+      "Replace duplicate files on disk with hardlinks to save space (for the `duplicates` command)",
+  },
+  exportSums: {
+    type: "string",
+    noSave: true,
+    description:
+      "Export GNU coreutils checksum manifests (SHA1SUMS / MD5SUMS): sha1, md5, or both (for `checksums` or `export`)",
+  },
+  cookiesFromBrowser: {
+    type: "string",
+    noSave: true,
+    description:
+      "Import Humble Bundle cookies directly from a local browser profile (e.g. firefox, firefox:default-release, chrome, chromium, brave, edge, vivaldi, opera, librewolf, zen)",
   },
 };
 

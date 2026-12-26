@@ -396,3 +396,68 @@ Deno.test("parseItemIndexRanges & new commands - validates choices, details, sea
   assert(bash.includes("--field"));
   assert(bash.includes("--items"));
 });
+
+Deno.test("applyConfigAndEnv - parses and validates .humblerc.json rules and profile rules", () => {
+  const opts = {
+    downloadFolder: "/tmp/out",
+    authToken: "tok",
+    format: [...DEFAULT_FORMATS],
+    audioFormat: [...DEFAULT_AUDIO_FORMATS],
+    videoQuality: ["best"],
+    platform: ["ebook"],
+    parallel: 5,
+    dedup: true,
+    bundleFolders: true,
+    productFolders: true,
+    humanFileNames: false,
+    profile: "comics",
+  } as Options;
+
+  applyConfigAndEnv(opts, [], {}, {
+    rules: [
+      { match: "o'reilly", format: ["epub"] },
+    ],
+    profiles: {
+      comics: {
+        rules: [
+          {
+            match: "image|dark horse",
+            format: ["cb?"],
+            "comic-info": true,
+            "output-template": "Comics/{bundle}/{product}.{ext}",
+          } as unknown as NonNullable<Options["rules"]>[number],
+        ],
+      },
+    },
+  });
+
+  assertEquals(opts.rules?.length, 1);
+  assertEquals(opts.rules?.[0].match, "image|dark horse");
+  assertEquals(opts.rules?.[0].format, ["cb?"]);
+  assertEquals(opts.rules?.[0].comicInfo, true);
+  assertEquals(
+    opts.rules?.[0].outputTemplate,
+    "Comics/{bundle}/{product}.{ext}",
+  );
+});
+
+Deno.test("generateShellCompletion - includes duplicates, --watch, --dedup-disk, --export-sums, --cookies-from-browser", () => {
+  for (const shell of ["bash", "zsh", "fish"]) {
+    const script = generateShellCompletion(shell);
+    const prefix = shell === "fish" ? "-l " : "--";
+    assert(script.includes("duplicates"), `${shell} missing duplicates`);
+    assert(script.includes(`${prefix}watch`), `${shell} missing watch`);
+    assert(
+      script.includes(`${prefix}dedup-disk`),
+      `${shell} missing dedup-disk`,
+    );
+    assert(
+      script.includes(`${prefix}export-sums`),
+      `${shell} missing export-sums`,
+    );
+    assert(
+      script.includes(`${prefix}cookies-from-browser`),
+      `${shell} missing cookies-from-browser`,
+    );
+  }
+});

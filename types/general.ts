@@ -40,6 +40,34 @@ export interface Totals {
 }
 
 /**
+ * Per-bundle format, organization, and sidecar override rule configured via `.humblerc.json`.
+ */
+export interface BundleRule {
+  match: string;
+  format?: string[];
+  audioFormat?: string[];
+  videoQuality?: string[];
+  dedup?: boolean;
+  opf?: boolean;
+  nfo?: boolean;
+  comicInfo?: boolean;
+  covers?: boolean;
+  extract?: boolean;
+  outputTemplate?: string;
+}
+
+/**
+ * Per-item sidecar/post-processing overrides derived from a matching `BundleRule`.
+ */
+export interface DownloadRuleOverrides {
+  opf?: boolean;
+  nfo?: boolean;
+  comicInfo?: boolean;
+  covers?: boolean;
+  extract?: boolean;
+}
+
+/**
  * Configuration options controlling downloader behavior and CLI parameters.
  */
 export interface Options extends Record<string, unknown> {
@@ -111,6 +139,11 @@ export interface Options extends Record<string, unknown> {
   webhookFormat?: "generic" | "discord" | "slack" | "ntfy" | "gotify";
   field?: string[];
   items?: string[];
+  watch?: string;
+  rules?: BundleRule[];
+  dedupDisk?: boolean;
+  exportSums?: "sha1" | "md5" | "both";
+  cookiesFromBrowser?: string;
 }
 
 /**
@@ -146,4 +179,5 @@ export interface DownloadInfo {
   machineName: string;
   structName: string;
   file_size?: number;
+  ruleOverrides?: DownloadRuleOverrides;
 }

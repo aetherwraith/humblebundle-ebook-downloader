@@ -8,9 +8,14 @@ import {
   parseCookieExpiry,
   parseCookieInput,
   parseDateOption,
+  parseDurationMs,
   parseItemIndexRanges,
   parseSize,
 } from "./generic.ts";
+import {
+  parseBrowserCookieSpec,
+  readCookiesFromBrowser,
+} from "./browserCookies.ts";
 import {
   argAlias,
   argBooleans,
@@ -29,7 +34,9 @@ import {
   OPTION_SCHEMA,
   optionsFileName,
   SUPPORTED_AUDIO_FORMATS,
+  SUPPORTED_BROWSERS,
   SUPPORTED_BUNDLE_FIELDS,
+  SUPPORTED_EXPORT_SUMS,
   SUPPORTED_FORMATS,
   SUPPORTED_VIDEO_QUALITIES,
   SUPPORTED_WEBHOOK_FORMATS,
@@ -37,7 +44,7 @@ import {
 } from "./constants.ts";
 import { readJsonFile, readJsonFileStrict, writeJsonFile } from "./fsStore.ts";
 
-import { Options } from "../types/general.ts";
+import { BundleRule, Options } from "../types/general.ts";
 import { Platform } from "../types/bundle.ts";
 import { TrovePlatform } from "../types/trove.ts";
 
@@ -243,6 +250,79 @@ function normalizeConfigKeys(
   return out;
 }
 
+const RULE_BOOLEAN_KEYS = new Set([
+  "dedup",
+  "opf",
+  "nfo",
+  "comicInfo",
+  "covers",
+  "extract",
+]);
+
+function parseAndValidateBundleRules(
+  rawRules: unknown,
+  quietWarn = false,
+): BundleRule[] {
+  if (!Array.isArray(rawRules)) {
+    optionError(
+      'Invalid config value for "rules": expected an array of rule objects',
+    );
+    return [];
+  }
+  const parsed: BundleRule[] = [];
+  for (let i = 0; i < rawRules.length; i++) {
+    const entry = rawRules[i];
+    if (!isPlainObject(entry)) {
+      optionError(`Invalid rule at rules[${i}]: expected a JSON object`);
+      continue;
+    }
+    const norm = normalizeConfigKeys(entry);
+    if (typeof norm.match !== "string" || !norm.match.trim()) {
+      optionError(
+        `Invalid rule at rules[${i}]: "match" must be a non-empty string`,
+      );
+      continue;
+    }
+    const rule: BundleRule = { match: norm.match.trim() };
+    for (const [k, v] of Object.entries(norm)) {
+      if (k === "match" || v === undefined) continue;
+      if (k === "format") {
+        const vals = normalizeArrayOption("format", v);
+        checkArrayOption(vals, SUPPORTED_FORMATS);
+        rule.format = vals;
+      } else if (k === "audioFormat") {
+        const vals = normalizeArrayOption("audioFormat", v);
+        checkArrayOption(vals, SUPPORTED_AUDIO_FORMATS);
+        rule.audioFormat = vals;
+      } else if (k === "videoQuality") {
+        const vals = normalizeArrayOption("videoQuality", v);
+        checkArrayOption(vals, SUPPORTED_VIDEO_QUALITIES);
+        rule.videoQuality = vals;
+      } else if (RULE_BOOLEAN_KEYS.has(k)) {
+        if (typeof v !== "boolean") {
+          optionError(`Invalid boolean value for rules[${i}].${k}`);
+        } else {
+          (rule as unknown as Record<string, unknown>)[k] = v;
+        }
+      } else if (k === "outputTemplate") {
+        if (typeof v !== "string") {
+          optionError(`Invalid string value for rules[${i}].outputTemplate`);
+        } else {
+          rule.outputTemplate = v;
+        }
+      } else if (!quietWarn) {
+        console.warn(
+          yellow(
+            `Warning: Unrecognized rule key "${k}" in .humblerc.json rules[${i}]`,
+          ),
+        );
+      }
+    }
+    parsed.push(rule);
+  }
+  return parsed;
+}
+
 /**
  * Applies settings from `.humblerc.json` and `HUMBLE_*` environment variables
  * for any option not explicitly provided via CLI flags.
@@ -301,6 +381,16 @@ export function applyConfigAndEnv(
     if (key === "command" && typeof value === "string") {
       if (!options._ || options._.length === 0) {
         options._ = [value];
+      }
+      continue;
+    }
+    if (key === "rules") {
+      if (value !== undefined) {
+        options.rules = parseAndValidateBundleRules(
+          value,
+          Boolean(options.json),
+        );
+        configuredKeys.add("rules");
       }
       continue;
     }
@@ -507,6 +597,36 @@ export async function checkOptions(options: Options): Promise<void> {
 
   detectedCookieExpiry = undefined;
 
+  // Validate --cookies-from-browser syntax early and import cookies if requested
+  if (options.cookiesFromBrowser) {
+    try {
+      parseBrowserCookieSpec(options.cookiesFromBrowser);
+    } catch (err) {
+      optionError(err instanceof Error ? err.message : String(err));
+    }
+    const explicitBrowserFlag = isOptionExplicitlySet(
+      "cookiesFromBrowser",
+      Deno.args,
+      passedFlags,
+    );
+    const explicitTokenFlag = isOptionExplicitlySet(
+      "authToken",
+      Deno.args,
+      passedFlags,
+    );
+    if (
+      !options.showConfig &&
+      (!options.authToken || (explicitBrowserFlag && !explicitTokenFlag))
+    ) {
+      const browserResult = await readCookiesFromBrowser(
+        options.cookiesFromBrowser,
+        envObj,
+      );
+      options.authToken = browserResult.cookieHeader;
+      detectedCookieExpiry = browserResult.expiry;
+    }
+  }
+
   // If authToken is a path to a file containing cookies/tokens, read and parse it BEFORE validation
   if (
     options.authToken && options.authToken.length < 1024 &&
@@ -581,6 +701,9 @@ export async function checkOptions(options: Options): Promise<void> {
       } else if (options[key] !== undefined) {
         canonical[key] = options[key];
       }
+    }
+    if (options.rules && options.rules.length > 0) {
+      canonical.rules = options.rules;
     }
     if (options.json) {
       console.log(JSON.stringify(canonical, null, 2));
@@ -912,6 +1035,48 @@ export function processOptions(
       optionError(`Invalid --items value: ${parsedItems.error}`);
     }
   }
+  if (options.watch !== undefined && options.watch !== "") {
+    const watchMs = parseDurationMs(options.watch);
+    if (watchMs === undefined || watchMs < 60_000) {
+      optionError(
+        `Invalid --watch interval: "${options.watch}" (minimum 1m, e.g. 30m, 6h, 1d)`,
+      );
+    }
+    if (
+      options.command === COMMANDS.completions ||
+      options.command === COMMANDS.doctor
+    ) {
+      optionError(
+        `--watch cannot be used with the "${options.command}" command`,
+      );
+    }
+  }
+  if (options.exportSums !== undefined && String(options.exportSums) !== "") {
+    options.exportSums = options.exportSums
+      .trim()
+      .toLowerCase() as Options["exportSums"];
+    if (
+      !(SUPPORTED_EXPORT_SUMS as readonly string[]).includes(
+        options.exportSums ?? "",
+      )
+    ) {
+      optionError(
+        `Invalid --export-sums value: "${options.exportSums}" (expected ${
+          SUPPORTED_EXPORT_SUMS.join(", ")
+        })`,
+      );
+    }
+  }
+  if (
+    options.cookiesFromBrowser !== undefined &&
+    options.cookiesFromBrowser !== ""
+  ) {
+    try {
+      parseBrowserCookieSpec(options.cookiesFromBrowser);
+    } catch (err) {
+      optionError(err instanceof Error ? err.message : String(err));
+    }
+  }
 
   for (const key of Object.keys(OPTION_SCHEMA)) {
     // Normalize current CLI/env values before diffing against options.json
@@ -1197,6 +1362,8 @@ export function generateShellCompletion(
     sort: "size date name",
     webhookFormat: SUPPORTED_WEBHOOK_FORMATS.join(" "),
     field: SUPPORTED_BUNDLE_FIELDS.join(" "),
+    exportSums: SUPPORTED_EXPORT_SUMS.join(" "),
+    cookiesFromBrowser: SUPPORTED_BROWSERS.join(" "),
   };
   const fnName = `_${sanitizeProgramVar(programName)}`;
 
@@ -1330,6 +1497,14 @@ ${fnName}() {
       ;;
     --field)
       COMPREPLY=( $(compgen -W "${valueCompletions.field}" -- "\${cur}") )
+      return 0
+      ;;
+    --export-sums)
+      COMPREPLY=( $(compgen -W "${valueCompletions.exportSums}" -- "\${cur}") )
+      return 0
+      ;;
+    --cookies-from-browser)
+      COMPREPLY=( $(compgen -W "${valueCompletions.cookiesFromBrowser}" -- "\${cur}") )
       return 0
       ;;
   esac
