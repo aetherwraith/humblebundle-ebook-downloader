@@ -399,13 +399,39 @@ export async function doDownload(
         headers.set("Range", `bytes=${offset}-`);
         headers.set("Accept-Encoding", "identity");
       }
-      const headerTimeout = stallTimeoutMs > 0
-        ? AbortSignal.timeout(stallTimeoutMs)
+      let headerTimer: ReturnType<typeof setTimeout> | undefined;
+      const headerController = stallTimeoutMs > 0
+        ? new AbortController()
         : undefined;
-      const reqSignal = headerTimeout
-        ? AbortSignal.any([effectiveSignal, headerTimeout])
+      if (headerController) {
+        headerTimer = setTimeout(() => {
+          headerController.abort(
+            new Error(
+              `Timed out waiting for response headers (${
+                options?.stallTimeout ?? 60
+              }s): ${download.fileName}`,
+            ),
+          );
+        }, stallTimeoutMs);
+        try {
+          Deno.unrefTimer(headerTimer as unknown as number);
+        } catch {
+          // Ignore if unrefTimer unavailable
+        }
+      }
+      const reqSignal = headerController
+        ? AbortSignal.any([effectiveSignal, headerController.signal])
         : effectiveSignal;
-      return await fetch(url, { signal: reqSignal, headers });
+      try {
+        return await fetch(url, { signal: reqSignal, headers });
+      } finally {
+        // Clear header timeout immediately once response headers arrive so active
+        // downloads taking longer than `stallTimeout` are NEVER aborted; mid-stream
+        // stalls are guarded per-chunk by `StreamProgress`.
+        if (headerTimer !== undefined) {
+          clearTimeout(headerTimer);
+        }
+      }
     };
 
     let alreadyCompletePart = false;
@@ -517,19 +543,17 @@ export async function doDownload(
           rangeMatch[3] !== "*" &&
           Number(rangeMatch[2]) !== Number(rangeMatch[3]) - 1,
       );
-      const totalMismatch = Boolean(
-        download.file_size &&
-          download.file_size > 0 &&
-          rangeMatch &&
+      const invalidTotal = Boolean(
+        rangeMatch &&
           rangeMatch[3] !== "*" &&
-          Number(rangeMatch[3]) !== download.file_size,
+          existingPartSize >= Number(rangeMatch[3]),
       );
       if (
         !cr ||
         !rangeMatch ||
         startMismatch ||
         endMismatch ||
-        totalMismatch ||
+        invalidTotal ||
         hasNonIdentityEncoding
       ) {
         await req.body?.cancel().catch(() => {});
@@ -924,7 +948,10 @@ function enqueueDownloadWithRetry({
       if (onSuccess) await onSuccess();
     } catch (err) {
       if (abortedDuringRetry || signal?.aborted) return;
-      const errorMsg = err instanceof Error ? err.message : String(err);
+      const rootErr = err instanceof RetryError && err.cause ? err.cause : err;
+      const errorMsg = rootErr instanceof Error
+        ? rootErr.message
+        : String(rootErr);
       progress.log(
         `Failed to ${actionLabel} ${download.fileName} after ${effectiveRetry.maxAttempts} attempts: ${errorMsg}`,
       );
@@ -1403,9 +1430,8 @@ export function verifyItems(
           !options?.strictChecksums &&
           existing?.acceptedApiMismatch === true &&
           (!existing.failedApiHash || existing.failedApiHash === expectedFp) &&
-          (!download.file_size ||
-            download.file_size <= 0 ||
-            download.file_size === stat.size) &&
+          (existing.verifiedSize === undefined ||
+            existing.verifiedSize === stat.size) &&
           ((existing.sha1 && existing.sha1 === diskHash.sha1) ||
             (existing.md5 && existing.md5 === diskHash.md5));
 

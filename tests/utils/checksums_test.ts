@@ -227,11 +227,16 @@ Deno.test("checkSignatureMatch - tracks hashErrors and prevents re-downloading w
     assertEquals(stillCorruptCheck, false);
 
     // Simulate a fresh complete CDN download completing with the same API hash mismatch (`acceptedApiMismatch: true`)
+    // even when Humble's API `file_size` is also stale (different from actual CDN `stat.size`)!
     checksums["mismatched_api_book.epub"].acceptedApiMismatch = true;
+    const staleSizeDownload: DownloadInfo = {
+      ...download,
+      file_size: stat.size + 50_000_000,
+    };
     const checksumsBeforeThird = totals.checksums;
     const errorsBeforeThird = totals.hashErrors;
     const thirdCheck = await checkSignatureMatch(
-      download,
+      staleSizeDownload,
       checksums,
       progress,
       totals,
