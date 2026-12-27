@@ -3,22 +3,35 @@ import { join, resolve } from "@std/path";
 import { Bundle } from "../types/bundle.ts";
 
 const ENTRYPOINT = resolve("index.ts");
+const DENO_CONFIG = resolve("deno.json");
 
 async function runCli(
   args: string[],
   env: Record<string, string> = {},
 ): Promise<{ code: number; stdout: string; stderr: string }> {
-  const { code, stdout, stderr } = await new Deno.Command(Deno.execPath(), {
-    args: ["run", "-A", ENTRYPOINT, ...args],
-    env: { ...Deno.env.toObject(), ...env },
-    stdout: "piped",
-    stderr: "piped",
-  }).output();
-  return {
-    code,
-    stdout: new TextDecoder().decode(stdout),
-    stderr: new TextDecoder().decode(stderr),
-  };
+  // Run in an isolated temp CWD with HUMBLE_* env vars stripped so a developer's
+  // local `.humblerc.json` or `cookie.txt` never bleeds into integration tests.
+  const isolatedCwd = await Deno.makeTempDir();
+  const cleanEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(Deno.env.toObject())) {
+    if (!k.startsWith("HUMBLE_")) cleanEnv[k] = v;
+  }
+  try {
+    const { code, stdout, stderr } = await new Deno.Command(Deno.execPath(), {
+      args: ["run", "--config", DENO_CONFIG, "-A", ENTRYPOINT, ...args],
+      cwd: isolatedCwd,
+      env: { ...cleanEnv, ...env },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    return {
+      code,
+      stdout: new TextDecoder().decode(stdout),
+      stderr: new TextDecoder().decode(stderr),
+    };
+  } finally {
+    await Deno.remove(isolatedCwd, { recursive: true }).catch(() => {});
+  }
 }
 
 function makeMinimalCachedBundles() {
