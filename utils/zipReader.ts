@@ -876,11 +876,97 @@ export async function extractZipArchive(
   }
 }
 
+// Serialize rare full-file ZIP rewrites (replacing an existing entry) so we never
+// thrash USB/QLC drives with multiple gigabyte-scale simultaneous copies.
+let zipRewriteTail: Promise<void> = Promise.resolve();
+async function withSerializedZipRewrite<T>(fn: () => Promise<T>): Promise<T> {
+  let release!: () => void;
+  const next = new Promise<void>((r) => {
+    release = r;
+  });
+  const prev = zipRewriteTail;
+  zipRewriteTail = prev.then(() => next);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+function buildStoredEntryHeaders(
+  normNewName: string,
+  payload: Uint8Array,
+  localOffset: number,
+): { newLfh: Uint8Array; newCdRec: Uint8Array } {
+  const newNameBytes = utf8Encoder.encode(normNewName);
+  const newCrc = crc32(payload);
+
+  const newLfh = new Uint8Array(30 + newNameBytes.byteLength);
+  const newLfhView = new DataView(newLfh.buffer);
+  newLfhView.setUint32(0, LFH_SIG, true);
+  newLfhView.setUint16(4, 20, true);
+  newLfhView.setUint16(6, 0x0800, true);
+  newLfhView.setUint16(8, 0, true);
+  newLfhView.setUint16(10, 0, true);
+  newLfhView.setUint16(12, 0, true);
+  newLfhView.setUint32(14, newCrc, true);
+  newLfhView.setUint32(18, payload.byteLength, true);
+  newLfhView.setUint32(22, payload.byteLength, true);
+  newLfhView.setUint16(26, newNameBytes.byteLength, true);
+  newLfhView.setUint16(28, 0, true);
+  newLfh.set(newNameBytes, 30);
+
+  const newCdRec = new Uint8Array(46 + newNameBytes.byteLength);
+  const newCdView = new DataView(newCdRec.buffer);
+  newCdView.setUint32(0, CD_SIG, true);
+  newCdView.setUint16(4, 20, true);
+  newCdView.setUint16(6, 20, true);
+  newCdView.setUint16(8, 0x0800, true);
+  newCdView.setUint16(10, 0, true);
+  newCdView.setUint16(12, 0, true);
+  newCdView.setUint16(14, 0, true);
+  newCdView.setUint32(16, newCrc, true);
+  newCdView.setUint32(20, payload.byteLength, true);
+  newCdView.setUint32(24, payload.byteLength, true);
+  newCdView.setUint16(28, newNameBytes.byteLength, true);
+  newCdView.setUint16(30, 0, true);
+  newCdView.setUint16(32, 0, true);
+  newCdView.setUint16(34, 0, true);
+  newCdView.setUint16(36, 0, true);
+  newCdView.setUint32(38, 0, true);
+  newCdView.setUint32(42, localOffset, true);
+  newCdRec.set(newNameBytes, 46);
+
+  return { newLfh, newCdRec };
+}
+
+function buildEocdRecord(
+  totalEntries: number,
+  cdSize: number,
+  cdOffset: number,
+): Uint8Array {
+  const eocdBuf = new Uint8Array(22);
+  const eocdView = new DataView(eocdBuf.buffer);
+  eocdView.setUint32(0, EOCD_SIG, true);
+  eocdView.setUint16(4, 0, true);
+  eocdView.setUint16(6, 0, true);
+  eocdView.setUint16(8, totalEntries, true);
+  eocdView.setUint16(10, totalEntries, true);
+  eocdView.setUint32(12, cdSize, true);
+  eocdView.setUint32(16, cdOffset, true);
+  eocdView.setUint16(20, 0, true);
+  return eocdBuf;
+}
+
 /**
- * Pure-Deno atomic ZIP entry writer that embeds or replaces a single entry (such as
+ * Pure-Deno ZIP entry writer that embeds or replaces a single Stored entry (such as
  * `ComicInfo.xml` inside a `.cbz` archive) without recompressing existing entries.
- * Uses a fast sequential 1 MiB copy of `[0..cdOffset)` when appending a new entry
- * (zero per-entry LFH seeks). Returns `false` if ZIP64/corrupt or cannot update safely.
+ *
+ * - **Append fast path (`!hasExistingTarget`)**: Seeks directly to `cdOffset` and
+ *   rewrites ONLY the Central Directory tail (~30 KiB instead of copying multi-GB CBZs),
+ *   saving a tiny `.tail.bak` rollback copy until `syncData()` completes.
+ * - **Replace path (`hasExistingTarget`)**: Serialized full-file atomic rewrite via `.zip.tmp`.
  */
 export async function appendOrReplaceZipEntry(
   zipPath: string,
@@ -896,9 +982,13 @@ export async function appendOrReplaceZipEntry(
 
   const resolvedZip = resolve(zipPath);
   const tmpPath = `${resolvedZip}.${crypto.randomUUID().slice(0, 8)}.zip.tmp`;
+  const tailBakPath = `${resolvedZip}.${
+    crypto.randomUUID().slice(0, 8)
+  }.tail.bak`;
 
   let srcFile: Deno.FsFile | undefined;
   let dstFile: Deno.FsFile | undefined;
+  let rwFile: Deno.FsFile | undefined;
   try {
     srcFile = await Deno.open(resolvedZip, { read: true });
     const st = await srcFile.stat();
@@ -921,9 +1011,12 @@ export async function appendOrReplaceZipEntry(
       return false;
     }
 
-    // Read original raw Central Directory records so metadata/timestamps/flags are preserved verbatim
-    const rawCd = await readFileRange(srcFile, cdOffset, cdSize);
-    if (rawCd.byteLength < cdSize) return false;
+    // Read original raw Central Directory + trailing EOCD (typically ~10-50 KiB)
+    const origTailLen = st.size - cdOffset;
+    if (origTailLen < cdSize + 22) return false;
+    const origTail = await readFileRange(srcFile, cdOffset, origTailLen);
+    if (origTail.byteLength < cdSize + 22) return false;
+    const rawCd = origTail.subarray(0, cdSize);
     const rawCdView = new DataView(
       rawCd.buffer,
       rawCd.byteOffset,
@@ -941,7 +1034,6 @@ export async function appendOrReplaceZipEntry(
       const nameLen = rawCdView.getUint16(cdPos + 28, true);
       const extraLen = rawCdView.getUint16(cdPos + 30, true);
       const commentLen = rawCdView.getUint16(cdPos + 32, true);
-      // Scan extra field tags for ZIP64 (0x0001)
       let exPos = cdPos + 46 + nameLen;
       const exEnd = exPos + extraLen;
       while (exPos + 4 <= exEnd) {
@@ -962,30 +1054,89 @@ export async function appendOrReplaceZipEntry(
       keptRecords.push({ entry, cdRecord: recSlice });
     }
 
-    dstFile = await Deno.open(tmpPath, {
-      write: true,
-      create: true,
-      truncate: true,
-    });
-    const copyBuf = new Uint8Array(new ArrayBuffer(STORED_CHUNK_SIZE));
-    const newCdChunks: Uint8Array[] = [];
-    let outOffset = 0;
+    const totalEntries = keptRecords.length + 1;
+    if (totalEntries > 0xffff) return false;
 
-    if (!hasExistingTarget) {
-      // Fast path: sequential 1 MiB copy of [0..cdOffset) preserves all local headers & offsets verbatim
-      await srcFile.seek(0, Deno.SeekMode.Start);
-      let remaining = cdOffset;
-      while (remaining > 0) {
-        const toRead = Math.min(remaining, copyBuf.byteLength);
-        const n = await readExactInto(srcFile, copyBuf, toRead);
-        if (n === 0) return false;
-        await writeAll(dstFile, copyBuf.subarray(0, n));
-        outOffset += n;
-        remaining -= n;
+    const canInPlaceAppend = !hasExistingTarget &&
+      cdOffset >= 0 &&
+      entries.every((e) => e.localHeaderOffset < cdOffset);
+
+    if (canInPlaceAppend) {
+      // Zero-copy in-place tail append: writes ONLY the new entry + Central Directory + EOCD
+      // (~30 KiB total instead of copying gigabytes of unchanged CBZ images).
+      const { newLfh, newCdRec } = buildStoredEntryHeaders(
+        normNewName,
+        payload,
+        cdOffset,
+      );
+      const newCdStart = cdOffset + newLfh.byteLength + payload.byteLength;
+      const newCdTotalSize = rawCd.byteLength + newCdRec.byteLength;
+      const eocdBuf = buildEocdRecord(totalEntries, newCdTotalSize, newCdStart);
+
+      const newTail = new Uint8Array(
+        newLfh.byteLength + payload.byteLength + rawCd.byteLength +
+          newCdRec.byteLength + eocdBuf.byteLength,
+      );
+      let off = 0;
+      newTail.set(newLfh, off);
+      off += newLfh.byteLength;
+      newTail.set(payload, off);
+      off += payload.byteLength;
+      newTail.set(rawCd, off);
+      off += rawCd.byteLength;
+      newTail.set(newCdRec, off);
+      off += newCdRec.byteLength;
+      newTail.set(eocdBuf, off);
+
+      // Close read handle before opening read+write (required on Windows)
+      srcFile.close();
+      srcFile = undefined;
+
+      // Save tiny original tail backup so even a crash mid-write is recoverable
+      await Deno.writeFile(tailBakPath, origTail);
+      try {
+        rwFile = await Deno.open(resolvedZip, { read: true, write: true });
+        await rwFile.seek(cdOffset, Deno.SeekMode.Start);
+        await writeAll(rwFile, newTail);
+        await rwFile.truncate(cdOffset + newTail.byteLength);
+        await rwFile.syncData();
+        rwFile.close();
+        rwFile = undefined;
+      } catch (writeErr) {
+        try {
+          if (rwFile) {
+            await rwFile.seek(cdOffset, Deno.SeekMode.Start);
+            await writeAll(rwFile, origTail);
+            await rwFile.truncate(st.size);
+            await rwFile.syncData();
+            rwFile.close();
+            rwFile = undefined;
+          }
+        } catch {
+          throw writeErr;
+        }
+        await Deno.remove(tailBakPath).catch(() => {});
+        throw writeErr;
       }
-      newCdChunks.push(rawCd);
-    } else {
-      // Replace path: copy each kept entry's exact local header + compressed payload
+      await Deno.remove(tailBakPath).catch(() => {});
+      return true;
+    }
+
+    // Close initial probe handle before entering serialized full-file replace path
+    srcFile.close();
+    srcFile = undefined;
+
+    return await withSerializedZipRewrite(async () => {
+      srcFile = await Deno.open(resolvedZip, { read: true });
+      dstFile = await Deno.open(tmpPath, {
+        write: true,
+        create: true,
+        truncate: true,
+      });
+      const copyBuf = new Uint8Array(new ArrayBuffer(STORED_CHUNK_SIZE));
+      const newCdChunks: Uint8Array[] = [];
+      let outOffset = 0;
+
       for (const { entry, cdRecord } of keptRecords) {
         const lfhFixed = await readFileRange(
           srcFile,
@@ -1037,84 +1188,42 @@ export async function appendOrReplaceZipEntry(
         }
         newCdChunks.push(cdRecord);
       }
-    }
 
-    // Write the new entry (Stored — XML metadata is tiny and universally readable)
-    const newNameBytes = utf8Encoder.encode(normNewName);
-    const newCrc = crc32(payload);
-    const newLocalOffset = outOffset;
+      const { newLfh, newCdRec } = buildStoredEntryHeaders(
+        normNewName,
+        payload,
+        outOffset,
+      );
+      await writeAll(dstFile, newLfh);
+      outOffset += newLfh.byteLength;
+      await writeAll(dstFile, payload);
+      outOffset += payload.byteLength;
+      newCdChunks.push(newCdRec);
 
-    const newLfh = new Uint8Array(30 + newNameBytes.byteLength);
-    const newLfhView = new DataView(newLfh.buffer);
-    newLfhView.setUint32(0, LFH_SIG, true);
-    newLfhView.setUint16(4, 20, true);
-    newLfhView.setUint16(6, 0x0800, true);
-    newLfhView.setUint16(8, 0, true);
-    newLfhView.setUint16(10, 0, true);
-    newLfhView.setUint16(12, 0, true);
-    newLfhView.setUint32(14, newCrc, true);
-    newLfhView.setUint32(18, payload.byteLength, true);
-    newLfhView.setUint32(22, payload.byteLength, true);
-    newLfhView.setUint16(26, newNameBytes.byteLength, true);
-    newLfhView.setUint16(28, 0, true);
-    newLfh.set(newNameBytes, 30);
+      const newCdStart = outOffset;
+      let newCdTotalSize = 0;
+      for (const chunk of newCdChunks) {
+        await writeAll(dstFile, chunk);
+        newCdTotalSize += chunk.byteLength;
+      }
 
-    await writeAll(dstFile, newLfh);
-    outOffset += newLfh.byteLength;
-    await writeAll(dstFile, payload);
-    outOffset += payload.byteLength;
+      const eocdBuf = buildEocdRecord(totalEntries, newCdTotalSize, newCdStart);
+      await writeAll(dstFile, eocdBuf);
 
-    const newCdRec = new Uint8Array(46 + newNameBytes.byteLength);
-    const newCdView = new DataView(newCdRec.buffer);
-    newCdView.setUint32(0, CD_SIG, true);
-    newCdView.setUint16(4, 20, true);
-    newCdView.setUint16(6, 20, true);
-    newCdView.setUint16(8, 0x0800, true);
-    newCdView.setUint16(10, 0, true);
-    newCdView.setUint16(12, 0, true);
-    newCdView.setUint16(14, 0, true);
-    newCdView.setUint32(16, newCrc, true);
-    newCdView.setUint32(20, payload.byteLength, true);
-    newCdView.setUint32(24, payload.byteLength, true);
-    newCdView.setUint16(28, newNameBytes.byteLength, true);
-    newCdView.setUint16(30, 0, true);
-    newCdView.setUint16(32, 0, true);
-    newCdView.setUint16(34, 0, true);
-    newCdView.setUint16(36, 0, true);
-    newCdView.setUint32(38, 0, true);
-    newCdView.setUint32(42, newLocalOffset, true);
-    newCdRec.set(newNameBytes, 46);
-    newCdChunks.push(newCdRec);
+      dstFile.close();
+      dstFile = undefined;
+      srcFile.close();
+      srcFile = undefined;
 
-    const newCdStart = outOffset;
-    let newCdTotalSize = 0;
-    for (const chunk of newCdChunks) {
-      await writeAll(dstFile, chunk);
-      newCdTotalSize += chunk.byteLength;
-    }
-
-    const totalEntries = keptRecords.length + 1;
-    if (totalEntries > 0xffff) return false;
-    const eocdBuf = new Uint8Array(22);
-    const eocdView = new DataView(eocdBuf.buffer);
-    eocdView.setUint32(0, EOCD_SIG, true);
-    eocdView.setUint16(4, 0, true);
-    eocdView.setUint16(6, 0, true);
-    eocdView.setUint16(8, totalEntries, true);
-    eocdView.setUint16(10, totalEntries, true);
-    eocdView.setUint32(12, newCdTotalSize, true);
-    eocdView.setUint32(16, newCdStart, true);
-    eocdView.setUint16(20, 0, true);
-    await writeAll(dstFile, eocdBuf);
-
-    dstFile.close();
-    dstFile = undefined;
-    srcFile.close();
-    srcFile = undefined;
-
-    await renameWithWindowsRetry(tmpPath, resolvedZip);
-    return true;
+      await renameWithWindowsRetry(tmpPath, resolvedZip);
+      return true;
+    });
   } catch {
+    try {
+      rwFile?.close();
+    } catch {
+      // ignore
+    }
     try {
       dstFile?.close();
     } catch {
