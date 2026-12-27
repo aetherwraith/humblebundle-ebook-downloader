@@ -2,9 +2,11 @@ import { assertEquals, assertExists } from "@std/assert";
 import { join } from "@std/path";
 import { exists } from "@std/fs";
 import {
+  checkSqliteIntegrity,
   searchSqliteCatalog,
   SQLITE_CATALOG_FILENAME,
   syncBundlesToSqlite,
+  syncCatalogToSqlite,
   syncChecksumsToSqlite,
 } from "../../utils/sqliteCatalog.ts";
 import { Bundle, Checksums } from "../../types/bundle.ts";
@@ -105,5 +107,29 @@ Deno.test("sqliteCatalog - syncs bundles & checksums and supports FTS5 prefix/sp
     // Empty / missing DB returns empty array safely
     assertEquals(searchSqliteCatalog(dir, "   "), []);
     assertEquals(searchSqliteCatalog(join(dir, "missing"), "Rust"), []);
+
+    // Incremental sync skips unchanged bundles on second pass
+    const res2 = await syncCatalogToSqlite(dir, { bundles });
+    assertEquals(res2.bundlesSkipped, 1);
+    assertEquals(res2.bundlesSynced, 0);
+
+    // CLI filter parity (--publisher, --exclude, --bundle-key)
+    const pubHits = searchSqliteCatalog(dir, "Rust", { publisher: "Manning" });
+    assertEquals(pubHits.length, 0);
+    const pubHitsMatch = searchSqliteCatalog(dir, "Concurrency", {
+      publisher: "Manning",
+    });
+    assertEquals(pubHitsMatch.length, 1);
+    const excludedHits = searchSqliteCatalog(dir, "Programming", {
+      exclude: "Rust",
+    });
+    // Excludes "Programming Rust" while preserving "C++ Concurrency in Action" (in Systems Programming Bundle)
+    assertEquals(excludedHits.length, 1);
+    assertEquals(excludedHits[0].name, "C++ Concurrency in Action");
+
+    // Integrity check reports healthy DB
+    const integrity = await checkSqliteIntegrity(dir);
+    assertEquals(integrity.exists, true);
+    assertEquals(integrity.ok, true);
   });
 });

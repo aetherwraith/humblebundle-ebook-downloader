@@ -1,9 +1,10 @@
-import { dirname, relative, resolve } from "@std/path";
+import { dirname, isAbsolute, relative, resolve } from "@std/path";
 import { getExtractedDirPath, isExtractableArchive } from "./archives.ts";
 import { getChecksumCacheKey, SIDECAR_EXTENSIONS } from "./checksums.ts";
 import { logFileName } from "./constants.ts";
 import {
   ensureDirCached,
+  getRawChecksumCache,
   LOCK_FILE_NAME,
   normalizeFsKey,
   readJsonFile,
@@ -11,6 +12,7 @@ import {
   writeJsonFile,
 } from "./fsStore.ts";
 import {
+  collectFilesRecursive,
   deleteEmptyFolders,
   statFilesBatched,
   walkExistingFiles,
@@ -56,6 +58,10 @@ export function buildAllowedCleanPaths(
   addAllowed(resolve(options.downloadFolder, SQLITE_CATALOG_FILENAME));
   addAllowed(resolve(options.downloadFolder, `${SQLITE_CATALOG_FILENAME}-wal`));
   addAllowed(resolve(options.downloadFolder, `${SQLITE_CATALOG_FILENAME}-shm`));
+  addAllowed(
+    resolve(options.downloadFolder, `${SQLITE_CATALOG_FILENAME}-journal`),
+  );
+  addAllowed(resolve(options.downloadFolder, ".humble-dl.mount-id"));
   if (options.logFile) {
     addAllowed(resolve(options.logFile));
   }
@@ -244,7 +250,7 @@ export async function clean(
     );
   }
 
-  for (const key of Object.keys(checksums)) {
+  for (const key of Object.keys(getRawChecksumCache(checksums))) {
     if (!allowedCacheKeys.has(key.toLowerCase())) {
       progressDebug(progress, `Removing checksum from cache: ${key}`);
       totals.removedChecksums += 1;
@@ -268,33 +274,26 @@ export async function pruneTrash(
 ): Promise<number> {
   const rootDir = resolve(downloadFolder);
   const trashRoot = resolve(rootDir, ".trash");
-  const purgeAll = maxAgeDays === undefined || maxAgeDays <= 0;
-  const cutoffMs = !purgeAll ? Date.now() - maxAgeDays * 86_400_000 : undefined;
+  const validAge = maxAgeDays !== undefined && Number.isFinite(maxAgeDays)
+    ? maxAgeDays
+    : undefined;
+  const purgeAll = validAge === undefined || validAge <= 0;
+  const cutoffMs = !purgeAll ? Date.now() - validAge * 86_400_000 : undefined;
   let removed = 0;
 
-  async function collectFiles(dir: string, out: string[]): Promise<void> {
-    try {
-      for await (const entry of Deno.readDir(dir)) {
-        if (entry.isSymlink) continue;
-        const full = resolve(dir, entry.name);
-        if (entry.isDirectory) {
-          await collectFiles(full, out);
-        } else if (entry.isFile) {
-          out.push(full);
-        }
-      }
-    } catch {
-      // Directory missing or unreadable
+  const trashFiles = await collectFilesRecursive(trashRoot);
+  const trashStats = await statFilesBatched(trashFiles);
+  const manifestPath = resolve(trashRoot, TRASH_MANIFEST_NAME);
+  const existingRelSet = new Set<string>();
+  for (const f of trashFiles) {
+    if (f !== manifestPath) {
+      existingRelSet.add(relative(trashRoot, f).replaceAll("\\", "/"));
     }
   }
-
-  const trashFiles: string[] = [];
-  await collectFiles(trashRoot, trashFiles);
-  const trashStats = await statFilesBatched(trashFiles);
   const removedRelSet = new Set<string>();
 
   for (const filePath of trashFiles) {
-    if (filePath === resolve(trashRoot, TRASH_MANIFEST_NAME)) continue;
+    if (filePath === manifestPath) continue;
     const st = trashStats.get(filePath);
     if (!st || !st.isFile) continue;
     if (cutoffMs !== undefined) {
@@ -347,36 +346,48 @@ export async function pruneTrash(
     removed++;
   }
 
-  if (!dryRun && removedRelSet.size > 0) {
+  if (!dryRun) {
     const existingManifest = await readJsonFile<TrashManifestEntry[]>(
       trashRoot,
       TRASH_MANIFEST_NAME,
     );
-    if (Array.isArray(existingManifest)) {
+    if (Array.isArray(existingManifest) && existingManifest.length > 0) {
       const remaining = existingManifest.filter(
-        (e) => !removedRelSet.has(e.trashRelativePath),
+        (e) =>
+          e?.trashRelativePath &&
+          existingRelSet.has(e.trashRelativePath) &&
+          !removedRelSet.has(e.trashRelativePath),
       );
-      if (remaining.length > 0) {
-        await writeJsonFile(trashRoot, TRASH_MANIFEST_NAME, remaining).catch(
-          () => {},
-        );
-      } else {
-        await Deno.remove(resolve(trashRoot, TRASH_MANIFEST_NAME)).catch(
-          () => {},
-        );
+      if (remaining.length !== existingManifest.length) {
+        if (remaining.length > 0) {
+          await writeJsonFile(trashRoot, TRASH_MANIFEST_NAME, remaining).catch(
+            () => {},
+          );
+        } else {
+          await Deno.remove(manifestPath).catch(() => {});
+        }
       }
     }
-  }
-  if (!dryRun) {
     await deleteEmptyFolders(trashRoot, false);
   }
   return removed;
 }
 
+function isContainedInside(rootDir: string, candidate: string): boolean {
+  const rel = relative(rootDir, candidate);
+  return Boolean(
+    rel &&
+      rel !== ".." &&
+      !rel.startsWith("../") &&
+      !rel.startsWith("..\\") &&
+      !isAbsolute(rel),
+  );
+}
+
 /**
  * Restores files from `<downloadFolder>/.trash/` back to their original paths
- * (recorded in `.trash/manifest.json` or inferred from relative `.trash/` paths).
- * Supports `--filter` and `--dry-run`.
+ * (recorded in `.trash/manifest.json` or inferred from relative `.trash/` paths),
+ * strictly enforcing containment inside `downloadFolder`. Supports `--filter` and `--dry-run`.
  */
 export async function restoreTrash(
   downloadFolder: string,
@@ -385,6 +396,7 @@ export async function restoreTrash(
 ): Promise<{ restored: number; skipped: number }> {
   const rootDir = resolve(downloadFolder);
   const trashRoot = resolve(rootDir, ".trash");
+  const manifestPath = resolve(trashRoot, TRASH_MANIFEST_NAME);
   const filterMatch = createFilterMatcher(options.filter);
 
   const manifest = await readJsonFile<TrashManifestEntry[]>(
@@ -398,26 +410,9 @@ export async function restoreTrash(
     }
   }
 
-  const trashFiles: string[] = [];
-  async function walkTrash(dir: string): Promise<void> {
-    try {
-      for await (const entry of Deno.readDir(dir)) {
-        if (entry.isSymlink) continue;
-        const full = resolve(dir, entry.name);
-        if (entry.isDirectory) {
-          await walkTrash(full);
-        } else if (
-          entry.isFile &&
-          full !== resolve(trashRoot, TRASH_MANIFEST_NAME)
-        ) {
-          trashFiles.push(full);
-        }
-      }
-    } catch {
-      // No .trash dir
-    }
-  }
-  await walkTrash(trashRoot);
+  const trashFiles = (await collectFilesRecursive(trashRoot)).filter(
+    (f) => f !== manifestPath,
+  );
 
   let restored = 0;
   let skipped = 0;
@@ -430,20 +425,30 @@ export async function restoreTrash(
     const targetPath = entry?.originalPath
       ? resolve(entry.originalPath)
       : resolve(rootDir, rel);
+    if (!isContainedInside(rootDir, targetPath)) {
+      progressLog(
+        progress,
+        `Skipping unsafe restore path outside download folder: ${rel}`,
+      );
+      skipped++;
+      continue;
+    }
 
-    // Do not clobber an existing file at targetPath
+    // Use lstat so existing files, directories, or symlinks are never clobbered
+    let destExists = false;
     try {
-      const existing = await Deno.stat(targetPath);
-      if (existing.isFile) {
-        progressLog(
-          progress,
-          `Skipping restore (file already exists): ${targetPath}`,
-        );
-        skipped++;
-        continue;
-      }
+      await Deno.lstat(targetPath);
+      destExists = true;
     } catch {
-      // Destination free
+      destExists = false;
+    }
+    if (destExists) {
+      progressLog(
+        progress,
+        `Skipping restore (path already exists): ${targetPath}`,
+      );
+      skipped++;
+      continue;
     }
 
     if (options.dryRun) {

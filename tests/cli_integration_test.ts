@@ -539,3 +539,104 @@ Deno.test("CLI integration - doctor --fix, restore-trash, --publisher, and --sql
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
 });
+
+Deno.test("CLI integration - offline sidecars command, --require-existing-cache mount guard, and flag validation", async () => {
+  const dir = await Deno.makeTempDir();
+  const emptyDir = await Deno.makeTempDir();
+  try {
+    // 1. --require-existing-cache aborts with CLI_ERROR (3) on empty/unmounted directory
+    const guardRes = await runCli([
+      "stats",
+      "-d",
+      emptyDir,
+      "--require-existing-cache",
+      "--json",
+    ]);
+    assertEquals(guardRes.code, 3);
+    assert(guardRes.stdout.includes("--require-existing-cache"));
+
+    // 2. Invalid --hash-parallel or --rate-limit-schedule rejected with CLI_ERROR (3)
+    const badHashPar = await runCli([
+      "doctor",
+      "-d",
+      dir,
+      "--hash-parallel",
+      "0",
+    ]);
+    assertEquals(badHashPar.code, 3);
+
+    const badSched = await runCli([
+      "doctor",
+      "-d",
+      dir,
+      "--rate-limit-schedule",
+      "bad-schedule",
+    ]);
+    assertEquals(badSched.code, 3);
+
+    // 3. Offline `sidecars` command generates .opf and series.json for existing local files
+    const bundle: Bundle = {
+      gamekey: "22222222-2222-2222-2222-222222222222",
+      created: "2026-02-01T00:00:00Z",
+      product: {
+        machine_name: "sidecar_bundle",
+        human_name: "Sidecar Test Bundle",
+        category: "bundle",
+        empty_tpkds: {},
+        post_purchase_text: "",
+      },
+      subproducts: [
+        {
+          machine_name: "sc_book",
+          human_name: "Offline Guide",
+          url: "",
+          payee: { human_name: "Test Press", machine_name: "testpress" },
+          icon: "",
+          custom_download_page_box_css: "",
+          custom_download_page_box_html: "",
+          downloads: [
+            {
+              platform: "ebook",
+              machine_name: "sc_dl",
+              download_struct: [
+                {
+                  name: "EPUB",
+                  file_size: 12,
+                  url: { web: "https://dl.humble.com/offline_guide.epub" },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      tpkd_dict: { all_tpks: [] },
+    } as unknown as Bundle;
+
+    await Deno.writeTextFile(
+      join(dir, "bundles.json"),
+      JSON.stringify([bundle]),
+    );
+    const bookPath = join(dir, "offline_guide.epub");
+    await Deno.writeTextFile(bookPath, "epub-content");
+
+    const scRes = await runCli([
+      "sidecars",
+      "-d",
+      dir,
+      "--opf",
+      "--series-json",
+      "--no-bundle-folders",
+      "--no-product-folders",
+    ]);
+    assertEquals(scRes.code, 0, scRes.stderr);
+    const opfContent = await Deno.readTextFile(
+      join(dir, "offline_guide.opf"),
+    );
+    assert(opfContent.includes("Offline Guide"));
+    const seriesContent = await Deno.readTextFile(join(dir, "series.json"));
+    assert(seriesContent.includes("Sidecar Test Bundle"));
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+    await Deno.remove(emptyDir, { recursive: true }).catch(() => {});
+  }
+});

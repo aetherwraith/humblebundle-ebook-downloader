@@ -566,11 +566,23 @@ export class SingleBarWrapper {
       const availableForFile = Math.max(4, width - baseLen - 18);
       const rawFile = String(this.payload.file).replace(/[\r\n]+/g, " ");
       const plainFile = stripAnsi(rawFile);
-      const displayFile = plainFile.length > availableForFile
-        ? (availableForFile > 4
-          ? `...${plainFile.slice(-(availableForFile - 3))}`
-          : plainFile.slice(-availableForFile))
-        : rawFile;
+      let displayFile = rawFile;
+      if (estimateDisplayWidth(plainFile) > availableForFile) {
+        if (availableForFile > 4) {
+          const chars = [...plainFile];
+          let keptWidth = 0;
+          let startIdx = chars.length;
+          while (startIdx > 0) {
+            const w = charDisplayWidth(chars[startIdx - 1].codePointAt(0) ?? 0);
+            if (keptWidth + w > availableForFile - 3) break;
+            keptWidth += w;
+            startIdx--;
+          }
+          displayFile = `...${chars.slice(startIdx).join("")}`;
+        } else {
+          displayFile = truncateToDisplayWidth(plainFile, availableForFile);
+        }
+      }
       text = ` "${displayFile}"`;
     }
 

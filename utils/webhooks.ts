@@ -160,3 +160,257 @@ export async function sendCompletionWebhook(
     return false;
   }
 }
+
+/**
+ * Sends a warning/alert webhook (e.g. proactive `<48h` cookie-expiry notice or
+ * watch-mode session expiration) formatted for Discord/Slack/ntfy/Gotify/generic JSON.
+ */
+export async function sendAlertWebhook(
+  webhookUrl: string,
+  title: string,
+  message: string,
+  progress?: MultiBarWrapper,
+  customHeaders?: string[],
+  webhookFormat: WebhookFormat = "generic",
+  fetchFn: (url: string, init: RequestInit) => Promise<Response> = (
+    url,
+    init,
+  ) => fetch(url, init),
+): Promise<boolean> {
+  try {
+    const headers = new Headers();
+    headers.set("User-Agent", userAgent);
+    let body: string;
+    switch (webhookFormat) {
+      case "discord":
+        headers.set("Content-Type", "application/json");
+        body = JSON.stringify({
+          content: `**${title}**: ${message}`,
+          embeds: [{
+            title,
+            description: message,
+            color: 0xe74c3c,
+            timestamp: new Date().toISOString(),
+          }],
+        });
+        break;
+      case "slack":
+        headers.set("Content-Type", "application/json");
+        body = JSON.stringify({ text: `*${title}*: ${message}` });
+        break;
+      case "ntfy":
+        headers.set("Content-Type", "text/plain; charset=utf-8");
+        headers.set("Title", title);
+        headers.set("Tags", "warning,key");
+        body = message;
+        break;
+      case "gotify":
+        headers.set("Content-Type", "application/json");
+        body = JSON.stringify({ title, message, priority: 8 });
+        break;
+      default:
+        headers.set("Content-Type", "application/json");
+        body = JSON.stringify({
+          event: "humblebundle.alert",
+          title,
+          message,
+          timestamp: new Date().toISOString(),
+        });
+        break;
+    }
+    for (const raw of customHeaders ?? []) {
+      const idx = raw.indexOf(":");
+      if (idx > 0) {
+        const name = raw.slice(0, idx).trim();
+        const val = raw.slice(idx + 1).trim();
+        if (name) headers.set(name, val);
+      }
+    }
+    const resp = await fetchFn(webhookUrl, {
+      method: "POST",
+      headers,
+      body,
+      signal: AbortSignal.timeout(15_000),
+    });
+    await resp.body?.cancel().catch(() => {});
+    return resp.ok;
+  } catch (err) {
+    progressDebug(
+      progress,
+      `Alert webhook failed: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+    return false;
+  }
+}
+
+/**
+ * Parses a `<baseUrl>:<libraryId>` (or `<baseUrl>|<libraryId>|<apiKey>`) media server scan spec
+ * and triggers library rescans for Komga, Kavita, or Audiobookshelf after new files land.
+ */
+export async function triggerMediaServerScans(
+  specs: {
+    komga?: string;
+    kavita?: string;
+    abs?: string;
+    customHeaders?: string[];
+  },
+  progress?: MultiBarWrapper,
+  fetchFn: (url: string, init: RequestInit) => Promise<Response> = (
+    url,
+    init,
+  ) => fetch(url, init),
+): Promise<number> {
+  const buildHeaders = (extra?: Record<string, string>) => {
+    const h = new Headers({ "User-Agent": userAgent, ...(extra ?? {}) });
+    for (const raw of specs.customHeaders ?? []) {
+      const idx = raw.indexOf(":");
+      if (idx > 0) {
+        const name = raw.slice(0, idx).trim();
+        const val = raw.slice(idx + 1).trim();
+        if (name) h.set(name, val);
+      }
+    }
+    return h;
+  };
+
+  // Parse either `<url>|<libraryId>[|<apiKey>]` or `<url>:<libraryId>` (preserving `http://host:port`)
+  const parseTarget = (
+    raw: string,
+  ): { baseUrl: string; libraryId: string; apiKey?: string } | undefined => {
+    const trimmed = raw.trim();
+    if (trimmed.includes("|")) {
+      const [rawUrl, rawLib, ...rest] = trimmed.split("|");
+      const baseUrl = rawUrl.trim().replace(/\/+$/, "");
+      const libraryId = (rawLib ?? "").trim();
+      const apiKey = rest.join("|").trim() || undefined;
+      if (!/^https?:\/\//i.test(baseUrl) || !libraryId) return undefined;
+      return { baseUrl, libraryId, apiKey };
+    }
+    const lastColon = trimmed.lastIndexOf(":");
+    if (lastColon <= 7) return undefined;
+    const baseUrl = trimmed.slice(0, lastColon).replace(/\/+$/, "");
+    const libraryId = trimmed.slice(lastColon + 1).trim();
+    if (!/^https?:\/\//i.test(baseUrl) || !libraryId) return undefined;
+    return { baseUrl, libraryId };
+  };
+
+  let triggered = 0;
+
+  if (specs.komga) {
+    const t = parseTarget(specs.komga);
+    if (t) {
+      try {
+        const url = `${t.baseUrl}/api/v1/libraries/${
+          encodeURIComponent(t.libraryId)
+        }/scan`;
+        const res = await fetchFn(url, {
+          method: "POST",
+          headers: buildHeaders(
+            t.apiKey ? { "X-API-Key": t.apiKey } : undefined,
+          ),
+          signal: AbortSignal.timeout(15_000),
+        });
+        await res.body?.cancel().catch(() => {});
+        if (res.ok) {
+          triggered++;
+          progressDebug(
+            progress,
+            `Triggered Komga library scan (${t.libraryId})`,
+          );
+        } else {
+          progressLog(
+            progress,
+            `Warning: Komga scan returned HTTP ${res.status}`,
+          );
+        }
+      } catch (err) {
+        progressLog(
+          progress,
+          `Warning: Komga scan failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+  }
+
+  if (specs.kavita) {
+    const t = parseTarget(specs.kavita);
+    if (t) {
+      try {
+        const url = `${t.baseUrl}/api/Library/scan?libraryId=${
+          encodeURIComponent(t.libraryId)
+        }`;
+        const res = await fetchFn(url, {
+          method: "POST",
+          headers: buildHeaders(
+            t.apiKey ? { "X-API-Key": t.apiKey } : undefined,
+          ),
+          signal: AbortSignal.timeout(15_000),
+        });
+        await res.body?.cancel().catch(() => {});
+        if (res.ok) {
+          triggered++;
+          progressDebug(
+            progress,
+            `Triggered Kavita library scan (${t.libraryId})`,
+          );
+        } else {
+          progressLog(
+            progress,
+            `Warning: Kavita scan returned HTTP ${res.status}`,
+          );
+        }
+      } catch (err) {
+        progressLog(
+          progress,
+          `Warning: Kavita scan failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+  }
+
+  if (specs.abs) {
+    const t = parseTarget(specs.abs);
+    if (t) {
+      try {
+        const url = `${t.baseUrl}/api/libraries/${
+          encodeURIComponent(t.libraryId)
+        }/scan`;
+        const res = await fetchFn(url, {
+          method: "POST",
+          headers: buildHeaders(
+            t.apiKey ? { Authorization: `Bearer ${t.apiKey}` } : undefined,
+          ),
+          signal: AbortSignal.timeout(15_000),
+        });
+        await res.body?.cancel().catch(() => {});
+        if (res.ok) {
+          triggered++;
+          progressDebug(
+            progress,
+            `Triggered Audiobookshelf library scan (${t.libraryId})`,
+          );
+        } else {
+          progressLog(
+            progress,
+            `Warning: Audiobookshelf scan returned HTTP ${res.status}`,
+          );
+        }
+      } catch (err) {
+        progressLog(
+          progress,
+          `Warning: Audiobookshelf scan failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+  }
+
+  return triggered;
+}

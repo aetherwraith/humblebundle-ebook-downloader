@@ -1,6 +1,6 @@
 import { inflateRawSync } from "node:zlib";
 import { dirname, isAbsolute, relative, resolve } from "@std/path";
-import { renameWithWindowsRetry } from "./fsStore.ts";
+import { renameWithWindowsRetry, writeAll } from "./fsStore.ts";
 import { crc32, crc32Update } from "./hasher.ts";
 export { crc32, crc32Update };
 
@@ -53,7 +53,9 @@ const CD_SIG = 0x02014b50;
 const LFH_SIG = 0x04034b50;
 const MAX_CENTRAL_DIR_BYTES = 64 * 1024 * 1024;
 const STREAM_CHUNK_SIZE = 256 * 1024;
+const STORED_CHUNK_SIZE = 1024 * 1024;
 const NATIVE_INFLATE_FAST_PATH_MAX_BYTES = 8 * 1024 * 1024;
+const utf8Encoder = new TextEncoder();
 
 const utf8Decoder = new TextDecoder("utf-8");
 const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
@@ -430,10 +432,14 @@ async function extractEntryFromFile(
 
   if (entry.compressionMethod === 0) {
     if (entry.compressedSize !== entry.uncompressedSize) return undefined;
+    if (crc32(raw) !== entry.crc32) return undefined;
     return raw;
   }
   if (entry.compressionMethod === 8) {
-    return decompressDeflateRaw(raw, maxBytes);
+    const out = decompressDeflateRaw(raw, maxBytes);
+    if (!out || out.byteLength !== entry.uncompressedSize) return undefined;
+    if (crc32(out) !== entry.crc32) return undefined;
+    return out;
   }
   return undefined;
 }
@@ -529,16 +535,6 @@ export async function readZipEntry(
   );
 }
 
-async function writeAllToFile(
-  outFile: Deno.FsFile,
-  data: Uint8Array,
-): Promise<void> {
-  let written = 0;
-  while (written < data.byteLength) {
-    written += await outFile.write(data.subarray(written));
-  }
-}
-
 async function streamZipEntry(
   file: Deno.FsFile,
   fileSize: number,
@@ -547,9 +543,11 @@ async function streamZipEntry(
   maxEntryBytes: number,
   remainingTotalBudget: number,
   onChunk?: (chunk: Uint8Array) => Promise<void>,
+  signal?: AbortSignal,
 ): Promise<
   { status: "ok"; bytes: number } | { status: "unsafe" | "failed" }
 > {
+  if (signal?.aborted) return { status: "failed" };
   const dataOffset = await getEntryDataOffset(file, fileSize, entry);
   if (dataOffset === undefined) return { status: "failed" };
 
@@ -563,6 +561,7 @@ async function streamZipEntry(
     await file.seek(dataOffset, Deno.SeekMode.Start);
     let remaining = entry.compressedSize;
     while (remaining > 0) {
+      if (signal?.aborted) return { status: "failed" };
       const toRead = Math.min(remaining, reusableBuf.byteLength);
       const n = await readExactInto(file, reusableBuf, toRead);
       if (n === 0) return { status: "failed" };
@@ -577,17 +576,25 @@ async function streamZipEntry(
     }
   } else if (entry.compressionMethod === 8) {
     const budget = Math.min(maxEntryBytes, remainingTotalBudget);
+    const fastCap = Math.min(budget, NATIVE_INFLATE_FAST_PATH_MAX_BYTES);
     if (
       entry.compressedSize <= NATIVE_INFLATE_FAST_PATH_MAX_BYTES &&
-      entry.uncompressedSize <= NATIVE_INFLATE_FAST_PATH_MAX_BYTES &&
-      entry.uncompressedSize <= budget
+      entry.uncompressedSize <= fastCap
     ) {
-      // Native node:zlib SIMD fast path (avoids Web DecompressionStream setup per entry)
-      const raw = await readFileRange(file, dataOffset, entry.compressedSize);
-      if (raw.byteLength < entry.compressedSize) return { status: "failed" };
+      // Native node:zlib SIMD fast path with strict <= 8 MiB cap (blocks spoofed-header ZIP bombs)
+      let raw: Uint8Array<ArrayBuffer>;
+      if (entry.compressedSize <= reusableBuf.byteLength) {
+        await file.seek(dataOffset, Deno.SeekMode.Start);
+        const n = await readExactInto(file, reusableBuf, entry.compressedSize);
+        if (n < entry.compressedSize) return { status: "failed" };
+        raw = reusableBuf.subarray(0, n);
+      } else {
+        raw = await readFileRange(file, dataOffset, entry.compressedSize);
+        if (raw.byteLength < entry.compressedSize) return { status: "failed" };
+      }
       let out: Uint8Array;
       try {
-        out = inflateRawSync(raw, { maxOutputLength: budget });
+        out = inflateRawSync(raw, { maxOutputLength: fastCap });
       } catch (err) {
         return { status: isZlibMaxOutputError(err) ? "unsafe" : "failed" };
       }
@@ -605,6 +612,9 @@ async function streamZipEntry(
         try {
           let remaining = entry.compressedSize;
           while (remaining > 0) {
+            if (signal?.aborted) {
+              throw new Error("Aborted");
+            }
             const toRead = Math.min(remaining, STREAM_CHUNK_SIZE);
             const buf = new Uint8Array(new ArrayBuffer(toRead));
             const n = await readExactInto(file, buf, toRead);
@@ -623,6 +633,12 @@ async function streamZipEntry(
 
       try {
         while (true) {
+          if (signal?.aborted) {
+            await reader.cancel().catch(() => {});
+            await writer.abort().catch(() => {});
+            await feedPromise;
+            return { status: "failed" };
+          }
           const { value, done } = await reader.read();
           if (done) break;
           if (value) {
@@ -663,11 +679,16 @@ async function streamZipEntry(
 /**
  * Pure-Deno deep integrity verifier for `.zip` / `.epub` / `.cbz` archives:
  * decompresses every Stored/Deflate entry and verifies uncompressed size and IEEE CRC-32
- * without requiring an external `unzip` binary.
+ * without requiring an external `unzip` binary. Optionally asserts `requiredEntry` (e.g.
+ * `"META-INF/container.xml"` for EPUBs) in the same single ZIP open.
  */
 export async function verifyZipArchiveIntegrity(
   zipPath: string,
-  limits?: { maxTotalBytes?: number; maxEntryBytes?: number },
+  limits?: {
+    maxTotalBytes?: number;
+    maxEntryBytes?: number;
+    requiredEntry?: string;
+  },
 ): Promise<{ valid: boolean; reason?: string; unsupported?: boolean }> {
   const maxTotalBytes = limits?.maxTotalBytes ?? 10 * 1024 * 1024 * 1024;
   const maxEntryBytes = limits?.maxEntryBytes ?? 4 * 1024 * 1024 * 1024;
@@ -695,7 +716,17 @@ export async function verifyZipArchiveIntegrity(
       };
     }
 
-    const reusableBuf = new Uint8Array(new ArrayBuffer(STREAM_CHUNK_SIZE));
+    if (
+      limits?.requiredEntry &&
+      !findMatchingEntry(entries, limits.requiredEntry, true)
+    ) {
+      return {
+        valid: false,
+        reason: `Archive missing required entry "${limits.requiredEntry}"`,
+      };
+    }
+
+    const reusableBuf = new Uint8Array(new ArrayBuffer(STORED_CHUNK_SIZE));
     let totalBytes = 0;
 
     for (const entry of entries) {
@@ -743,15 +774,21 @@ export async function verifyZipArchiveIntegrity(
 /**
  * Extracts a ZIP archive into `destDir` in pure Deno using streaming Stored/Deflate
  * extraction with built-in ZIP64, CRC-32, exact-length, zip-slip, symlink, encryption,
- * and decompressed-size guards.
+ * `AbortSignal`, and decompressed-size guards.
  */
 export async function extractZipArchive(
   zipPath: string,
   destDir: string,
-  limits?: { maxTotalBytes?: number; maxEntryBytes?: number },
+  limits?: {
+    maxTotalBytes?: number;
+    maxEntryBytes?: number;
+    signal?: AbortSignal;
+  },
 ): Promise<PureZipExtractResult> {
   const maxTotalBytes = limits?.maxTotalBytes ?? 10 * 1024 * 1024 * 1024;
   const maxEntryBytes = limits?.maxEntryBytes ?? 4 * 1024 * 1024 * 1024;
+  const signal = limits?.signal;
+  if (signal?.aborted) return "failed";
 
   let file: Deno.FsFile;
   try {
@@ -783,10 +820,11 @@ export async function extractZipArchive(
     const resolvedDest = resolve(destDir);
     await Deno.mkdir(resolvedDest, { recursive: true });
     const createdDirs = new Set<string>([resolvedDest]);
-    const reusableBuf = new Uint8Array(new ArrayBuffer(STREAM_CHUNK_SIZE));
+    const reusableBuf = new Uint8Array(new ArrayBuffer(STORED_CHUNK_SIZE));
     let actualTotalBytes = 0;
 
     for (const entry of entries) {
+      if (signal?.aborted) return "failed";
       const normalized = normalizeZipPath(entry.fileName);
       const targetPath = resolve(resolvedDest, normalized);
       // Skip degenerate root entries like "." or "./"
@@ -818,7 +856,8 @@ export async function extractZipArchive(
           reusableBuf,
           maxEntryBytes,
           maxTotalBytes - actualTotalBytes,
-          (chunk) => writeAllToFile(outFile, chunk),
+          (chunk) => writeAll(outFile, chunk),
+          signal,
         );
         if (res.status !== "ok") {
           return res.status;
@@ -840,7 +879,8 @@ export async function extractZipArchive(
 /**
  * Pure-Deno atomic ZIP entry writer that embeds or replaces a single entry (such as
  * `ComicInfo.xml` inside a `.cbz` archive) without recompressing existing entries.
- * Returns `false` if the archive is ZIP64/corrupt or cannot be updated safely.
+ * Uses a fast sequential 1 MiB copy of `[0..cdOffset)` when appending a new entry
+ * (zero per-entry LFH seeks). Returns `false` if ZIP64/corrupt or cannot update safely.
  */
 export async function appendOrReplaceZipEntry(
   zipPath: string,
@@ -848,7 +888,7 @@ export async function appendOrReplaceZipEntry(
   content: Uint8Array | string,
 ): Promise<boolean> {
   const payload = typeof content === "string"
-    ? new TextEncoder().encode(content)
+    ? utf8Encoder.encode(content)
     : content;
   const normNewName = normalizeZipPath(entryName).replace(/^\/+/, "");
   const lowerNewName = normNewName.toLowerCase();
@@ -873,8 +913,11 @@ export async function appendOrReplaceZipEntry(
       return false;
     }
 
-    // Only rewrite standard 32-bit ZIPs (keeps CD/EOCD rebuild clean and fast)
-    if (st.size + payload.byteLength + 1024 > 0xffff_fffe) {
+    // Only rewrite standard 32-bit ZIPs (bail early on >0xffff entries or >4 GiB)
+    if (
+      entries.length >= 0xffff ||
+      st.size + payload.byteLength + 1024 > 0xffff_fffe
+    ) {
       return false;
     }
 
@@ -887,6 +930,8 @@ export async function appendOrReplaceZipEntry(
       rawCd.byteLength,
     );
 
+    // Bail out safely if any entry contains a ZIP64 extra field (tag 0x0001)
+    let hasExistingTarget = false;
     const keptRecords: Array<{
       entry: ZipEntryInfo;
       cdRecord: Uint8Array;
@@ -896,11 +941,22 @@ export async function appendOrReplaceZipEntry(
       const nameLen = rawCdView.getUint16(cdPos + 28, true);
       const extraLen = rawCdView.getUint16(cdPos + 30, true);
       const commentLen = rawCdView.getUint16(cdPos + 32, true);
+      // Scan extra field tags for ZIP64 (0x0001)
+      let exPos = cdPos + 46 + nameLen;
+      const exEnd = exPos + extraLen;
+      while (exPos + 4 <= exEnd) {
+        const tag = rawCdView.getUint16(exPos, true);
+        const len = rawCdView.getUint16(exPos + 2, true);
+        if (tag === 0x0001) return false;
+        exPos += 4 + len;
+      }
+
       const recLen = 46 + nameLen + extraLen + commentLen;
       const recSlice = rawCd.slice(cdPos, cdPos + recLen);
       cdPos += recLen;
 
       if (normalizeZipPath(entry.fileName).toLowerCase() === lowerNewName) {
+        hasExistingTarget = true;
         continue;
       }
       keptRecords.push({ entry, cdRecord: recSlice });
@@ -911,85 +967,89 @@ export async function appendOrReplaceZipEntry(
       create: true,
       truncate: true,
     });
-    const copyBuf = new Uint8Array(new ArrayBuffer(STREAM_CHUNK_SIZE));
+    const copyBuf = new Uint8Array(new ArrayBuffer(STORED_CHUNK_SIZE));
     const newCdChunks: Uint8Array[] = [];
     let outOffset = 0;
 
-    // Copy each kept entry's exact local header + compressed payload (plus optional data descriptor)
-    for (const { entry, cdRecord } of keptRecords) {
-      const lfhFixed = await readFileRange(
-        srcFile,
-        entry.localHeaderOffset,
-        30,
-      );
-      if (lfhFixed.byteLength < 30) return false;
-      const lfhView = new DataView(
-        lfhFixed.buffer,
-        lfhFixed.byteOffset,
-        lfhFixed.byteLength,
-      );
-      if (lfhView.getUint32(0, true) !== LFH_SIG) return false;
-      const lfhNameLen = lfhView.getUint16(26, true);
-      const lfhExtraLen = lfhView.getUint16(28, true);
-      const localHeaderTotal = 30 + lfhNameLen + lfhExtraLen;
-      const hasDataDescriptor = (entry.generalPurposeFlags & 0x0008) !== 0;
-
-      // Update local header offset inside the copied CD record
-      const recView = new DataView(
-        cdRecord.buffer,
-        cdRecord.byteOffset,
-        cdRecord.byteLength,
-      );
-      recView.setUint32(42, outOffset, true);
-      // If entry had data descriptor, clear bit 3 in both LFH & CD and populate sizes/CRC in LFH
-      const lfhBytes = await readFileRange(
-        srcFile,
-        entry.localHeaderOffset,
-        localHeaderTotal,
-      );
-      if (hasDataDescriptor) {
-        const lView = new DataView(
-          lfhBytes.buffer,
-          lfhBytes.byteOffset,
-          lfhBytes.byteLength,
-        );
-        lView.setUint16(6, entry.generalPurposeFlags & ~0x0008, true);
-        lView.setUint32(14, entry.crc32, true);
-        lView.setUint32(18, entry.compressedSize, true);
-        lView.setUint32(22, entry.uncompressedSize, true);
-        recView.setUint16(8, entry.generalPurposeFlags & ~0x0008, true);
-      }
-
-      await writeAllToFile(dstFile, lfhBytes);
-      outOffset += lfhBytes.byteLength;
-
-      await srcFile.seek(
-        entry.localHeaderOffset + localHeaderTotal,
-        Deno.SeekMode.Start,
-      );
-      let remaining = entry.compressedSize;
+    if (!hasExistingTarget) {
+      // Fast path: sequential 1 MiB copy of [0..cdOffset) preserves all local headers & offsets verbatim
+      await srcFile.seek(0, Deno.SeekMode.Start);
+      let remaining = cdOffset;
       while (remaining > 0) {
         const toRead = Math.min(remaining, copyBuf.byteLength);
         const n = await readExactInto(srcFile, copyBuf, toRead);
         if (n === 0) return false;
-        await writeAllToFile(dstFile, copyBuf.subarray(0, n));
+        await writeAll(dstFile, copyBuf.subarray(0, n));
         outOffset += n;
         remaining -= n;
       }
-      newCdChunks.push(cdRecord);
+      newCdChunks.push(rawCd);
+    } else {
+      // Replace path: copy each kept entry's exact local header + compressed payload
+      for (const { entry, cdRecord } of keptRecords) {
+        const lfhFixed = await readFileRange(
+          srcFile,
+          entry.localHeaderOffset,
+          30,
+        );
+        if (lfhFixed.byteLength < 30) return false;
+        const lfhView = new DataView(
+          lfhFixed.buffer,
+          lfhFixed.byteOffset,
+          lfhFixed.byteLength,
+        );
+        if (lfhView.getUint32(0, true) !== LFH_SIG) return false;
+        const lfhNameLen = lfhView.getUint16(26, true);
+        const lfhExtraLen = lfhView.getUint16(28, true);
+        const varLen = lfhNameLen + lfhExtraLen;
+        const hasDataDescriptor = (entry.generalPurposeFlags & 0x0008) !== 0;
+
+        const recView = new DataView(
+          cdRecord.buffer,
+          cdRecord.byteOffset,
+          cdRecord.byteLength,
+        );
+        recView.setUint32(42, outOffset, true);
+
+        const lfhVar = varLen > 0
+          ? await readFileRange(srcFile, entry.localHeaderOffset + 30, varLen)
+          : new Uint8Array(0);
+        if (hasDataDescriptor) {
+          lfhView.setUint16(6, entry.generalPurposeFlags & ~0x0008, true);
+          lfhView.setUint32(14, entry.crc32, true);
+          lfhView.setUint32(18, entry.compressedSize, true);
+          lfhView.setUint32(22, entry.uncompressedSize, true);
+          recView.setUint16(8, entry.generalPurposeFlags & ~0x0008, true);
+        }
+
+        await writeAll(dstFile, lfhFixed);
+        if (lfhVar.byteLength > 0) await writeAll(dstFile, lfhVar);
+        outOffset += 30 + lfhVar.byteLength;
+
+        let remaining = entry.compressedSize;
+        while (remaining > 0) {
+          const toRead = Math.min(remaining, copyBuf.byteLength);
+          const n = await readExactInto(srcFile, copyBuf, toRead);
+          if (n === 0) return false;
+          await writeAll(dstFile, copyBuf.subarray(0, n));
+          outOffset += n;
+          remaining -= n;
+        }
+        newCdChunks.push(cdRecord);
+      }
     }
 
     // Write the new entry (Stored — XML metadata is tiny and universally readable)
-    const newNameBytes = new TextEncoder().encode(normNewName);
+    const newNameBytes = utf8Encoder.encode(normNewName);
     const newCrc = crc32(payload);
     const newLocalOffset = outOffset;
 
     const newLfh = new Uint8Array(30 + newNameBytes.byteLength);
     const newLfhView = new DataView(newLfh.buffer);
     newLfhView.setUint32(0, LFH_SIG, true);
-    newLfhView.setUint16(4, 20, true); // version needed 2.0
-    newLfhView.setUint16(6, 0x0800, true); // UTF-8 filename flag
-    newLfhView.setUint16(8, 0, true); // Stored
+    newLfhView.setUint16(4, 20, true);
+    newLfhView.setUint16(6, 0x0800, true);
+    newLfhView.setUint16(8, 0, true);
     newLfhView.setUint16(10, 0, true);
     newLfhView.setUint16(12, 0, true);
     newLfhView.setUint32(14, newCrc, true);
@@ -999,9 +1059,9 @@ export async function appendOrReplaceZipEntry(
     newLfhView.setUint16(28, 0, true);
     newLfh.set(newNameBytes, 30);
 
-    await writeAllToFile(dstFile, newLfh);
+    await writeAll(dstFile, newLfh);
     outOffset += newLfh.byteLength;
-    await writeAllToFile(dstFile, payload);
+    await writeAll(dstFile, payload);
     outOffset += payload.byteLength;
 
     const newCdRec = new Uint8Array(46 + newNameBytes.byteLength);
@@ -1029,11 +1089,11 @@ export async function appendOrReplaceZipEntry(
     const newCdStart = outOffset;
     let newCdTotalSize = 0;
     for (const chunk of newCdChunks) {
-      await writeAllToFile(dstFile, chunk);
+      await writeAll(dstFile, chunk);
       newCdTotalSize += chunk.byteLength;
     }
 
-    const totalEntries = newCdChunks.length;
+    const totalEntries = keptRecords.length + 1;
     if (totalEntries > 0xffff) return false;
     const eocdBuf = new Uint8Array(22);
     const eocdView = new DataView(eocdBuf.buffer);
@@ -1045,7 +1105,7 @@ export async function appendOrReplaceZipEntry(
     eocdView.setUint32(12, newCdTotalSize, true);
     eocdView.setUint32(16, newCdStart, true);
     eocdView.setUint16(20, 0, true);
-    await writeAllToFile(dstFile, eocdBuf);
+    await writeAll(dstFile, eocdBuf);
 
     dstFile.close();
     dstFile = undefined;

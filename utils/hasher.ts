@@ -67,7 +67,7 @@ export function crc32(data: Uint8Array): number {
 
 // --- Optional hardware-accelerated streaming SHA-1 via system OpenSSL `libcrypto` (ARMv8 sha1 & x86 SHA-NI) ---
 
-const OPENSSL_SYMBOLS = {
+const OPENSSL_CORE_SYMBOLS = {
   EVP_MD_CTX_new: { parameters: [], result: "pointer" },
   EVP_MD_CTX_free: { parameters: ["pointer"], result: "void" },
   EVP_sha1: { parameters: [], result: "pointer" },
@@ -85,14 +85,26 @@ const OPENSSL_SYMBOLS = {
   },
 } as const;
 
-type OpenSslLib = Deno.DynamicLibrary<typeof OPENSSL_SYMBOLS>;
+const OPENSSL3_FETCH_SYMBOLS = {
+  ...OPENSSL_CORE_SYMBOLS,
+  EVP_MD_fetch: {
+    parameters: ["pointer", "buffer", "pointer"],
+    result: "pointer",
+  },
+} as const;
+
+type OpenSslLib = Deno.DynamicLibrary<typeof OPENSSL_CORE_SYMBOLS>;
 
 interface OpenSslSha1State {
   lib: OpenSslLib;
   sha1Md: Deno.PointerValue;
   libName: string;
+  ctxPool: Deno.PointerObject[];
+  sharedOneShotCtx: Deno.PointerObject;
+  sharedOutBuf: Uint8Array<ArrayBuffer>;
 }
 
+const MAX_CTX_POOL_SIZE = 16;
 let openSslProbeDone = false;
 let openSslState: OpenSslSha1State | null = null;
 
@@ -125,6 +137,9 @@ function getOpenSslLibCandidates(): string[] {
       "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
     ];
   }
+  if (Deno.build.os === "windows") {
+    return ["libcrypto-3-x64.dll", "libcrypto-1_1-x64.dll"];
+  }
   return [];
 }
 
@@ -137,33 +152,72 @@ function getOpenSslSha1(): OpenSslSha1State | null {
     return null;
   }
 
+  const sha1NameCstr = new Uint8Array([0x53, 0x48, 0x41, 0x31, 0x00]); // "SHA1\0"
+
   for (const candidate of getOpenSslLibCandidates()) {
     try {
-      const lib = Deno.dlopen(candidate, OPENSSL_SYMBOLS);
-      const sha1Md = lib.symbols.EVP_sha1();
+      let lib: OpenSslLib;
+      let sha1Md: Deno.PointerValue = null;
+      try {
+        const lib3 = Deno.dlopen(candidate, OPENSSL3_FETCH_SYMBOLS);
+        sha1Md = lib3.symbols.EVP_MD_fetch(null, sha1NameCstr, null);
+        lib = lib3 as unknown as OpenSslLib;
+      } catch {
+        lib = Deno.dlopen(candidate, OPENSSL_CORE_SYMBOLS);
+      }
+
+      if (!sha1Md) {
+        sha1Md = lib.symbols.EVP_sha1();
+      }
       if (!sha1Md) {
         lib.close();
         continue;
       }
-      // Smoke-test one init/free cycle so broken stubs never get used
-      const testCtx = lib.symbols.EVP_MD_CTX_new();
-      if (!testCtx) {
+      const sharedOneShotCtx = lib.symbols.EVP_MD_CTX_new();
+      if (!sharedOneShotCtx) {
         lib.close();
         continue;
       }
-      const ok = lib.symbols.EVP_DigestInit_ex(testCtx, sha1Md, null);
-      lib.symbols.EVP_MD_CTX_free(testCtx);
-      if (ok !== 1) {
+      if (lib.symbols.EVP_DigestInit_ex(sharedOneShotCtx, sha1Md, null) !== 1) {
+        lib.symbols.EVP_MD_CTX_free(sharedOneShotCtx);
         lib.close();
         continue;
       }
-      openSslState = { lib, sha1Md, libName: candidate };
+      openSslState = {
+        lib,
+        sha1Md,
+        libName: candidate,
+        ctxPool: [],
+        sharedOneShotCtx,
+        sharedOutBuf: new Uint8Array(new ArrayBuffer(20)),
+      };
       return openSslState;
     } catch {
       // Try next library name
     }
   }
   return null;
+}
+
+function acquireOpenSslCtx(ossl: OpenSslSha1State): Deno.PointerObject | null {
+  const ctx = ossl.ctxPool.pop() ?? ossl.lib.symbols.EVP_MD_CTX_new();
+  if (!ctx) return null;
+  if (ossl.lib.symbols.EVP_DigestInit_ex(ctx, ossl.sha1Md, null) !== 1) {
+    ossl.lib.symbols.EVP_MD_CTX_free(ctx);
+    return null;
+  }
+  return ctx;
+}
+
+function releaseOpenSslCtx(
+  ossl: OpenSslSha1State,
+  ctx: Deno.PointerObject,
+): void {
+  if (ossl.ctxPool.length < MAX_CTX_POOL_SIZE) {
+    ossl.ctxPool.push(ctx);
+  } else {
+    ossl.lib.symbols.EVP_MD_CTX_free(ctx);
+  }
 }
 
 /**
@@ -186,7 +240,7 @@ export function getHashBackendInfo(): {
 
 /**
  * Fast one-shot buffer hashing:
- * - SHA-1 uses hardware-accelerated OpenSSL FFI (if granted) or native WebCrypto (`aws-lc-rs`/ring)
+ * - SHA-1 uses hardware-accelerated OpenSSL FFI (reused fetched EVP_MD & CTX) or native WebCrypto (`aws-lc-rs`/ring)
  * - MD5 uses Deno's native Rust `node:crypto`
  */
 export async function hashBuffer(
@@ -204,26 +258,29 @@ export async function hashBuffer(
   if (needSha1) {
     const ossl = getOpenSslSha1();
     if (ossl) {
-      const ctx = ossl.lib.symbols.EVP_MD_CTX_new();
-      if (ctx) {
-        try {
-          if (
-            ossl.lib.symbols.EVP_DigestInit_ex(ctx, ossl.sha1Md, null) === 1
-          ) {
-            if (bytes.byteLength > 0) {
-              ossl.lib.symbols.EVP_DigestUpdate(
-                ctx,
-                bytes as Uint8Array<ArrayBuffer>,
-                BigInt(bytes.byteLength),
-              );
-            }
-            const out = new Uint8Array(20);
-            if (ossl.lib.symbols.EVP_DigestFinal_ex(ctx, out, null) === 1) {
-              result.sha1 = encodeHex(out);
-            }
-          }
-        } finally {
-          ossl.lib.symbols.EVP_MD_CTX_free(ctx);
+      // Synchronous execution on the JS thread: safe to reuse `sharedOneShotCtx` & `sharedOutBuf`
+      if (
+        ossl.lib.symbols.EVP_DigestInit_ex(
+          ossl.sharedOneShotCtx,
+          ossl.sha1Md,
+          null,
+        ) === 1
+      ) {
+        if (bytes.byteLength > 0) {
+          ossl.lib.symbols.EVP_DigestUpdate(
+            ossl.sharedOneShotCtx,
+            bytes as Uint8Array<ArrayBuffer>,
+            BigInt(bytes.byteLength),
+          );
+        }
+        if (
+          ossl.lib.symbols.EVP_DigestFinal_ex(
+            ossl.sharedOneShotCtx,
+            ossl.sharedOutBuf,
+            null,
+          ) === 1
+        ) {
+          result.sha1 = encodeHex(ossl.sharedOutBuf);
         }
       }
     }
@@ -244,8 +301,9 @@ export async function hashBuffer(
 
 /**
  * Creates a streaming single-pass SHA-1 / MD5 hasher without `ReadableStream.tee()`:
- * - SHA-1 uses hardware-accelerated OpenSSL `EVP_sha1` FFI when `--allow-ffi` & `libcrypto` are available
- *   (ARMv8 `sha1` / x86 `SHA-NI`), transparently falling back to `@std/crypto` WASM otherwise.
+ * - SHA-1 uses hardware-accelerated OpenSSL `EVP_sha1` FFI with pooled `EVP_MD_CTX` when
+ *   `--allow-ffi` & `libcrypto` are available, transparently falling back to `@std/crypto` WASM
+ *   (cloning enqueued slices so reusable caller buffers never alias/corrupt async WASM reads).
  * - MD5 uses Deno's native Rust `node:crypto` `createHash("md5")` synchronously.
  */
 export function createStreamHasher(
@@ -265,16 +323,10 @@ export function createStreamHasher(
   if (needSha1) {
     const candidate = getOpenSslSha1();
     if (candidate) {
-      const ctx = candidate.lib.symbols.EVP_MD_CTX_new();
-      if (
-        ctx &&
-        candidate.lib.symbols.EVP_DigestInit_ex(ctx, candidate.sha1Md, null) ===
-          1
-      ) {
+      const ctx = acquireOpenSslCtx(candidate);
+      if (ctx) {
         ossl = candidate;
         osslCtx = ctx;
-      } else if (ctx) {
-        candidate.lib.symbols.EVP_MD_CTX_free(ctx);
       }
     }
 
@@ -296,10 +348,10 @@ export function createStreamHasher(
     ctxFinalizer.register(token, osslCtx, token);
   }
 
-  const freeOpenSslCtx = () => {
+  const returnOpenSslCtx = () => {
     if (ossl && osslCtx) {
       ctxFinalizer.unregister(token);
-      ossl.lib.symbols.EVP_MD_CTX_free(osslCtx);
+      releaseOpenSslCtx(ossl, osslCtx);
       osslCtx = null;
     }
   };
@@ -321,7 +373,8 @@ export function createStreamHasher(
           throw new Error("OpenSSL EVP_DigestUpdate failed");
         }
       } else if (sha1Ctrl) {
-        sha1Ctrl.enqueue(chunk);
+        // Clone chunk so callers reusing a read buffer cannot overwrite bytes before WASM drains it
+        sha1Ctrl.enqueue(chunk.slice());
       }
     },
 
@@ -338,13 +391,18 @@ export function createStreamHasher(
 
       if (ossl && osslCtx) {
         try {
-          const out = new Uint8Array(20);
-          if (ossl.lib.symbols.EVP_DigestFinal_ex(osslCtx, out, null) !== 1) {
+          if (
+            ossl.lib.symbols.EVP_DigestFinal_ex(
+              osslCtx,
+              ossl.sharedOutBuf,
+              null,
+            ) !== 1
+          ) {
             throw new Error("OpenSSL EVP_DigestFinal_ex failed");
           }
-          result.sha1 = encodeHex(out);
+          result.sha1 = encodeHex(ossl.sharedOutBuf);
         } finally {
-          freeOpenSslCtx();
+          returnOpenSslCtx();
         }
       } else if (sha1FallbackPromise) {
         sha1Ctrl?.close();
@@ -357,7 +415,7 @@ export function createStreamHasher(
     dispose(): void {
       if (finalized) return;
       finalized = true;
-      freeOpenSslCtx();
+      returnOpenSslCtx();
       if (sha1Ctrl) {
         try {
           sha1Ctrl.error(new Error("Hasher disposed"));
@@ -372,11 +430,29 @@ export function createStreamHasher(
 export const ONE_SHOT_HASH_MAX_BYTES = 16 * 1024 * 1024;
 const DIRECT_FILE_READ_BUFFER_SIZE = 1024 * 1024; // 1 MiB reusable buffer
 
+// Small reusable pair of 1 MiB buffers for double-buffered DMA + FFI hashing
+const freeReadBuffers: Uint8Array<ArrayBuffer>[] = [];
+const MAX_POOLED_READ_BUFFERS = 8;
+
+function acquireReadBuffer(): Uint8Array<ArrayBuffer> {
+  return freeReadBuffers.pop() ??
+    new Uint8Array(new ArrayBuffer(DIRECT_FILE_READ_BUFFER_SIZE));
+}
+
+function releaseReadBuffer(buf: Uint8Array<ArrayBuffer>): void {
+  if (freeReadBuffers.length < MAX_POOLED_READ_BUFFERS) {
+    freeReadBuffers.push(buf);
+  }
+}
+
 /**
- * Hashes a file directly from disk using:
- * - Single `Deno.readFile` + `hashBuffer` for files <= 16 MiB
- * - Reusable 1 MiB `file.read()` loop + `createStreamHasher` for larger files
- *   (avoids 16 KiB `FsFile.readable` / Web Stream chunking overhead).
+ * Hashes a file directly from disk:
+ * - When OpenSSL FFI is active (or MD5-only): uses double-buffered 1 MiB pooled reads
+ *   to pipeline async OS disk reads concurrently with synchronous hardware SHA-1 / native MD5
+ *   (constant 2 MiB memory, zero per-file 16 MiB allocations).
+ * - When OpenSSL FFI is unavailable and SHA-1 is requested:
+ *   - `<= 16 MiB`: single `Deno.readFile` + hardware WebCrypto (`aws-lc-rs`/ring) 1-shot
+ *   - `> 16 MiB`: pull-based `ReadableStream` (natural backpressure, zero buffer-aliasing)
  */
 export async function hashFileDirect(
   filePath: string,
@@ -384,30 +460,93 @@ export async function hashFileDirect(
   options: HasherOptions = { sha1: true, md5: true },
   onBytesRead?: (bytesDelta: number, totalRead: number) => void,
 ): Promise<Checksums> {
+  const needSha1 = options.sha1 ?? true;
+  const needMd5 = options.md5 ?? true;
   const size = knownSize ?? (await Deno.stat(filePath)).size;
-  if (size <= ONE_SHOT_HASH_MAX_BYTES) {
+
+  const hasSyncSha1 = !needSha1 || Boolean(getOpenSslSha1());
+
+  // Small files without FFI: WebCrypto 1-shot uses hardware SHA-NI/ARMv8 sha1
+  if (!hasSyncSha1 && size <= ONE_SHOT_HASH_MAX_BYTES) {
+    const bytes = await Deno.readFile(filePath);
+    onBytesRead?.(bytes.byteLength, bytes.byteLength);
+    return await hashBuffer(bytes, options);
+  }
+
+  // Tiny files (<= 1 MiB) with FFI/MD5: single readFile avoids double-buffer overhead
+  if (hasSyncSha1 && size <= DIRECT_FILE_READ_BUFFER_SIZE) {
     const bytes = await Deno.readFile(filePath);
     onBytesRead?.(bytes.byteLength, bytes.byteLength);
     return await hashBuffer(bytes, options);
   }
 
   const file = await Deno.open(filePath, { read: true });
+
+  // Non-FFI SHA-1 on > 16 MiB files: pull-based stream gives natural backpressure & zero aliasing
+  if (!hasSyncSha1) {
+    const md5Hasher = needMd5 ? createHash("md5") : undefined;
+    let totalRead = 0;
+    const pullStream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const chunkBuf = new Uint8Array(DIRECT_FILE_READ_BUFFER_SIZE);
+        const n = await file.read(chunkBuf);
+        if (n === null) {
+          controller.close();
+          return;
+        }
+        const slice = n === chunkBuf.byteLength
+          ? chunkBuf
+          : chunkBuf.subarray(0, n);
+        if (md5Hasher) md5Hasher.update(slice);
+        totalRead += n;
+        onBytesRead?.(n, totalRead);
+        controller.enqueue(slice);
+      },
+    });
+    try {
+      const shaBuf = await stdCrypto.subtle.digest(
+        "SHA-1",
+        pullStream as unknown as AsyncIterable<BufferSource>,
+      );
+      const res: Checksums = { sha1: encodeHex(shaBuf) };
+      if (md5Hasher) res.md5 = md5Hasher.digest("hex");
+      return res;
+    } finally {
+      try {
+        file.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // Hardware FFI SHA-1 / synchronous MD5: double-buffered 1 MiB read loop (DMA overlaps CPU hashing)
   const hasher = createStreamHasher(options);
-  const buf = new Uint8Array(DIRECT_FILE_READ_BUFFER_SIZE);
+  let bufA = acquireReadBuffer();
+  let bufB = acquireReadBuffer();
   let totalRead = 0;
   try {
+    let pendingRead = file.read(bufA);
     while (true) {
-      const n = await file.read(buf);
+      const n = await pendingRead;
       if (n === null) break;
+      // Kick off the next 1 MiB OS read into bufB BEFORE hashing bufA synchronously
+      const nextRead = file.read(bufB);
       if (n > 0) {
-        hasher.update(buf.subarray(0, n));
+        hasher.update(bufA.subarray(0, n));
         totalRead += n;
         onBytesRead?.(n, totalRead);
       }
+      const swap = bufA;
+      bufA = bufB;
+      bufB = swap;
+      pendingRead = nextRead;
     }
     return await hasher.digest();
   } finally {
     hasher.dispose();
+    releaseReadBuffer(bufA);
+    releaseReadBuffer(bufB);
     try {
       file.close();
     } catch {

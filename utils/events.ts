@@ -1,5 +1,11 @@
 import { Options, Totals } from "../types/general.ts";
-import { BandwidthLimiter, RateLimitCoordinator } from "./streamProgress.ts";
+import { parseSize } from "./generic.ts";
+import {
+  BandwidthLimiter,
+  globalRateLimitCoordinator,
+  parseBandwidthSchedule,
+  RateLimitCoordinator,
+} from "./streamProgress.ts";
 
 /**
  * Structured lifecycle and progress events emitted by core operations so both
@@ -76,11 +82,21 @@ export function createRunContext(
   signal: AbortSignal,
   sink: EventSink = new NullEventSink(),
 ): RunContext {
+  const bytesPerSec = parseSize(options.rateLimit) ?? 0;
+  const bandwidthLimiter = new BandwidthLimiter(bytesPerSec);
+  if (options.rateLimitSchedule) {
+    try {
+      const rules = parseBandwidthSchedule(options.rateLimitSchedule);
+      bandwidthLimiter.setSchedule(rules, bytesPerSec);
+    } catch {
+      // Invalid schedule falls back to static rateLimit
+    }
+  }
   return {
     options,
     signal,
     sink,
-    bandwidthLimiter: new BandwidthLimiter(0),
-    rateLimitCoordinator: new RateLimitCoordinator(),
+    bandwidthLimiter,
+    rateLimitCoordinator: globalRateLimitCoordinator,
   };
 }

@@ -247,3 +247,97 @@ Deno.test("readAudioEmbeddedTags - parses MP3 ID3v2.3 and FLAC Vorbis comments",
     assertEquals(flacTags.track, 3);
   });
 });
+
+Deno.test("embeddedMetadata - seeks past >64 KiB APIC/PICTURE blocks in MP3 and FLAC", async () => {
+  await withTempDir(async (dir) => {
+    const enc = new TextEncoder();
+
+    // 1. MP3 with 80 KiB APIC frame preceding TIT2 & TPE1
+    const bigApicPayload = new Uint8Array(80 * 1024);
+    const makeId3v23Frame = (id: string, payload: Uint8Array) => {
+      const out = new Uint8Array(10 + payload.length);
+      out.set(enc.encode(id), 0);
+      new DataView(out.buffer).setUint32(4, payload.length, false);
+      out.set(payload, 10);
+      return out;
+    };
+    const makeTextPayload = (text: string) => {
+      const b = enc.encode(text);
+      const out = new Uint8Array(1 + b.length);
+      out[0] = 3; // UTF-8
+      out.set(b, 1);
+      return out;
+    };
+    const mp3Frames = [
+      makeId3v23Frame("APIC", bigApicPayload),
+      makeId3v23Frame("TIT2", makeTextPayload("Deep Track")),
+      makeId3v23Frame("TPE1", makeTextPayload("Late Artist")),
+    ];
+    const framesLen = mp3Frames.reduce((s, f) => s + f.length, 0);
+    const mp3 = new Uint8Array(10 + framesLen);
+    mp3.set([0x49, 0x44, 0x33, 3, 0, 0], 0);
+    mp3[6] = (framesLen >> 21) & 0x7f;
+    mp3[7] = (framesLen >> 14) & 0x7f;
+    mp3[8] = (framesLen >> 7) & 0x7f;
+    mp3[9] = framesLen & 0x7f;
+    let mp = 10;
+    for (const f of mp3Frames) {
+      mp3.set(f, mp);
+      mp += f.length;
+    }
+    const mp3Path = join(dir, "big_cover.mp3");
+    await Deno.writeFile(mp3Path, mp3);
+
+    const mp3Tags = await readAudioEmbeddedTags(mp3Path);
+    assertExists(mp3Tags);
+    assertEquals(mp3Tags.title, "Deep Track");
+    assertEquals(mp3Tags.artist, "Late Artist");
+
+    // 2. FLAC with 80 KiB PICTURE block (type 6) before VORBIS_COMMENT (type 4)
+    const picLen = 80 * 1024;
+    const vendor = enc.encode("libFLAC");
+    const comments = [
+      "TITLE=Beyond 64K",
+      "ARTIST=Track Artist",
+      "ALBUMARTIST=Album Maestro",
+    ].map((c) => enc.encode(c));
+    const vcLen = 4 + vendor.length + 4 +
+      comments.reduce((s, c) => s + 4 + c.length, 0);
+
+    const flac = new Uint8Array(4 + 4 + picLen + 4 + vcLen);
+    flac.set(enc.encode("fLaC"), 0);
+    // Block 1: PICTURE (type 6, not last)
+    flac[4] = 6;
+    flac[5] = (picLen >> 16) & 0xff;
+    flac[6] = (picLen >> 8) & 0xff;
+    flac[7] = picLen & 0xff;
+    // Block 2: VORBIS_COMMENT (type 4, last)
+    const vcOff = 8 + picLen;
+    flac[vcOff] = 0x80 | 4;
+    flac[vcOff + 1] = (vcLen >> 16) & 0xff;
+    flac[vcOff + 2] = (vcLen >> 8) & 0xff;
+    flac[vcOff + 3] = vcLen & 0xff;
+    const fv = new DataView(flac.buffer, vcOff + 4);
+    let cp = 0;
+    fv.setUint32(cp, vendor.length, true);
+    cp += 4;
+    flac.set(vendor, vcOff + 4 + cp);
+    cp += vendor.length;
+    fv.setUint32(cp, comments.length, true);
+    cp += 4;
+    for (const c of comments) {
+      fv.setUint32(cp, c.length, true);
+      cp += 4;
+      flac.set(c, vcOff + 4 + cp);
+      cp += c.length;
+    }
+    const flacPath = join(dir, "big_cover.flac");
+    await Deno.writeFile(flacPath, flac);
+
+    const flacTags = await readAudioEmbeddedTags(flacPath);
+    assertExists(flacTags);
+    assertEquals(flacTags.title, "Beyond 64K");
+    assertEquals(flacTags.artist, "Track Artist");
+    assertEquals(flacTags.albumArtist, "Album Maestro");
+  });
+});

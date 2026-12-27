@@ -3,7 +3,7 @@ import { retry, RetryError } from "@std/async";
 import { cyan } from "@std/fmt/colors";
 import { resolve } from "@std/path/resolve";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
-import { createStreamHasher, hashFileDirect } from "./hasher.ts";
+import { createStreamHasher, hashFileDirect, StreamHasher } from "./hasher.ts";
 import type { CryptoWorkerPool } from "./workerPool.ts";
 import {
   cleanupActiveStagingDirsSync,
@@ -29,25 +29,34 @@ import {
   verifyHashWithLazyMd5Fallback,
 } from "./checksums.ts";
 import {
+  AuthError,
   cacheFileName,
   createRetryOptions,
   retryOptions,
 } from "./constants.ts";
-import { getAvailableDiskSpaceBytes } from "./fileUtils.ts";
+import { getAvailableDiskSpaceBytes } from "./fsWalk.ts";
 import { applyPostDownloadSidecars, runShellHook } from "./hooks.ts";
 export { applyPostDownloadSidecars, runShellHook };
+import {
+  DownloadTransferCallbacks,
+  LiveTransferTracker,
+} from "./transferTracker.ts";
+export { LiveTransferTracker };
+export type { DownloadTransferCallbacks };
 import { formatBytes } from "./formatNumbers.ts";
 import {
   ensureDirCached,
   isChecksumCacheDirty,
   normalizeFsKey,
   renameWithWindowsRetry,
+  writeAll,
   writeJsonFile,
 } from "./fsStore.ts";
 import { parseSize } from "./generic.ts";
 import {
   globalBandwidthLimiter,
   globalRateLimitCoordinator,
+  parseBandwidthSchedule,
   StreamProgress,
 } from "./streamProgress.ts";
 
@@ -66,12 +75,35 @@ export function getActivePartFiles(): ReadonlySet<string> {
   return activePartFiles;
 }
 
+/**
+ * Classifies whether a download error is permanent (no point burning retries/backoff)
+ * vs transient (5xx, timeouts, stalls, TCP resets).
+ */
+export function isPermanentDownloadError(err: unknown): boolean {
+  if (err instanceof AuthError) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    /Strict checksum mismatch/i.test(msg) ||
+    /^(?:Failed to download after refresh:\s*)?HTTP\s*(404|410)\b/i.test(msg) ||
+    /Failed to download after refresh:\s*HTTP\s*(403|401)\b/i.test(msg) ||
+    /\bENOSPC\b|No space left on device/i.test(msg)
+  );
+}
+
 function recordFailedDownload(
   totals: Totals | undefined,
   download: DownloadInfo,
   error: string,
+  meta?: { attempts?: number; permanent?: boolean },
 ): void {
   if (!totals) return;
+  const attempts = meta?.attempts ?? 1;
+  const permanent = Boolean(meta?.permanent);
+  // Exponential watch-mode retry cooldown for transient errors: 5m, 15m, 45m, ... capped at 24h
+  const cooldownMs = Math.min(
+    24 * 60 * 60_000,
+    5 * 60_000 * Math.pow(3, Math.max(0, attempts - 1)),
+  );
   totals.failedDownloads = totals.failedDownloads ?? [];
   totals.failedDownloads.push({
     fileName: download.fileName,
@@ -81,6 +113,11 @@ function recordFailedDownload(
     machineName: download.machineName,
     filePath: download.filePath,
     lastFailedAt: new Date().toISOString(),
+    attempts,
+    permanent,
+    ...(permanent
+      ? {}
+      : { nextRetryAfter: new Date(Date.now() + cooldownMs).toISOString() }),
   });
 }
 
@@ -164,30 +201,58 @@ function isVaultDownload(download: DownloadInfo): boolean {
   return Boolean(download.subProductId);
 }
 
-async function writeAllToFsFile(
-  file: Deno.FsFile,
-  chunk: Uint8Array,
-): Promise<void> {
-  let offset = 0;
-  while (offset < chunk.byteLength) {
-    offset += await file.write(chunk.subarray(offset));
+const DOWNLOAD_WRITE_BUFFER_SIZE = 256 * 1024; // 256 KiB double-buffered writes
+
+/**
+ * Feeds an existing `.part` file prefix into a fresh `StreamHasher` using 1 MiB reads
+ * so a resumed HTTP 206 download hashes the full file in a single pass without re-reading
+ * the newly downloaded tail.
+ */
+async function seedHasherFromPartPrefix(
+  partPath: string,
+  prefixBytes: number,
+  hashOptions: HashOptions,
+): Promise<StreamHasher> {
+  const hasher = createStreamHasher(hashOptions);
+  const f = await Deno.open(partPath, { read: true });
+  const buf = new Uint8Array(1024 * 1024);
+  let remaining = prefixBytes;
+  try {
+    while (remaining > 0) {
+      const slice = remaining < buf.byteLength
+        ? buf.subarray(0, remaining)
+        : buf;
+      const n = await f.read(slice);
+      if (n === null || n === 0) break;
+      hasher.update(slice.subarray(0, n));
+      remaining -= n;
+    }
+    return hasher;
+  } catch (err) {
+    hasher.dispose();
+    throw err;
+  } finally {
+    try {
+      f.close();
+    } catch {
+      // ignore
+    }
   }
 }
-
-const DOWNLOAD_WRITE_BUFFER_SIZE = 256 * 1024; // 256 KiB double-buffered writes
 
 /**
  * Single-pass streaming writer + hasher: coalesces small network chunks into 256 KiB
  * double-buffered disk writes and overlaps asynchronous OS writes with synchronous
- * hardware SHA-1 / native MD5 hashing.
+ * hardware SHA-1 / native MD5 hashing (supporting both byte-0 and resumed `.part` streams).
  */
 async function writeAndHashSinglePass(
   downloadStream: ReadableStream<Uint8Array>,
   saveFile: Deno.FsFile,
   hashOptions: HashOptions,
   onAbort?: () => void,
+  existingHasher?: StreamHasher,
 ): Promise<Checksums> {
-  const hasher = createStreamHasher(hashOptions);
+  const hasher = existingHasher ?? createStreamHasher(hashOptions);
   const reader = downloadStream.getReader();
   let activeBuf = new Uint8Array(DOWNLOAD_WRITE_BUFFER_SIZE);
   let flushBuf = new Uint8Array(DOWNLOAD_WRITE_BUFFER_SIZE);
@@ -205,8 +270,7 @@ async function writeAndHashSinglePass(
     activeBuf = flushBuf;
     flushBuf = toWrite;
     offset = 0;
-    pendingWrite = writeAllToFsFile(saveFile, toWrite.subarray(0, len));
-    // Attach immediate catch handler to prevent unhandled rejection if reader throws before next await
+    pendingWrite = writeAll(saveFile, toWrite.subarray(0, len));
     pendingWrite.catch(() => {});
   };
 
@@ -217,24 +281,20 @@ async function writeAndHashSinglePass(
       if (!value || value.byteLength === 0) continue;
 
       if (value.byteLength >= DOWNLOAD_WRITE_BUFFER_SIZE) {
-        // Large chunk: flush buffered data first, kick off async write, hash concurrently
         if (offset > 0) await swapAndFlush();
         if (pendingWrite) {
           await pendingWrite;
           pendingWrite = undefined;
         }
-        pendingWrite = writeAllToFsFile(saveFile, value);
+        pendingWrite = writeAll(saveFile, value);
         pendingWrite.catch(() => {});
         hasher.update(value);
-        await pendingWrite;
-        pendingWrite = undefined;
       } else {
         if (offset + value.byteLength > DOWNLOAD_WRITE_BUFFER_SIZE) {
           await swapAndFlush();
         }
         activeBuf.set(value, offset);
         offset += value.byteLength;
-        // Hash immediately while any previous 256 KiB buffer is flushing asynchronously to disk
         hasher.update(value);
       }
     }
@@ -261,219 +321,76 @@ async function writeAndHashSinglePass(
   }
 }
 
-export interface DownloadTransferCallbacks {
-  onBytesTransferred?: (bytes: number) => void;
-  onResumeOffset?: (bytes: number) => void;
-  onTotalSizeResolved?: (totalBytes: number) => void;
-  onCompleted?: (finalBytes: number) => void;
-}
-
-interface TransferSlot {
-  estimated: number;
-  resolved?: number;
-  current: number;
-  done: boolean;
-  failed: boolean;
-}
-
-const SPEED_WINDOW_MS = 5_000;
-
 /**
- * Tracks accurate live transfer statistics across concurrent downloads:
- * - 5-second rolling window live speed (decays to 0 B/s when idle/stalled;
- *   never diluted by pre-download local file hashing or idle waits)
- * - Per-download byte accounting that reconciles stale/missing Humble API `file_size`
- *   with actual CDN `Content-Length` / `Content-Range`, credits resumed `.part` bytes,
- *   and resets attempt bytes on retries so progress never double-counts or mismatches.
+ * Re-applies `--preserve-mtime` and records the post-embed hash/size/mtime after
+ * `--embed-comic-info` modifies a `.cbz` archive in place so subsequent sync/verify runs
+ * never treat the embedded `.cbz` as corrupted or re-download it.
  */
-export class LiveTransferTracker {
-  private slots = new Map<number, TransferSlot>();
-  private nextSlotId = 1;
-  private activeCount = 0;
-  private doneCount = 0;
-  private failedCount = 0;
-  private totalNetworkBytes = 0;
-  private firstTransferMs?: number;
-  private lastTransferMs?: number;
-  private samples: Array<{ t: number; bytes: number }> = [];
-  private sampleHead = 0;
-  private windowBytes = 0;
-
-  constructor(private readonly onChange?: () => void) {}
-
-  register(estimatedBytes: number): number {
-    const id = this.nextSlotId++;
-    this.slots.set(id, {
-      estimated: Math.max(0, estimatedBytes),
-      current: 0,
-      done: false,
-      failed: false,
-    });
-    this.onChange?.();
-    return id;
+export async function recordEmbeddedCbzChecksum(
+  download: DownloadInfo,
+  checksums: Record<string, Checksums>,
+  cacheKey: string,
+  options?: Options,
+): Promise<void> {
+  const filePath = resolve(download.filePath);
+  if (options?.preserveMtime && !isNaN(download.date.getTime())) {
+    await Deno.utime(filePath, download.date, download.date).catch(() => {});
   }
+  const st = await Deno.stat(filePath);
+  const postHash = await hashFileDirect(filePath, st.size, {
+    sha1: true,
+    md5: false,
+  });
+  checksums[cacheKey] = {
+    ...checksums[cacheKey],
+    sha1: postHash.sha1,
+    verifiedSize: st.size,
+    ...(st.mtime ? { verifiedMtime: st.mtime.getTime() } : {}),
+    embeddedComicInfo: true,
+    originalApiHash: getExpectedApiHashFingerprint(download),
+    hashErrors: undefined,
+    failedApiHash: undefined,
+    acceptedApiMismatch: undefined,
+  };
+}
 
-  onAttemptStart(id: number): void {
-    const slot = this.slots.get(id);
-    if (slot && !slot.done) {
-      slot.current = 0;
-    }
-    this.activeCount++;
-    this.onChange?.();
-  }
-
-  onAttemptEnd(): void {
-    this.activeCount = Math.max(0, this.activeCount - 1);
-    this.onChange?.();
-  }
-
-  onResolvedTotalSize(id: number, actualTotalBytes: number): void {
-    if (actualTotalBytes <= 0) return;
-    const slot = this.slots.get(id);
-    if (slot) {
-      slot.resolved = actualTotalBytes;
-      this.onChange?.();
-    }
-  }
-
-  onResumeOffset(id: number, existingPartBytes: number): void {
-    if (existingPartBytes <= 0) return;
-    const slot = this.slots.get(id);
-    if (slot) {
-      slot.current = Math.max(slot.current, existingPartBytes);
-      this.onChange?.();
-    }
-  }
-
-  onNetworkBytes(
-    id: number,
-    deltaBytes: number,
-    now = performance.now(),
-  ): void {
-    if (deltaBytes <= 0) return;
-    const slot = this.slots.get(id);
-    if (slot) {
-      slot.current += deltaBytes;
-    }
-    this.totalNetworkBytes += deltaBytes;
-    if (this.firstTransferMs === undefined) {
-      this.firstTransferMs = now;
-    }
-    this.lastTransferMs = now;
-    this.samples.push({ t: now, bytes: deltaBytes });
-    this.windowBytes += deltaBytes;
-    this.pruneSamples(now);
-  }
-
-  onCompleted(id: number, finalBytes: number): void {
-    const slot = this.slots.get(id);
-    if (slot && !slot.done) {
-      slot.done = true;
-      slot.resolved = Math.max(0, finalBytes);
-      slot.current = Math.max(0, finalBytes);
-      this.doneCount++;
-      this.onChange?.();
-    }
-  }
-
-  onFailed(id: number): void {
-    const slot = this.slots.get(id);
-    if (slot && !slot.done && !slot.failed) {
-      slot.failed = true;
-      slot.current = 0;
-      this.failedCount++;
-      this.onChange?.();
-    }
-  }
-
-  private pruneSamples(now: number): void {
-    const cutoff = now - SPEED_WINDOW_MS;
-    while (
-      this.sampleHead < this.samples.length &&
-      this.samples[this.sampleHead].t < cutoff
-    ) {
-      this.windowBytes -= this.samples[this.sampleHead].bytes;
-      this.sampleHead++;
-    }
-    if (this.sampleHead > 64 && this.sampleHead * 2 >= this.samples.length) {
-      this.samples = this.samples.slice(this.sampleHead);
-      this.sampleHead = 0;
-    }
-    if (this.windowBytes < 0) this.windowBytes = 0;
-  }
-
-  getTotals(): {
-    active: number;
-    currentBytes: number;
-    expectedBytes: number;
-    registered: number;
-  } {
-    let currentBytes = 0;
-    let expectedBytes = 0;
-    for (const slot of this.slots.values()) {
-      const target = slot.resolved ?? slot.estimated;
-      expectedBytes += target;
-      currentBytes += slot.done
-        ? target
-        : Math.min(slot.current, target || slot.current);
-    }
-    return {
-      active: this.activeCount,
-      currentBytes,
-      expectedBytes,
-      registered: this.slots.size,
-    };
-  }
-
-  formatSummary(
-    externalFailedCount?: number,
-    now = performance.now(),
-  ): string | undefined {
-    const { active, currentBytes, expectedBytes, registered } = this
-      .getTotals();
-    if (registered === 0 && active === 0) return undefined;
-
-    this.pruneSamples(now);
-    const failed = externalFailedCount ?? this.failedCount;
-    const allFinished = active === 0 &&
-      registered > 0 &&
-      this.doneCount + this.failedCount >= registered;
-
-    let speedStr: string;
-    if (active > 0) {
-      if (this.windowBytes > 0 && this.firstTransferMs !== undefined) {
-        const windowStart = Math.max(
-          this.firstTransferMs,
-          now - SPEED_WINDOW_MS,
-        );
-        const spanSec = Math.max((now - windowStart) / 1000, 0.25);
-        speedStr = `${formatBytes(this.windowBytes / spanSec)}/s`;
-      } else {
-        speedStr = "0 B/s";
-      }
-    } else if (
-      allFinished &&
-      this.totalNetworkBytes > 0 &&
-      this.firstTransferMs !== undefined &&
-      this.lastTransferMs !== undefined
-    ) {
-      const spanSec = Math.max(
-        (this.lastTransferMs - this.firstTransferMs) / 1000,
-        0.1,
+function enqueueExtractionTask(
+  filePath: string,
+  overwrite: boolean,
+  progress: MultiBarWrapper,
+  options?: Options,
+  totals?: Totals,
+  signal?: AbortSignal,
+): void {
+  const extPromise = Promise.resolve(
+    extractionQueue.add(async () => {
+      if (signal?.aborted) return;
+      await extractAndMaybeClean(
+        filePath,
+        overwrite,
+        progress,
+        options,
+        totals,
+        signal,
       );
-      speedStr = `avg ${formatBytes(this.totalNetworkBytes / spanSec)}/s`;
-    } else {
-      speedStr = "0 B/s";
-    }
+    }),
+  ).catch(() => {});
+  activeExtractionPromises.add(extPromise);
+  extPromise.finally(() => activeExtractionPromises.delete(extPromise));
+}
 
-    const displayExpected = Math.max(expectedBytes, currentBytes);
-    const queuedStr = displayExpected > 0
-      ? `/${formatBytes(displayExpected)}`
-      : "";
-    return `${active} active | ${speedStr} | ${
-      formatBytes(currentBytes)
-    }${queuedStr} | ${failed} failed`;
+function configureBandwidthLimiter(options?: Options): void {
+  const fallbackRate = parseSize(options?.rateLimit) ?? 0;
+  if (options?.rateLimitSchedule) {
+    try {
+      const rules = parseBandwidthSchedule(options.rateLimitSchedule);
+      globalBandwidthLimiter.setSchedule(rules, fallbackRate);
+      return;
+    } catch {
+      // Fall back to static rateLimit if invalid
+    }
   }
+  globalBandwidthLimiter.setRate(fallbackRate);
 }
 
 /**
@@ -676,7 +593,7 @@ export async function doDownload(
         if (
           allowRefresh &&
           (resp.status === 403 || resp.status === 401 || resp.status === 404) &&
-          options
+          options?.authToken
         ) {
           await resp.body?.cancel().catch(() => {});
           progressDebug(
@@ -860,46 +777,30 @@ export async function doDownload(
         ),
       );
 
-      if (isPartial && partPath === resumePartPath) {
-        const reader = downloadStream.getReader();
+      const seededHasher = isPartial && partPath === resumePartPath &&
+          existingPartSize > 0
+        ? await seedHasherFromPartPrefix(
+          partPath,
+          existingPartSize,
+          hashOptions,
+        )
+        : undefined;
+
+      try {
+        hash = await writeAndHashSinglePass(
+          downloadStream,
+          saveFile,
+          hashOptions,
+          () => stallController.abort(),
+          seededHasher,
+        );
+      } finally {
         try {
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            if (value && value.byteLength > 0) {
-              await writeAllToFsFile(saveFile, value);
-            }
-          }
-        } catch (err) {
-          stallController.abort(err);
-          await reader.cancel(err).catch(() => {});
-          throw err;
-        } finally {
-          reader.releaseLock();
-          try {
-            saveFile.close();
-          } catch {
-            // ignore
-          }
-          saveFile = undefined;
+          saveFile.close();
+        } catch {
+          // ignore
         }
-        hash = await hashFileDirect(partPath, undefined, hashOptions);
-      } else {
-        try {
-          hash = await writeAndHashSinglePass(
-            downloadStream,
-            saveFile,
-            hashOptions,
-            () => stallController.abort(),
-          );
-        } finally {
-          try {
-            saveFile.close();
-          } catch {
-            // ignore
-          }
-          saveFile = undefined;
-        }
+        saveFile = undefined;
       }
     }
 
@@ -937,6 +838,7 @@ export async function doDownload(
     const previousErrors = existingEntry?.hashErrors ?? 0;
 
     hash.verifiedSize = stat.size;
+    let hashVerified = true;
     if (hasExpectedHash(download)) {
       const lazyResult = await verifyHashWithLazyMd5Fallback(
         download,
@@ -947,8 +849,9 @@ export async function doDownload(
         totals,
       );
       hash = { ...lazyResult.hash, verifiedSize: stat.size };
+      hashVerified = lazyResult.verified;
     }
-    if (hasExpectedHash(download) && !isHashVerified(download, hash)) {
+    if (hasExpectedHash(download) && !hashVerified) {
       // NEVER accept a mismatched hash from a resumed/pre-existing `.part` file without
       // first retrying a clean byte-0 download (protects against spliced or corrupt `.part`s).
       if (isPartial || alreadyCompletePart) {
@@ -1009,7 +912,16 @@ export async function doDownload(
       hash.verifiedMtime = stat.mtime.getTime();
     }
     checksums[cacheKey] = hash;
-    await applyPostDownloadSidecars(download, true, options, signal);
+    const sidecarRes = await applyPostDownloadSidecars(
+      download,
+      true,
+      options,
+      signal,
+    );
+    if (sidecarRes.cbzModified) {
+      await recordEmbeddedCbzChecksum(download, checksums, cacheKey, options)
+        .catch(() => {});
+    }
     if (options?.onDownload && !options?.dryRun) {
       await runShellHook(
         options.onDownload,
@@ -1026,21 +938,14 @@ export async function doDownload(
     }
     const shouldExtract = download.ruleOverrides?.extract ?? options?.extract;
     if (shouldExtract) {
-      const extPromise = Promise.resolve(
-        extractionQueue.add(async () => {
-          if (signal?.aborted) return;
-          await extractAndMaybeClean(
-            filePath,
-            true,
-            progress,
-            options,
-            totals,
-            signal,
-          );
-        }),
-      ).catch(() => {});
-      activeExtractionPromises.add(extPromise);
-      extPromise.finally(() => activeExtractionPromises.delete(extPromise));
+      enqueueExtractionTask(
+        filePath,
+        true,
+        progress,
+        options,
+        totals,
+        signal,
+      );
     }
   } catch (err) {
     if (saveFile) {
@@ -1062,25 +967,33 @@ export async function doDownload(
 }
 
 /**
- * Creates a debounced periodic checkpoint flusher for `checksums.json`.
+ * Creates a throttled, non-blocking periodic checkpoint flusher for `checksums.json`
+ * (gates writes on both update count and minimum interval to minimize USB/SSD write amplification;
+ * call `waitForChecksumFlushes()` before exit to ensure all pending flushes complete).
  */
 export function createChecksumFlusher(
   options: Options | undefined,
   checksums: Record<string, Checksums>,
-  batchSize = 20,
+  batchSize = 100,
+  minIntervalMs = 5_000,
 ): () => Promise<void> {
   let pendingCacheUpdates = 0;
   let flushInFlight = false;
-  return async () => {
+  let lastFlushMs = performance.now();
+  return () => {
     pendingCacheUpdates++;
+    const now = performance.now();
+    const shouldFlush = pendingCacheUpdates >= batchSize ||
+      (pendingCacheUpdates >= 10 && now - lastFlushMs >= minIntervalMs);
     if (
       options?.downloadFolder &&
       !options.dryRun &&
-      pendingCacheUpdates >= batchSize &&
+      shouldFlush &&
       !flushInFlight &&
       isChecksumCacheDirty(checksums)
     ) {
       pendingCacheUpdates = 0;
+      lastFlushMs = now;
       flushInFlight = true;
       const flushPromise = writeJsonFile(
         options.downloadFolder,
@@ -1093,8 +1006,8 @@ export function createChecksumFlusher(
           activeChecksumFlushPromises.delete(flushPromise);
         });
       activeChecksumFlushPromises.add(flushPromise);
-      await flushPromise;
     }
+    return Promise.resolve();
   };
 }
 
@@ -1143,6 +1056,8 @@ function enqueueDownloadWithRetry({
     }
 
     let abortedDuringRetry = false;
+    let attemptsMade = 0;
+    let permanentFailure: unknown = undefined;
     try {
       await retry(
         async () => {
@@ -1150,6 +1065,7 @@ function enqueueDownloadWithRetry({
             abortedDuringRetry = true;
             return;
           }
+          attemptsMade++;
           onAttemptStart?.();
           try {
             await doDownload(
@@ -1180,6 +1096,11 @@ function enqueueDownloadWithRetry({
               progressDebug(progress, "Retry error :", err.message);
               progressDebug(progress, "Error cause :", err.cause);
             }
+            if (isPermanentDownloadError(err)) {
+              // Fail fast on permanent errors (404/AuthError/ENOSPC/strict checksum) instead of burning retries
+              permanentFailure = err;
+              return;
+            }
             throw err;
           } finally {
             onAttemptEnd?.();
@@ -1187,6 +1108,9 @@ function enqueueDownloadWithRetry({
         },
         effectiveRetry,
       );
+      if (permanentFailure !== undefined) {
+        throw permanentFailure;
+      }
       if (abortedDuringRetry || signal?.aborted) return;
       totals.doneDownloads++;
       if (onSuccess) await onSuccess();
@@ -1196,10 +1120,19 @@ function enqueueDownloadWithRetry({
       const errorMsg = rootErr instanceof Error
         ? rootErr.message
         : String(rootErr);
+      const isPerm = permanentFailure !== undefined ||
+        isPermanentDownloadError(rootErr);
       progress.log(
-        `Failed to ${actionLabel} ${download.fileName} after ${effectiveRetry.maxAttempts} attempts: ${errorMsg}`,
+        isPerm
+          ? `Failed to ${actionLabel} ${download.fileName} (permanent error): ${errorMsg}`
+          : `Failed to ${actionLabel} ${download.fileName} after ${
+            attemptsMade || effectiveRetry.maxAttempts
+          } attempts: ${errorMsg}`,
       );
-      recordFailedDownload(totals, download, errorMsg);
+      recordFailedDownload(totals, download, errorMsg, {
+        attempts: attemptsMade || effectiveRetry.maxAttempts,
+        permanent: isPerm,
+      });
       onFailed?.();
     } finally {
       onFinish?.();
@@ -1263,8 +1196,9 @@ export function downloadItems(
   totals: Totals,
   signal?: AbortSignal,
   options?: Options,
+  workerPool?: CryptoWorkerPool,
 ): void {
-  globalBandwidthLimiter.setRate(parseSize(options?.rateLimit) ?? 0);
+  configureBandwidthLimiter(options);
   const downloadProgress = progress.create(filteredBundles.length, 0, {
     file: "Download Queue",
   });
@@ -1322,6 +1256,7 @@ export function downloadItems(
           progress,
           totals,
           options?.downloadFolder,
+          workerPool,
         );
         if (checksums[cacheKey] && checksums[cacheKey] !== prevEntryRef) {
           addChecksumToHashIndex(hashIndex, cacheKey, checksums[cacheKey]);
@@ -1522,26 +1457,31 @@ export function downloadItems(
         } else {
           releaseHashReservation();
           if (!options?.dryRun) {
-            await applyPostDownloadSidecars(download, false, options, signal);
+            const sidecarRes = await applyPostDownloadSidecars(
+              download,
+              false,
+              options,
+              signal,
+            );
+            if (sidecarRes.cbzModified) {
+              await recordEmbeddedCbzChecksum(
+                download,
+                checksums,
+                cacheKey,
+                options,
+              ).catch(() => {});
+              await maybeFlushChecksums();
+            }
             const shouldExtract = download.ruleOverrides?.extract ??
               options?.extract;
             if (shouldExtract) {
-              const extPromise = Promise.resolve(
-                extractionQueue.add(async () => {
-                  if (signal?.aborted) return;
-                  await extractAndMaybeClean(
-                    download.filePath,
-                    false,
-                    progress,
-                    options,
-                    totals,
-                    signal,
-                  );
-                }),
-              ).catch(() => {});
-              activeExtractionPromises.add(extPromise);
-              extPromise.finally(() =>
-                activeExtractionPromises.delete(extPromise)
+              enqueueExtractionTask(
+                download.filePath,
+                false,
+                progress,
+                options,
+                totals,
+                signal,
               );
             }
           }
@@ -1577,7 +1517,7 @@ export function verifyItems(
   repair = false,
   workerPool?: CryptoWorkerPool,
 ): void {
-  globalBandwidthLimiter.setRate(parseSize(options?.rateLimit) ?? 0);
+  configureBandwidthLimiter(options);
   const verifyProgress = progress.create(filteredBundles.length, 0, {
     file: repair ? "Repair Queue" : "Verify Queue",
   });
@@ -1764,6 +1704,7 @@ export function verifyItems(
             initialDiskHash,
             progress,
             totals,
+            workerPool,
           )
           : { verified: true, hash: initialDiskHash };
         const diskHash = lazyVerify.hash;
@@ -1781,7 +1722,14 @@ export function verifyItems(
         const nextMtime = stat.mtime?.getTime();
 
         const expectedFp = getExpectedApiHashFingerprint(download);
-        const hashMismatch = expectedHashPresent && !lazyVerify.verified;
+        const isEmbeddedCbzMatch = existing?.embeddedComicInfo === true &&
+          (!existing.originalApiHash ||
+            existing.originalApiHash === expectedFp) &&
+          existing.verifiedSize === stat.size &&
+          Boolean(existing.sha1 && existing.sha1 === diskHash.sha1);
+
+        const hashMismatch = expectedHashPresent && !lazyVerify.verified &&
+          !isEmbeddedCbzMatch;
         const isKnownStaleApiHash = hashMismatch &&
           !options?.strictChecksums &&
           existing?.acceptedApiMismatch === true &&
@@ -1791,7 +1739,12 @@ export function verifyItems(
           ((existing.sha1 && existing.sha1 === diskHash.sha1) ||
             (existing.md5 && existing.md5 === diskHash.md5));
 
-        if (isKnownStaleApiHash) {
+        if (isEmbeddedCbzMatch) {
+          progressDebug(
+            progress,
+            `Verified locally-embedded ComicInfo CBZ: ${download.fileName}`,
+          );
+        } else if (isKnownStaleApiHash) {
           progressDebug(
             progress,
             `Accepted known stale Humble API checksum for ${download.fileName} (disk file still matches previously verified download)`,
@@ -1841,17 +1794,30 @@ export function verifyItems(
               existing?.failedApiHash ||
               existing?.acceptedApiMismatch !== undefined,
           );
+          const keepExistingMd5 = Boolean(
+            existing?.md5 &&
+              (!diskHash.sha1 || !existing.sha1 ||
+                existing.sha1 === diskHash.sha1),
+          );
+          const keepExistingSha1 = Boolean(
+            existing?.sha1 &&
+              (!diskHash.md5 || !existing.md5 || existing.md5 === diskHash.md5),
+          );
+          const nextSha1 = diskHash.sha1 ??
+            (keepExistingSha1 ? existing?.sha1 : undefined);
+          const nextMd5 = diskHash.md5 ??
+            (keepExistingMd5 ? existing?.md5 : undefined);
           const unchanged = existing &&
             !hadStaleErrors &&
-            existing.sha1 === (diskHash.sha1 ?? existing.sha1) &&
-            existing.md5 === (diskHash.md5 ?? existing.md5) &&
+            existing.sha1 === nextSha1 &&
+            existing.md5 === nextMd5 &&
             existing.verifiedSize === stat.size &&
             (nextMtime === undefined || existing.verifiedMtime === nextMtime);
 
           if (!unchanged) {
             const cleanEntry: Checksums = {
-              sha1: diskHash.sha1 ?? existing?.sha1,
-              md5: diskHash.md5 ?? existing?.md5,
+              sha1: nextSha1,
+              md5: nextMd5,
               verifiedSize: stat.size,
               ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
             };

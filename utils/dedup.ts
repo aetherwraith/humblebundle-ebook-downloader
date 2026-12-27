@@ -2,7 +2,11 @@ import { cyan, green, red, yellow } from "@std/fmt/colors";
 import { extname, relative, resolve } from "@std/path";
 import { getChecksumCacheKey, SIDECAR_EXTENSIONS } from "./checksums.ts";
 import { formatBytes } from "./formatNumbers.ts";
-import { writeFileAtomic } from "./fsStore.ts";
+import {
+  getRawChecksumCache,
+  renameWithWindowsRetry,
+  writeFileAtomic,
+} from "./fsStore.ts";
 import { statFilesBatched, walkExistingFiles } from "./fsWalk.ts";
 import { hashFileDirect } from "./hasher.ts";
 import { CryptoWorkerPool } from "./workerPool.ts";
@@ -30,10 +34,14 @@ export interface ExportSumsResult {
 
 function formatGnuChecksumLine(hash: string, relPosix: string): string {
   const normalizedHash = hash.trim().toLowerCase();
-  if (relPosix.includes("\\") || relPosix.includes("\n")) {
+  if (
+    relPosix.includes("\\") || relPosix.includes("\n") ||
+    relPosix.includes("\r")
+  ) {
     const escaped = relPosix
       .replaceAll("\\", "\\\\")
-      .replaceAll("\n", "\\n");
+      .replaceAll("\n", "\\n")
+      .replaceAll("\r", "\\r");
     return `\\${normalizedHash}  ${escaped}\n`;
   }
   return `${normalizedHash}  ${relPosix}\n`;
@@ -86,11 +94,12 @@ export async function exportChecksumManifests(
   const sha1Rows: Array<{ rel: string; hash: string }> = [];
   const md5Rows: Array<{ rel: string; hash: string }> = [];
 
+  const rawChecksums = getRawChecksumCache(checksums);
   for (const file of walkedFiles) {
     const stat = statMap.get(file.path);
     if (!stat || !stat.isFile) continue;
     const cacheKey = getChecksumCacheKey(file.path, file.name, rootDir);
-    const entry = checksums[cacheKey];
+    const entry = rawChecksums[cacheKey];
     if (!isCacheEntryTrustedForStat(entry, stat)) continue;
     const relPosix = relative(rootDir, file.path).replaceAll("\\", "/");
     if (wantSha1 && entry.sha1) {
@@ -224,12 +233,13 @@ export async function findAndDedupDuplicates(
   const scanned: ScannedFile[] = [];
   const sizeCounts = new Map<number, number>();
 
+  const rawChecksumsForDedup = getRawChecksumCache(checksums);
   for (const file of walked) {
     const stat = statMap.get(file.path);
     if (!stat || !stat.isFile || stat.size === 0) continue;
     const cacheKey = getChecksumCacheKey(file.path, file.name, rootDir);
     // Strict lookup: NEVER fall back to bare `checksums[file.name]` for destructive dedup!
-    const cached = checksums[cacheKey];
+    const cached = rawChecksumsForDedup[cacheKey];
     const cacheTrusted = Boolean(
       cached &&
         cached.verifiedSize === stat.size &&
@@ -257,7 +267,10 @@ export async function findAndDedupDuplicates(
     (f) => (sizeCounts.get(f.size) ?? 0) >= 2 && !f.sha1,
   );
 
-  const HASH_BATCH = Math.max(1, Math.min(options.parallel || 4, 8));
+  const HASH_BATCH = Math.max(
+    1,
+    Math.min(options.hashParallel || options.parallel || 4, 16),
+  );
   const pool = toHash.length >= 2
     ? new CryptoWorkerPool(HASH_BATCH)
     : undefined;
@@ -387,7 +400,7 @@ export async function findAndDedupDuplicates(
           }.hlink.tmp`;
           try {
             await Deno.link(canonical.path, tmpLink);
-            await Deno.rename(tmpLink, dup.path);
+            await renameWithWindowsRetry(tmpLink, dup.path);
             groupDeduped++;
             hardlinkedFiles++;
             if (isNewInodeCluster) reclaimedBytes += dup.size;

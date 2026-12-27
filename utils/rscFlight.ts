@@ -44,14 +44,59 @@ export function encodeRfc3986Path(relUrl: string): string {
 }
 
 /**
- * Extracts concatenated React Flight (`self.__next_f.push([1, "..."])`) bytes from a Next.js HTML document.
+ * Extracts concatenated React Flight (`self.__next_f.push([1, "..."])`) bytes from a Next.js HTML document
+ * using an O(N) `indexOf` + quote-escape scanner (avoids regex backtracking on multi-MB HTML).
  */
 export function extractFlightBytesFromHtml(html: string): Uint8Array {
   const chunks: string[] = [];
-  const re = /self\.__next_f\.push\(\[\s*1\s*,\s*("(?:\\.|[^"\\])*")\s*\]\)/g;
-  for (const m of html.matchAll(re)) {
+  const marker = "self.__next_f.push(";
+  let idx = 0;
+  const len = html.length;
+  while (idx < len) {
+    const hit = html.indexOf(marker, idx);
+    if (hit === -1) break;
+    let p = hit + marker.length;
+    while (p < len && html.charCodeAt(p) <= 32) p++;
+    if (html[p] !== "[") {
+      idx = p;
+      continue;
+    }
+    p++;
+    while (p < len && html.charCodeAt(p) <= 32) p++;
+    if (html[p] !== "1") {
+      idx = p;
+      continue;
+    }
+    p++;
+    while (p < len && html.charCodeAt(p) <= 32) p++;
+    if (html[p] !== ",") {
+      idx = p;
+      continue;
+    }
+    p++;
+    while (p < len && html.charCodeAt(p) <= 32) p++;
+    if (html[p] !== '"') {
+      idx = p;
+      continue;
+    }
+    const strStart = p;
+    p++;
+    while (p < len) {
+      const ch = html.charCodeAt(p);
+      if (ch === 0x5c /* \\ */) {
+        p += 2;
+        continue;
+      }
+      if (ch === 0x22 /* " */) {
+        p++;
+        break;
+      }
+      p++;
+    }
+    const literal = html.slice(strStart, p);
+    idx = p;
     try {
-      chunks.push(JSON.parse(m[1]));
+      chunks.push(JSON.parse(literal));
     } catch {
       // Ignore malformed script fragment
     }
@@ -61,8 +106,8 @@ export function extractFlightBytesFromHtml(html: string): Uint8Array {
 
 /**
  * Byte-accurate React Flight (Next.js RSC / Server Action response) stream parser.
- * Supports raw length-prefixed UTF-8 text/binary chunks (`<id>:T<hexLen>,<bytes>`, etc.)
- * and JSON rows (`<id>:<json>\n`).
+ * Uses native `Uint8Array.indexOf` scanning for newlines/colons and supports raw
+ * length-prefixed UTF-8 text/binary chunks (`<id>:T<hexLen>,<bytes>`, etc.) and JSON rows.
  */
 export function parseRscStream(bytes: Uint8Array): Map<string, unknown> {
   const rows = new Map<string, unknown>();
@@ -73,26 +118,21 @@ export function parseRscStream(bytes: Uint8Array): Map<string, unknown> {
   const len = bytes.length;
 
   while (pos < len) {
-    let colon = pos;
-    while (colon < len && bytes[colon] !== 0x3a && bytes[colon] !== 0x0a) {
-      colon++;
-    }
-    if (colon >= len) break;
-    if (bytes[colon] === 0x0a) {
-      pos = colon + 1;
+    const nextColon = bytes.indexOf(0x3a, pos);
+    const nextNl = bytes.indexOf(0x0a, pos);
+    if (nextColon === -1) break;
+    if (nextNl !== -1 && nextNl < nextColon) {
+      pos = nextNl + 1;
       continue;
     }
-    const id = textDecoder.decode(bytes.subarray(pos, colon)).trim();
-    pos = colon + 1;
+    const id = textDecoder.decode(bytes.subarray(pos, nextColon)).trim();
+    pos = nextColon + 1;
     if (pos >= len) break;
 
     const tagByte = bytes[pos];
     if (LENGTH_PREFIXED_TAGS.has(tagByte)) {
-      let comma = pos + 1;
-      while (comma < len && bytes[comma] !== 0x2c && comma - pos < 16) {
-        comma++;
-      }
-      if (comma < len && bytes[comma] === 0x2c) {
+      const comma = bytes.indexOf(0x2c, pos + 1);
+      if (comma !== -1 && comma - pos < 16) {
         const hexStr = textDecoder.decode(bytes.subarray(pos + 1, comma));
         if (/^[0-9a-f]+$/i.test(hexStr)) {
           const byteLen = parseInt(hexStr, 16);
@@ -112,12 +152,13 @@ export function parseRscStream(bytes: Uint8Array): Map<string, unknown> {
       }
     }
 
-    let nl = pos;
-    while (nl < len && bytes[nl] !== 0x0a) nl++;
-    const rawVal = textDecoder
-      .decode(bytes.subarray(pos, nl))
-      .replace(/\r$/, "");
-    pos = nl + 1;
+    const nl = bytes.indexOf(0x0a, pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const trimmedEnd = lineEnd > pos && bytes[lineEnd - 1] === 0x0d
+      ? lineEnd - 1
+      : lineEnd;
+    const rawVal = textDecoder.decode(bytes.subarray(pos, trimmedEnd));
+    pos = nl === -1 ? len : nl + 1;
 
     const fc = rawVal[0];
     if (

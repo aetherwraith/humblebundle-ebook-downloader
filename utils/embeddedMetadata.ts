@@ -15,24 +15,20 @@ const NAMED_XML_ENTITIES: Record<string, string> = {
 };
 
 export function decodeXmlEntities(str: string): string {
-  const trimmed = str.trim();
-  const cdataMatch = trimmed.match(/^<!\[CDATA\[([\s\S]*?)\]\]>$/);
-  if (cdataMatch) {
-    return cdataMatch[1].trim();
-  }
-  return trimmed
+  const withoutCdata = str.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").trim();
+  return withoutCdata
     .replace(XML_ENTITY_RE, (full, hex, dec, named) => {
       if (hex) {
         const code = parseInt(hex, 16);
-        return code >= 0 && code <= 0x10ffff
+        return code >= 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
           ? String.fromCodePoint(code)
-          : full;
+          : "";
       }
       if (dec) {
         const code = parseInt(dec, 10);
-        return code >= 0 && code <= 0x10ffff
+        return code >= 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
           ? String.fromCodePoint(code)
-          : full;
+          : "";
       }
       return NAMED_XML_ENTITIES[named] ?? full;
     })
@@ -60,16 +56,33 @@ export interface PdfEmbeddedInfo {
 export interface AudioEmbeddedTags {
   title?: string;
   artist?: string;
+  albumArtist?: string;
   album?: string;
   track?: number;
   year?: string;
 }
 
-const MAX_EPUB_INFO_CACHE_SIZE = 2000;
+const MAX_METADATA_CACHE_SIZE = 2000;
 const epubInfoCache = new Map<
   string,
   Promise<EpubEmbeddedInfo | undefined>
 >();
+const pdfInfoCache = new Map<
+  string,
+  Promise<PdfEmbeddedInfo | undefined>
+>();
+const audioTagsCache = new Map<
+  string,
+  Promise<AudioEmbeddedTags | undefined>
+>();
+
+function setBoundedCache<V>(map: Map<string, V>, key: string, val: V): void {
+  if (map.size >= MAX_METADATA_CACHE_SIZE) {
+    const oldest = map.keys().next().value;
+    if (oldest) map.delete(oldest);
+  }
+  map.set(key, val);
+}
 
 async function getStatFingerprint(filePath: string): Promise<string> {
   try {
@@ -98,16 +111,16 @@ function parseOpfXml(
   }
 
   const publisherMatch = opfXml.match(
-    /<(?:dc:)?publisher\b[^>]*>([\s\S]*?)<\/(?:dc:)?publisher>/i,
+    /<(?:dc:)?publisher\b(?![^>]*\/>)[^>]*>([\s\S]*?)<\/(?:dc:)?publisher>/i,
   );
   const descriptionMatch = opfXml.match(
-    /<(?:dc:)?description\b[^>]*>([\s\S]*?)<\/(?:dc:)?description>/i,
+    /<(?:dc:)?description\b(?![^>]*\/>)[^>]*>([\s\S]*?)<\/(?:dc:)?description>/i,
   );
   const dateMatch = opfXml.match(
-    /<(?:dc:)?date\b[^>]*>([\s\S]*?)<\/(?:dc:)?date>/i,
+    /<(?:dc:)?date\b(?![^>]*\/>)[^>]*>([\s\S]*?)<\/(?:dc:)?date>/i,
   );
   const languageMatch = opfXml.match(
-    /<(?:dc:)?language\b[^>]*>([\s\S]*?)<\/(?:dc:)?language>/i,
+    /<(?:dc:)?language\b(?![^>]*\/>)[^>]*>([\s\S]*?)<\/(?:dc:)?language>/i,
   );
 
   // Extract ISBN from `<dc:identifier>`
@@ -244,17 +257,14 @@ export async function readEpubEmbeddedInfo(
     return info;
   });
 
-  if (epubInfoCache.size >= MAX_EPUB_INFO_CACHE_SIZE) {
-    const oldest = epubInfoCache.keys().next().value;
-    if (oldest) epubInfoCache.delete(oldest);
-  }
-  epubInfoCache.set(cacheKey, promise);
+  setBoundedCache(epubInfoCache, cacheKey, promise);
   return await promise;
 }
 
 /**
  * Extracts embedded cover image bytes + extension from an `.epub` or `.cbz` in a
- * single `withZipArchive` open (no double ZIP Central Directory parse).
+ * single `withZipArchive` open, populating `epubInfoCache` so a follow-up `writeOpfSidecar`
+ * never needs to re-open the `.epub`.
  */
 export async function extractEmbeddedCoverFromArchive(
   filePath: string,
@@ -263,6 +273,10 @@ export async function extractEmbeddedCoverFromArchive(
   if (!lower.endsWith(".epub") && !lower.endsWith(".cbz")) {
     return undefined;
   }
+
+  const statKey = lower.endsWith(".epub")
+    ? await getStatFingerprint(filePath)
+    : undefined;
 
   return await withZipArchive(filePath, async (archive) => {
     let coverEntryPath: string | undefined;
@@ -276,17 +290,23 @@ export async function extractEmbeddedCoverFromArchive(
       if (!rootPathMatch?.[1]) return undefined;
       const opfEntryPath = safeDecodeURIComponent(
         decodeXmlEntities(rootPathMatch[1]),
-      );
+      ).replace(/^\/+/, "");
       const opfBytes = await archive.readEntry(opfEntryPath);
       if (!opfBytes) return undefined;
       const info = parseOpfXml(opfEntryPath, opfBytes);
+      if (statKey && !epubInfoCache.has(statKey)) {
+        setBoundedCache(epubInfoCache, statKey, Promise.resolve(info));
+      }
       coverEntryPath = info.coverEntryPath;
       coverExt = info.coverExt;
     } else {
       const entries = archive.listEntries()
-        .map((l) => l.trim())
-        .filter((l) => l && !l.endsWith("/") && !l.startsWith("__MACOSX/"))
-        .filter((l) => COVER_EXTENSIONS.includes(extname(l).toLowerCase()))
+        .filter((l) => {
+          if (!l || l.endsWith("/") || l.startsWith("__MACOSX/")) return false;
+          const base = l.slice(l.lastIndexOf("/") + 1);
+          if (base.startsWith("._")) return false;
+          return COVER_EXTENSIONS.includes(extname(base).toLowerCase());
+        })
         .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
       if (entries.length > 0) {
         coverEntryPath = entries[0];
@@ -402,49 +422,57 @@ function decodePdfHexString(hexRaw: string): string {
 }
 
 /**
- * Extracts a PDF literal string value after a dictionary key (e.g. `/Author`),
- * properly handling balanced nested parentheses such as `/Author (Jane Doe (Ed.))`.
+ * Extracts a PDF literal or hex string value after a dictionary key (e.g. `/Author`),
+ * skipping indirect references (`/Author 42 0 R`) or empty strings and handling
+ * balanced nested parentheses such as `/Author (Jane Doe (Ed.))`.
  */
 function extractPdfBalancedLiteral(
   text: string,
   keyPattern: RegExp,
 ): string | undefined {
-  const match = keyPattern.exec(text);
-  if (!match) return undefined;
-  let pos = match.index + match[0].length;
-  while (pos < text.length && /\s/.test(text[pos])) pos++;
-  if (text[pos] === "(") {
-    pos++;
-    let depth = 1;
-    let raw = "";
-    const limit = Math.min(text.length, pos + 512);
-    while (pos < limit && depth > 0) {
-      const ch = text[pos];
-      if (ch === "\\" && pos + 1 < limit) {
-        raw += ch + text[pos + 1];
-        pos += 2;
-        continue;
-      }
-      if (ch === "(") {
-        depth++;
-        raw += ch;
-      } else if (ch === ")") {
-        depth--;
-        if (depth > 0) raw += ch;
-      } else {
-        raw += ch;
-      }
+  const globalRe = new RegExp(
+    keyPattern.source,
+    keyPattern.flags.includes("g") ? keyPattern.flags : `${keyPattern.flags}g`,
+  );
+  let match: RegExpExecArray | null;
+  while ((match = globalRe.exec(text)) !== null) {
+    let pos = match.index + match[0].length;
+    while (pos < text.length && /\s/.test(text[pos])) pos++;
+    if (text[pos] === "(") {
       pos++;
-    }
-    if (depth === 0 && raw) {
-      return unescapePdfString(raw);
-    }
-  } else if (text[pos] === "<") {
-    const closeIdx = text.indexOf(">", pos + 1);
-    if (closeIdx > pos + 1 && closeIdx - pos < 512) {
-      const hex = text.slice(pos + 1, closeIdx);
-      if (/^[0-9a-fA-F\s]+$/.test(hex)) {
-        return decodePdfHexString(hex);
+      let depth = 1;
+      let raw = "";
+      const limit = Math.min(text.length, pos + 2048);
+      while (pos < limit && depth > 0) {
+        const ch = text[pos];
+        if (ch === "\\" && pos + 1 < limit) {
+          raw += ch + text[pos + 1];
+          pos += 2;
+          continue;
+        }
+        if (ch === "(") {
+          depth++;
+          raw += ch;
+        } else if (ch === ")") {
+          depth--;
+          if (depth > 0) raw += ch;
+        } else {
+          raw += ch;
+        }
+        pos++;
+      }
+      if (depth === 0 && raw) {
+        const decoded = unescapePdfString(raw);
+        if (decoded) return decoded;
+      }
+    } else if (text[pos] === "<" && text[pos + 1] !== "<") {
+      const closeIdx = text.indexOf(">", pos + 1);
+      if (closeIdx > pos + 1 && closeIdx - pos < 2048) {
+        const hex = text.slice(pos + 1, closeIdx);
+        if (/^[0-9a-fA-F\s]+$/.test(hex)) {
+          const decoded = decodePdfHexString(hex);
+          if (decoded) return decoded;
+        }
       }
     }
   }
@@ -452,72 +480,88 @@ function extractPdfBalancedLiteral(
 }
 
 /**
- * Extracts author, creation date, and XMP description from a PDF's header/trailer Info dictionary & XMP packet.
+ * Extracts author(s), creation date, and XMP description from a PDF's trailer/header Info dictionary & XMP packet.
+ * Scans trailer first so incremental PDF updates take precedence over stale header values, and caches by `(path, size, mtime)`.
  */
 export async function readPdfEmbeddedInfo(
   pdfPath: string,
 ): Promise<PdfEmbeddedInfo | undefined> {
   if (!pdfPath.toLowerCase().endsWith(".pdf")) return undefined;
-  try {
-    const f = await Deno.open(pdfPath, { read: true });
+  const cacheKey = await getStatFingerprint(pdfPath);
+  const cached = pdfInfoCache.get(cacheKey);
+  if (cached) return await cached;
+
+  const promise = (async (): Promise<PdfEmbeddedInfo | undefined> => {
     try {
-      const st = await f.stat();
-      const latin1 = new TextDecoder("latin1");
-      const chunkSize = Math.min(st.size, 65536);
-      const chunks = [latin1.decode(await readFileRange(f, 0, chunkSize))];
-      if (st.size > 65536) {
-        chunks.push(
-          latin1.decode(
-            await readFileRange(f, Math.max(0, st.size - 65536), 65536),
-          ),
-        );
-      }
-
-      let author: string | undefined;
-      let date: string | undefined;
-      let description: string | undefined;
-
-      for (const text of chunks) {
-        if (!author) {
-          author = extractPdfBalancedLiteral(text, /\/Author\b/);
-        }
-        if (!author) {
-          const xmpCreator = text.match(
-            /<dc:creator\b[^>]*>[\s\S]*?<rdf:li\b[^>]*>([\s\S]*?)<\/rdf:li>/i,
+      const f = await Deno.open(pdfPath, { read: true });
+      try {
+        const st = await f.stat();
+        const latin1 = new TextDecoder("latin1");
+        const chunkSize = Math.min(st.size, 65536);
+        const chunks: string[] = [];
+        if (st.size > 65536) {
+          chunks.push(
+            latin1.decode(
+              await readFileRange(f, Math.max(0, st.size - 65536), 65536),
+            ),
           );
-          if (xmpCreator?.[1]) author = decodeXmlEntities(xmpCreator[1]);
         }
-        if (!date) {
-          const rawDate = extractPdfBalancedLiteral(text, /\/CreationDate\b/);
-          const pdfDateM = rawDate?.match(/D:(\d{4})(\d{2})?(\d{2})?/);
-          if (pdfDateM?.[1]) {
-            date = pdfDateM[2] && pdfDateM[3]
-              ? `${pdfDateM[1]}-${pdfDateM[2]}-${pdfDateM[3]}`
-              : pdfDateM[1];
+        chunks.push(latin1.decode(await readFileRange(f, 0, chunkSize)));
+
+        let author: string | undefined;
+        let date: string | undefined;
+        let description: string | undefined;
+
+        for (const text of chunks) {
+          if (!author) {
+            author = extractPdfBalancedLiteral(text, /\/Author\b/);
+          }
+          if (!author) {
+            const xmpBlock = text.match(
+              /<dc:creator\b[^>]*>([\s\S]*?)<\/dc:creator>/i,
+            );
+            if (xmpBlock?.[1]) {
+              const items: string[] = [];
+              for (
+                const li of xmpBlock[1].matchAll(
+                  /<rdf:li\b[^>]*>([\s\S]*?)<\/rdf:li>/gi,
+                )
+              ) {
+                const v = decodeXmlEntities(li[1]);
+                if (v && !items.includes(v)) items.push(v);
+              }
+              if (items.length > 0) author = items.join(", ");
+            }
+          }
+          if (!date) {
+            const rawDate = extractPdfBalancedLiteral(text, /\/CreationDate\b/);
+            const pdfDateM = rawDate?.match(/D:(\d{4})(\d{2})?(\d{2})?/);
+            if (pdfDateM?.[1]) {
+              date = pdfDateM[2] && pdfDateM[3]
+                ? `${pdfDateM[1]}-${pdfDateM[2]}-${pdfDateM[3]}`
+                : pdfDateM[1];
+            }
+          }
+          if (!description) {
+            const xmpDesc = text.match(
+              /<dc:description\b[^>]*>[\s\S]*?<rdf:li\b[^>]*>([\s\S]*?)<\/rdf:li>/i,
+            );
+            if (xmpDesc?.[1]) description = decodeXmlEntities(xmpDesc[1]);
           }
         }
-        if (!description) {
-          const xmpDesc = text.match(
-            /<dc:description\b[^>]*>[\s\S]*?<rdf:li\b[^>]*>([\s\S]*?)<\/rdf:li>/i,
-          );
-          if (xmpDesc?.[1]) description = decodeXmlEntities(xmpDesc[1]);
-        }
+
+        if (!author && !date && !description) return undefined;
+        return { author, date, description };
+      } finally {
+        f.close();
       }
-
-      if (!author && !date && !description) return undefined;
-      return { author, date, description };
-    } finally {
-      f.close();
+    } catch {
+      return undefined;
     }
-  } catch {
-    return undefined;
-  }
-}
+  })();
 
-export async function readPdfEmbeddedAuthor(
-  pdfPath: string,
-): Promise<string | undefined> {
-  return (await readPdfEmbeddedInfo(pdfPath))?.author;
+  setBoundedCache(pdfInfoCache, cacheKey, promise);
+  return await promise;
 }
 
 function decodeId3Text(frameData: Uint8Array): string {
@@ -548,11 +592,23 @@ function decodeId3Text(frameData: Uint8Array): string {
   } else {
     text = new TextDecoder("utf-8").decode(payload);
   }
-  return text.replace(/\0+$/g, "").trim();
+  return text.replace(/\0+$/g, "").replace(/\0+/g, ", ").trim();
 }
 
+const WANTED_ID3_FRAMES = new Set([
+  "TIT2",
+  "TPE1",
+  "TPE2",
+  "TALB",
+  "TYER",
+  "TDRC",
+  "TRCK",
+]);
+
 /**
- * Pure-Deno lightweight audio tag parser supporting MP3 (ID3v2.3/v2.4) and FLAC (Vorbis Comments).
+ * Pure-Deno audio tag parser supporting MP3 (ID3v2.3/v2.4) and FLAC (Vorbis Comments).
+ * Seeks directly past large embedded `APIC`/`PICTURE` blocks (> 64 KiB) instead of truncating,
+ * handles ID3v2 extended headers & Data Length Indicators, and caches by `(path, size, mtime)`.
  */
 export async function readAudioEmbeddedTags(
   audioPath: string,
@@ -560,126 +616,190 @@ export async function readAudioEmbeddedTags(
   const lower = audioPath.toLowerCase();
   if (!lower.endsWith(".mp3") && !lower.endsWith(".flac")) return undefined;
 
-  let f: Deno.FsFile;
-  try {
-    f = await Deno.open(resolve(audioPath), { read: true });
-  } catch {
-    return undefined;
-  }
-  try {
-    const st = await f.stat();
-    const head = await readFileRange(f, 0, Math.min(st.size, 65536));
-    const tags: AudioEmbeddedTags = {};
+  const cacheKey = await getStatFingerprint(audioPath);
+  const cached = audioTagsCache.get(cacheKey);
+  if (cached) return await cached;
 
-    if (
-      lower.endsWith(".mp3") &&
-      head.byteLength >= 10 &&
-      head[0] === 0x49 &&
-      head[1] === 0x44 &&
-      head[2] === 0x33
-    ) {
-      const majorVer = head[3];
-      const tagSize = ((head[6] & 0x7f) << 21) |
-        ((head[7] & 0x7f) << 14) |
-        ((head[8] & 0x7f) << 7) |
-        (head[9] & 0x7f);
-      const end = Math.min(head.byteLength, 10 + tagSize);
-      const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
-      let pos = 10;
-      while (pos + 10 <= end) {
-        if (head[pos] === 0) break;
-        const frameId = new TextDecoder("latin1").decode(
-          head.subarray(pos, pos + 4),
-        );
-        const frameSize = majorVer === 4
-          ? ((head[pos + 4] & 0x7f) << 21) |
-            ((head[pos + 5] & 0x7f) << 14) |
-            ((head[pos + 6] & 0x7f) << 7) |
-            (head[pos + 7] & 0x7f)
-          : view.getUint32(pos + 4, false);
-        pos += 10;
-        if (frameSize <= 0 || pos + frameSize > end) break;
-        const val = decodeId3Text(head.subarray(pos, pos + frameSize));
-        if (frameId === "TIT2" && val) tags.title = val;
-        else if (frameId === "TPE1" && val) tags.artist = val;
-        else if (frameId === "TALB" && val) tags.album = val;
-        else if ((frameId === "TYER" || frameId === "TDRC") && val) {
-          tags.year = val.slice(0, 4);
-        } else if (frameId === "TRCK" && val) {
-          const n = parseInt(val.split("/")[0], 10);
-          if (Number.isFinite(n)) tags.track = n;
-        }
-        pos += frameSize;
-      }
-    } else if (
-      lower.endsWith(".flac") &&
-      head.byteLength >= 8 &&
-      head[0] === 0x66 &&
-      head[1] === 0x4c &&
-      head[2] === 0x61 &&
-      head[3] === 0x43
-    ) {
-      let pos = 4;
-      while (pos + 4 <= head.byteLength) {
-        const blockHeader = head[pos];
-        const isLast = (blockHeader & 0x80) !== 0;
-        const blockType = blockHeader & 0x7f;
-        const blockLen = (head[pos + 1] << 16) |
-          (head[pos + 2] << 8) |
-          head[pos + 3];
-        pos += 4;
-        if (pos + blockLen > head.byteLength) break;
-        if (blockType === 4) {
-          // VORBIS_COMMENT block (little-endian lengths)
-          const vView = new DataView(
-            head.buffer,
-            head.byteOffset + pos,
-            blockLen,
-          );
-          let cPos = 0;
-          if (cPos + 4 <= blockLen) {
-            const vendorLen = vView.getUint32(cPos, true);
-            cPos += 4 + vendorLen;
-          }
-          if (cPos + 4 <= blockLen) {
-            const count = vView.getUint32(cPos, true);
-            cPos += 4;
-            for (let i = 0; i < count && cPos + 4 <= blockLen; i++) {
-              const len = vView.getUint32(cPos, true);
-              cPos += 4;
-              if (cPos + len > blockLen) break;
-              const comment = new TextDecoder("utf-8").decode(
-                head.subarray(pos + cPos, pos + cPos + len),
+  const promise = (async (): Promise<AudioEmbeddedTags | undefined> => {
+    let f: Deno.FsFile;
+    try {
+      f = await Deno.open(resolve(audioPath), { read: true });
+    } catch {
+      return undefined;
+    }
+    try {
+      const st = await f.stat();
+      const tags: AudioEmbeddedTags = {};
+
+      if (lower.endsWith(".mp3") && st.size >= 10) {
+        const hdr = await readFileRange(f, 0, 10);
+        if (
+          hdr.byteLength >= 10 &&
+          hdr[0] === 0x49 &&
+          hdr[1] === 0x44 &&
+          hdr[2] === 0x33
+        ) {
+          const majorVer = hdr[3];
+          const flags = hdr[5];
+          const hasExtendedHeader = (flags & 0x40) !== 0;
+          const tagSize = ((hdr[6] & 0x7f) << 21) |
+            ((hdr[7] & 0x7f) << 14) |
+            ((hdr[8] & 0x7f) << 7) |
+            (hdr[9] & 0x7f);
+          const tagEnd = Math.min(st.size, 10 + tagSize);
+
+          if (majorVer === 3 || majorVer === 4) {
+            let pos = 10;
+            if (hasExtendedHeader && pos + 4 <= tagEnd) {
+              const extHdr = await readFileRange(f, pos, 4);
+              const extView = new DataView(
+                extHdr.buffer,
+                extHdr.byteOffset,
+                extHdr.byteLength,
               );
-              cPos += len;
-              const eq = comment.indexOf("=");
-              if (eq <= 0) continue;
-              const k = comment.slice(0, eq).toUpperCase();
-              const v = comment.slice(eq + 1).trim();
-              if (k === "TITLE" && v) tags.title = v;
-              else if (
-                (k === "ARTIST" || k === "ALBUMARTIST") && v && !tags.artist
-              ) {
-                tags.artist = v;
-              } else if (k === "ALBUM" && v) tags.album = v;
-              else if (k === "DATE" && v) tags.year = v.slice(0, 4);
-              else if (k === "TRACKNUMBER" && v) {
-                const n = parseInt(v.split("/")[0], 10);
-                if (Number.isFinite(n)) tags.track = n;
+              const extSize = majorVer === 4
+                ? ((extHdr[0] & 0x7f) << 21) |
+                  ((extHdr[1] & 0x7f) << 14) |
+                  ((extHdr[2] & 0x7f) << 7) |
+                  (extHdr[3] & 0x7f)
+                : extView.getUint32(0, false) + 4;
+              if (extSize > 0 && pos + extSize <= tagEnd) {
+                pos += extSize;
               }
             }
-          }
-          break;
-        }
-        pos += blockLen;
-        if (isLast) break;
-      }
-    }
 
-    return Object.keys(tags).length > 0 ? tags : undefined;
-  } catch {
-    return undefined;
-  } finally {
-    f.close();
-  }
+            let framesVisited = 0;
+            while (pos + 10 <= tagEnd && framesVisited < 256) {
+              framesVisited++;
+              const fh = await readFileRange(f, pos, 10);
+              if (fh.byteLength < 10 || fh[0] === 0) break;
+              const frameId = new TextDecoder("latin1").decode(
+                fh.subarray(0, 4),
+              );
+              const fhView = new DataView(fh.buffer, fh.byteOffset, 10);
+              const frameSize = majorVer === 4
+                ? ((fh[4] & 0x7f) << 21) |
+                  ((fh[5] & 0x7f) << 14) |
+                  ((fh[6] & 0x7f) << 7) |
+                  (fh[7] & 0x7f)
+                : fhView.getUint32(4, false);
+              const frameFlagsLo = fh[9];
+              pos += 10;
+              if (frameSize <= 0 || pos + frameSize > tagEnd) break;
+
+              if (WANTED_ID3_FRAMES.has(frameId) && frameSize <= 65536) {
+                let payloadOffset = pos;
+                let payloadLen = frameSize;
+                if (
+                  majorVer === 4 && (frameFlagsLo & 0x01) !== 0 &&
+                  payloadLen > 4
+                ) {
+                  payloadOffset += 4;
+                  payloadLen -= 4;
+                }
+                const frameBytes = await readFileRange(
+                  f,
+                  payloadOffset,
+                  payloadLen,
+                );
+                const val = decodeId3Text(frameBytes);
+                if (frameId === "TIT2" && val) tags.title = val;
+                else if (frameId === "TPE1" && val) tags.artist = val;
+                else if (frameId === "TPE2" && val) tags.albumArtist = val;
+                else if (frameId === "TALB" && val) tags.album = val;
+                else if ((frameId === "TYER" || frameId === "TDRC") && val) {
+                  tags.year = val.slice(0, 4);
+                } else if (frameId === "TRCK" && val) {
+                  const n = parseInt(val.split("/")[0], 10);
+                  if (Number.isFinite(n)) tags.track = n;
+                }
+              }
+              pos += frameSize;
+            }
+          }
+        }
+      } else if (lower.endsWith(".flac") && st.size >= 8) {
+        const magic = await readFileRange(f, 0, 4);
+        if (
+          magic.byteLength === 4 &&
+          magic[0] === 0x66 &&
+          magic[1] === 0x4c &&
+          magic[2] === 0x61 &&
+          magic[3] === 0x43
+        ) {
+          let pos = 4;
+          let blocksVisited = 0;
+          while (pos + 4 <= st.size && blocksVisited < 64) {
+            blocksVisited++;
+            const bh = await readFileRange(f, pos, 4);
+            if (bh.byteLength < 4) break;
+            const isLast = (bh[0] & 0x80) !== 0;
+            const blockType = bh[0] & 0x7f;
+            const blockLen = (bh[1] << 16) | (bh[2] << 8) | bh[3];
+            pos += 4;
+            if (pos + blockLen > st.size) break;
+
+            if (blockType === 4 && blockLen <= 1024 * 1024) {
+              const vcBytes = await readFileRange(f, pos, blockLen);
+              const vView = new DataView(
+                vcBytes.buffer,
+                vcBytes.byteOffset,
+                vcBytes.byteLength,
+              );
+              let cPos = 0;
+              if (cPos + 4 <= vcBytes.byteLength) {
+                const vendorLen = vView.getUint32(cPos, true);
+                cPos += 4 + vendorLen;
+              }
+              if (cPos + 4 <= vcBytes.byteLength) {
+                const count = vView.getUint32(cPos, true);
+                cPos += 4;
+                for (
+                  let i = 0;
+                  i < count && cPos + 4 <= vcBytes.byteLength;
+                  i++
+                ) {
+                  const len = vView.getUint32(cPos, true);
+                  cPos += 4;
+                  if (cPos + len > vcBytes.byteLength) break;
+                  const comment = new TextDecoder("utf-8").decode(
+                    vcBytes.subarray(cPos, cPos + len),
+                  );
+                  cPos += len;
+                  const eq = comment.indexOf("=");
+                  if (eq <= 0) continue;
+                  const k = comment.slice(0, eq).toUpperCase();
+                  const v = comment.slice(eq + 1).trim();
+                  if (k === "TITLE" && v) tags.title = v;
+                  else if (k === "ARTIST" && v) tags.artist = v;
+                  else if (k === "ALBUMARTIST" && v) tags.albumArtist = v;
+                  else if (k === "ALBUM" && v) tags.album = v;
+                  else if (k === "DATE" && v) tags.year = v.slice(0, 4);
+                  else if (k === "TRACKNUMBER" && v) {
+                    const n = parseInt(v.split("/")[0], 10);
+                    if (Number.isFinite(n)) tags.track = n;
+                  }
+                }
+              }
+              break;
+            }
+            pos += blockLen;
+            if (isLast) break;
+          }
+        }
+      }
+
+      if (!tags.artist && tags.albumArtist) {
+        tags.artist = tags.albumArtist;
+      }
+      return Object.keys(tags).length > 0 ? tags : undefined;
+    } catch {
+      return undefined;
+    } finally {
+      f.close();
+    }
+  })();
+
+  setBoundedCache(audioTagsCache, cacheKey, promise);
+  return await promise;
 }

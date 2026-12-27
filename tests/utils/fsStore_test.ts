@@ -115,3 +115,26 @@ Deno.test("fsStore - acquireDownloadLock blocks concurrent owner and reclaims st
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
 });
+
+Deno.test("fsStore - writeJsonFile coalescing queue recovers without deadlock when first write fails", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    // Circular JSON triggers JSON.stringify error on first queued write while second is coalesced
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    const p1 = writeJsonFile(dir, "recover.json", circular);
+    const p2 = writeJsonFile(dir, "recover.json", { ok: true, step: 2 });
+
+    await assertRejects(() => p1, TypeError);
+    // Second write must settle cleanly (no deadlock!) and subsequent writes must succeed
+    await p2;
+    const res = await readJsonFileStrict<{ ok: boolean; step: number }>(
+      join(dir, "recover.json"),
+    );
+    assertEquals(res.exists, true);
+    assertEquals(res.data?.ok, true);
+    assertEquals(res.data?.step, 2);
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});

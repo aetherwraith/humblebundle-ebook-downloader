@@ -10,6 +10,10 @@ export interface Checksums {
   verifiedMtime?: number;
   failedApiHash?: string;
   acceptedApiMismatch?: boolean;
+  /** True when `--embed-comic-info` intentionally modified this `.cbz` in place after verifying the original download. */
+  embeddedComicInfo?: boolean;
+  /** API hash fingerprint (`sha1|md5`) verified before embedding `ComicInfo.xml` so sync/verify detects upstream updates. */
+  originalApiHash?: string;
 }
 
 export interface Bundle {
@@ -18,6 +22,8 @@ export interface Bundle {
   gamekey: string;
   uid: string;
   created: string;
+  updated_at?: string;
+  synced_at?: string;
   missed_credit: null;
   subproducts: SubProduct[];
   total_choices: number;
@@ -37,7 +43,7 @@ export enum Currency {
 export interface Product {
   category: Category;
   machine_name: string;
-  empty_tpkds: { [key: string]: string[] };
+  empty_tpkds: { [key: string]: string[] } | { human_name: string }[];
   post_purchase_text: string;
   human_name: string;
   partial_gift_enabled: boolean;

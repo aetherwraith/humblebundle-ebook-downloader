@@ -5,6 +5,7 @@ import { Checksums } from "../types/bundle.ts";
 
 interface PendingTask {
   req: WorkerRequest;
+  fallback: () => Promise<unknown>;
   resolve: (val: unknown) => void;
   reject: (err: unknown) => void;
 }
@@ -12,6 +13,7 @@ interface PendingTask {
 interface WorkerSlot {
   worker: Worker;
   busy: boolean;
+  completedCount: number;
   current?: PendingTask;
 }
 
@@ -23,7 +25,7 @@ const MIN_OFFLOAD_FILE_BYTES = 512 * 1024;
  * Multi-core Deno Web Worker pool for CPU-bound file hashing (SHA-1/MD5) and
  * deep ZIP/EPUB/CBZ integrity verification (Deflate + CRC-32).
  * Lazily spawns workers up to `min(desiredConcurrency, hardwareConcurrency)`,
- * transparently falls back to main-thread execution if workers are unavailable,
+ * transparently falls back to main-thread execution if workers fail to start or are unavailable,
  * and cleanly terminates all workers on `close()`.
  */
 export class CryptoWorkerPool {
@@ -46,22 +48,40 @@ export class CryptoWorkerPool {
     this.minOffloadBytes = options?.minOffloadBytes ?? MIN_OFFLOAD_FILE_BYTES;
   }
 
+  private drainQueueToMainThread(): void {
+    const remaining = this.queue.splice(0, this.queue.length);
+    for (const task of remaining) {
+      task.fallback().then(task.resolve, task.reject);
+    }
+  }
+
   private trySpawnSlot(): WorkerSlot | undefined {
     if (this.workersDisabled || this.closed) return undefined;
     try {
       const worker = new Worker(WORKER_SCRIPT_URL, { type: "module" });
-      const slot: WorkerSlot = { worker, busy: false };
+      const slot: WorkerSlot = { worker, busy: false, completedCount: 0 };
 
       worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
         const task = slot.current;
         slot.current = undefined;
         slot.busy = false;
+        slot.completedCount++;
         if (task) {
           if (event.data.ok) {
             task.resolve(event.data.result);
           } else {
             task.reject(new Error(event.data.error));
           }
+        }
+        this.pump();
+      };
+
+      worker.onmessageerror = () => {
+        const task = slot.current;
+        slot.current = undefined;
+        slot.busy = false;
+        if (task) {
+          task.fallback().then(task.resolve, task.reject);
         }
         this.pump();
       };
@@ -76,6 +96,16 @@ export class CryptoWorkerPool {
           worker.terminate();
         } catch {
           // ignore
+        }
+        // If a fresh worker failed before completing any task (e.g. module load / permission error),
+        // permanently disable workers and fall back to the main thread instead of respawn-looping.
+        if (slot.completedCount === 0) {
+          this.workersDisabled = true;
+          if (task) {
+            task.fallback().then(task.resolve, task.reject);
+          }
+          this.drainQueueToMainThread();
+          return;
         }
         if (task) {
           task.reject(new Error(event.message || "Worker error"));
@@ -93,16 +123,31 @@ export class CryptoWorkerPool {
 
   private pump(): void {
     if (this.closed) return;
+    if (this.workersDisabled) {
+      this.drainQueueToMainThread();
+      return;
+    }
     while (this.queue.length > 0) {
       let idle = this.slots.find((s) => !s.busy);
       if (!idle && this.slots.length < this.maxWorkers) {
         idle = this.trySpawnSlot();
       }
-      if (!idle) return;
+      if (!idle) {
+        if (this.workersDisabled) {
+          this.drainQueueToMainThread();
+        }
+        return;
+      }
       const task = this.queue.shift()!;
       idle.busy = true;
       idle.current = task;
-      idle.worker.postMessage(task.req);
+      try {
+        idle.worker.postMessage(task.req);
+      } catch {
+        idle.busy = false;
+        idle.current = undefined;
+        task.fallback().then(task.resolve, task.reject);
+      }
     }
   }
 
@@ -113,7 +158,6 @@ export class CryptoWorkerPool {
     if (this.closed || this.workersDisabled || this.maxWorkers <= 1) {
       return fallback();
     }
-    // Ensure at least one worker can be created before queuing
     if (this.slots.length === 0 && !this.trySpawnSlot()) {
       return fallback();
     }
@@ -121,6 +165,7 @@ export class CryptoWorkerPool {
       const id = this.nextId++;
       this.queue.push({
         req: buildReq(id),
+        fallback,
         resolve: resolve as (val: unknown) => void,
         reject,
       });
@@ -150,7 +195,11 @@ export class CryptoWorkerPool {
    */
   verifyZip(
     zipPath: string,
-    limits?: { maxTotalBytes?: number; maxEntryBytes?: number },
+    limits?: {
+      maxTotalBytes?: number;
+      maxEntryBytes?: number;
+      requiredEntry?: string;
+    },
   ): Promise<{ valid: boolean; reason?: string; unsupported?: boolean }> {
     return this.enqueue(
       (id) => ({ id, kind: "verifyZip", zipPath, limits }),
