@@ -1,11 +1,15 @@
 import { assertEquals, assertExists } from "@std/assert";
+import { join } from "@std/path";
+import { deflateRawSync } from "node:zlib";
 import {
   crc32,
   crc32Update,
   createStreamHasher,
   getHashBackendInfo,
   hashBuffer,
+  hashFileDirect,
 } from "../../utils/hasher.ts";
+import { CryptoWorkerPool } from "../../utils/workerPool.ts";
 
 Deno.test("hasher - crc32 & crc32Update match standard IEEE 802.3 test vector across chunks", () => {
   const enc = new TextEncoder();
@@ -72,4 +76,81 @@ Deno.test("hasher - hashBuffer and createStreamHasher match SHA-1 & MD5 vectors 
   assertExists(info.sha1Streaming);
   assertExists(info.sha1OneShot);
   assertEquals(info.md5, "node:crypto-native");
+});
+
+Deno.test("hashFileDirect & CryptoWorkerPool - offloads file hashing and Deflate ZIP verification cleanly across workers", async () => {
+  const dir = await Deno.makeTempDir();
+  const pool = new CryptoWorkerPool(2, { minOffloadBytes: 0 });
+  try {
+    const f1 = join(dir, "a.bin");
+    const f2 = join(dir, "b.bin");
+    await Deno.writeTextFile(f1, "hello world");
+    await Deno.writeTextFile(f2, "hello world");
+
+    // Build a valid Deflate-compressed ZIP to verify worker-side node:zlib + CRC-32
+    const enc = new TextEncoder();
+    const raw = enc.encode("Compressed payload repeated ".repeat(200));
+    const comp = deflateRawSync(raw);
+    const nameBytes = enc.encode("doc.txt");
+    const c = crc32(raw);
+
+    const lh = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(lh.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(8, 8, true); // Deflate
+    lv.setUint32(14, c, true);
+    lv.setUint32(18, comp.length, true);
+    lv.setUint32(22, raw.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lh.set(nameBytes, 30);
+
+    const cd = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(10, 8, true);
+    cv.setUint32(16, c, true);
+    cv.setUint32(20, comp.length, true);
+    cv.setUint32(24, raw.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cd.set(nameBytes, 46);
+
+    const eocd = new Uint8Array(22);
+    const ev = new DataView(eocd.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(8, 1, true);
+    ev.setUint16(10, 1, true);
+    ev.setUint32(12, cd.length, true);
+    ev.setUint32(16, lh.length + comp.length, true);
+
+    const zipBytes = new Uint8Array(
+      lh.length + comp.length + cd.length + eocd.length,
+    );
+    zipBytes.set(lh, 0);
+    zipBytes.set(comp, lh.length);
+    zipBytes.set(cd, lh.length + comp.length);
+    zipBytes.set(eocd, lh.length + comp.length + cd.length);
+    const zipPath = join(dir, "sample.zip");
+    await Deno.writeFile(zipPath, zipBytes);
+
+    const direct = await hashFileDirect(f1, 11, { sha1: true, md5: true });
+    assertEquals(direct.sha1, "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed");
+    assertEquals(direct.md5, "5eb63bbbe01eeed093cb22bb8f5acdc3");
+
+    const [h1, h2, zipRes] = await Promise.all([
+      pool.hashFile(f1, 11, { sha1: true, md5: false }),
+      pool.hashFile(f2, 11, { sha1: true, md5: true }),
+      pool.verifyZip(zipPath),
+    ]);
+    assertEquals(h1.sha1, "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed");
+    assertEquals(h1.md5, undefined);
+    assertEquals(h2.sha1, "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed");
+    assertEquals(h2.md5, "5eb63bbbe01eeed093cb22bb8f5acdc3");
+    assertEquals(zipRes.valid, true);
+  } finally {
+    pool.close();
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
 });

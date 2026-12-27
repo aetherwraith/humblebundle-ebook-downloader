@@ -3,7 +3,8 @@ import { retry, RetryError } from "@std/async";
 import { cyan } from "@std/fmt/colors";
 import { resolve } from "@std/path/resolve";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
-import { createStreamHasher } from "./hasher.ts";
+import { createStreamHasher, hashFileDirect } from "./hasher.ts";
+import type { CryptoWorkerPool } from "./workerPool.ts";
 import {
   cleanupActiveStagingDirsSync,
   extractArchiveDetailed,
@@ -15,7 +16,6 @@ import {
   buildChecksumHashIndex,
   checkSignatureMatch,
   checksum,
-  computeFileHash,
   getChecksumCacheKey,
   getChecksumEntry,
   getExpectedApiHashFingerprint,
@@ -26,6 +26,7 @@ import {
   tryHardlinkExistingFile,
   tryRelocateExistingFile,
   validateFileStructure,
+  verifyHashWithLazyMd5Fallback,
 } from "./checksums.ts";
 import {
   cacheFileName,
@@ -173,10 +174,12 @@ async function writeAllToFsFile(
   }
 }
 
+const DOWNLOAD_WRITE_BUFFER_SIZE = 256 * 1024; // 256 KiB double-buffered writes
+
 /**
- * Single-pass streaming writer + hasher: reads chunks from `downloadStream`,
- * writes directly to `saveFile`, and hashes SHA-1 (hardware OpenSSL FFI when
- * available) / MD5 (native Rust `node:crypto`) inline without `ReadableStream.tee()`.
+ * Single-pass streaming writer + hasher: coalesces small network chunks into 256 KiB
+ * double-buffered disk writes and overlaps asynchronous OS writes with synchronous
+ * hardware SHA-1 / native MD5 hashing.
  */
 async function writeAndHashSinglePass(
   downloadStream: ReadableStream<Uint8Array>,
@@ -186,19 +189,70 @@ async function writeAndHashSinglePass(
 ): Promise<Checksums> {
   const hasher = createStreamHasher(hashOptions);
   const reader = downloadStream.getReader();
+  let activeBuf = new Uint8Array(DOWNLOAD_WRITE_BUFFER_SIZE);
+  let flushBuf = new Uint8Array(DOWNLOAD_WRITE_BUFFER_SIZE);
+  let offset = 0;
+  let pendingWrite: Promise<void> | undefined;
+
+  const swapAndFlush = async () => {
+    if (offset === 0) return;
+    if (pendingWrite) {
+      await pendingWrite;
+      pendingWrite = undefined;
+    }
+    const toWrite = activeBuf;
+    const len = offset;
+    activeBuf = flushBuf;
+    flushBuf = toWrite;
+    offset = 0;
+    pendingWrite = writeAllToFsFile(saveFile, toWrite.subarray(0, len));
+    // Attach immediate catch handler to prevent unhandled rejection if reader throws before next await
+    pendingWrite.catch(() => {});
+  };
+
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      if (value && value.byteLength > 0) {
-        await writeAllToFsFile(saveFile, value);
+      if (!value || value.byteLength === 0) continue;
+
+      if (value.byteLength >= DOWNLOAD_WRITE_BUFFER_SIZE) {
+        // Large chunk: flush buffered data first, kick off async write, hash concurrently
+        if (offset > 0) await swapAndFlush();
+        if (pendingWrite) {
+          await pendingWrite;
+          pendingWrite = undefined;
+        }
+        pendingWrite = writeAllToFsFile(saveFile, value);
+        pendingWrite.catch(() => {});
+        hasher.update(value);
+        await pendingWrite;
+        pendingWrite = undefined;
+      } else {
+        if (offset + value.byteLength > DOWNLOAD_WRITE_BUFFER_SIZE) {
+          await swapAndFlush();
+        }
+        activeBuf.set(value, offset);
+        offset += value.byteLength;
+        // Hash immediately while any previous 256 KiB buffer is flushing asynchronously to disk
         hasher.update(value);
       }
+    }
+
+    if (offset > 0) {
+      await swapAndFlush();
+    }
+    if (pendingWrite) {
+      await pendingWrite;
+      pendingWrite = undefined;
     }
     return await hasher.digest();
   } catch (err) {
     onAbort?.();
     hasher.dispose();
+    if (pendingWrite) {
+      await pendingWrite.catch(() => {});
+    }
     await reader.cancel(err).catch(() => {});
     throw err;
   } finally {
@@ -543,16 +597,7 @@ export async function doDownload(
 
     let hash: Checksums;
     if (alreadyCompletePart) {
-      const fullFile = await Deno.open(partPath, { read: true });
-      try {
-        hash = await computeFileHash(fullFile.readable, hashOptions);
-      } finally {
-        try {
-          fullFile.close();
-        } catch {
-          // Already closed by readable stream
-        }
-      }
+      hash = await hashFileDirect(partPath, existingPartSize, hashOptions);
     } else {
       if (!req.body) {
         throw new Error("Response body is empty");
@@ -612,16 +657,7 @@ export async function doDownload(
           }
           saveFile = undefined;
         }
-        const fullFile = await Deno.open(partPath, { read: true });
-        try {
-          hash = await computeFileHash(fullFile.readable, hashOptions);
-        } finally {
-          try {
-            fullFile.close();
-          } catch {
-            // Already closed by readable stream
-          }
-        }
+        hash = await hashFileDirect(partPath, undefined, hashOptions);
       } else {
         try {
           hash = await writeAndHashSinglePass(
@@ -675,6 +711,17 @@ export async function doDownload(
     const previousErrors = existingEntry?.hashErrors ?? 0;
 
     hash.verifiedSize = stat.size;
+    if (hasExpectedHash(download)) {
+      const lazyResult = await verifyHashWithLazyMd5Fallback(
+        download,
+        partPath,
+        stat.size,
+        hash,
+        progress,
+        totals,
+      );
+      hash = { ...lazyResult.hash, verifiedSize: stat.size };
+    }
     if (hasExpectedHash(download) && !isHashVerified(download, hash)) {
       // NEVER accept a mismatched hash from a resumed/pre-existing `.part` file without
       // first retrying a clean byte-0 download (protects against spliced or corrupt `.part`s).
@@ -1288,6 +1335,7 @@ export function verifyItems(
   signal?: AbortSignal,
   options?: Options,
   repair = false,
+  workerPool?: CryptoWorkerPool,
 ): void {
   globalBandwidthLimiter.setRate(parseSize(options?.rateLimit) ?? 0);
   const verifyProgress = progress.create(filteredBundles.length, 0, {
@@ -1419,13 +1467,27 @@ export function verifyItems(
         }
 
         const expectedHashPresent = hasExpectedHash(download);
-        const diskHash = await checksum(
-          download.filePath,
-          progress,
-          stat.size,
-          getRequiredHashOptions(download),
-        );
+        const reqHashOpts = getRequiredHashOptions(download);
+        const initialDiskHash = workerPool
+          ? await workerPool.hashFile(download.filePath, stat.size, reqHashOpts)
+          : await checksum(
+            download.filePath,
+            progress,
+            stat.size,
+            reqHashOpts,
+          );
         totals.checksums++;
+        const lazyVerify = expectedHashPresent
+          ? await verifyHashWithLazyMd5Fallback(
+            download,
+            download.filePath,
+            stat.size,
+            initialDiskHash,
+            progress,
+            totals,
+          )
+          : { verified: true, hash: initialDiskHash };
+        const diskHash = lazyVerify.hash;
 
         const cacheKey = getChecksumCacheKey(
           download.filePath,
@@ -1440,8 +1502,7 @@ export function verifyItems(
         const nextMtime = stat.mtime?.getTime();
 
         const expectedFp = getExpectedApiHashFingerprint(download);
-        const hashMismatch = expectedHashPresent &&
-          !isHashVerified(download, diskHash);
+        const hashMismatch = expectedHashPresent && !lazyVerify.verified;
         const isKnownStaleApiHash = hashMismatch &&
           !options?.strictChecksums &&
           existing?.acceptedApiMismatch === true &&
@@ -1524,6 +1585,7 @@ export function verifyItems(
           const structure = await validateFileStructure(
             download.filePath,
             Boolean(options?.deep),
+            workerPool,
           );
           if (!structure.valid) {
             const reason = structure.reason ?? "Corrupt file structure";
