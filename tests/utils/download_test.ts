@@ -5,6 +5,7 @@ import { join } from "@std/path";
 import {
   doDownload,
   downloadItems,
+  LiveTransferTracker,
   runShellHook,
   verifyItems,
 } from "../../utils/download.ts";
@@ -555,4 +556,45 @@ Deno.test("runShellHook - safely quotes template tokens and exports HB_* env var
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
+});
+
+Deno.test("LiveTransferTracker - live rolling speed, stale file_size reconciliation, resume credit, and retry reset", () => {
+  let renderCalls = 0;
+  const tracker = new LiveTransferTracker(() => {
+    renderCalls++;
+  });
+
+  // Humble API reported stale 500 MB, actual CDN size is 300 MB (with 100 MB resumed on disk)
+  const id = tracker.register(500 * 1000 * 1000);
+  assertEquals(
+    tracker.formatSummary(0, 1000),
+    "0 active | 0 B/s | 0 B/500 MB | 0 failed",
+  );
+
+  // Attempt 1 downloads 50 MB then fails/retries -> attempt 2 must reset progress (no double count!)
+  tracker.onAttemptStart(id);
+  tracker.onResolvedTotalSize(id, 300 * 1000 * 1000);
+  tracker.onNetworkBytes(id, 50 * 1000 * 1000, 1000);
+  tracker.onAttemptEnd();
+
+  // Attempt 2 resumes from 100 MB on disk and transfers 200 MB over 2 seconds
+  tracker.onAttemptStart(id);
+  tracker.onResumeOffset(id, 100 * 1000 * 1000);
+  tracker.onNetworkBytes(id, 100 * 1000 * 1000, 10_000);
+  tracker.onNetworkBytes(id, 100 * 1000 * 1000, 12_000);
+  const midSummary = tracker.formatSummary(0, 12_000)!;
+  assert(midSummary.startsWith("1 active | "), midSummary);
+  assert(midSummary.includes("300 MB/300 MB"), midSummary);
+
+  // If stalled > 5s with no new bytes, live speed decays cleanly to 0 B/s
+  const stalledSummary = tracker.formatSummary(0, 18_000)!;
+  assert(stalledSummary.includes("1 active | 0 B/s |"), stalledSummary);
+
+  // On completion: 0 active, numerator matches reconciled denominator (300 MB/300 MB), shows avg speed
+  tracker.onCompleted(id, 300 * 1000 * 1000);
+  tracker.onAttemptEnd();
+  const doneSummary = tracker.formatSummary(0, 18_000)!;
+  assert(doneSummary.startsWith("0 active | avg "), doneSummary);
+  assert(doneSummary.includes("300 MB/300 MB | 0 failed"), doneSummary);
+  assert(renderCalls >= 5);
 });

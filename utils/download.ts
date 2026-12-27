@@ -261,6 +261,221 @@ async function writeAndHashSinglePass(
   }
 }
 
+export interface DownloadTransferCallbacks {
+  onBytesTransferred?: (bytes: number) => void;
+  onResumeOffset?: (bytes: number) => void;
+  onTotalSizeResolved?: (totalBytes: number) => void;
+  onCompleted?: (finalBytes: number) => void;
+}
+
+interface TransferSlot {
+  estimated: number;
+  resolved?: number;
+  current: number;
+  done: boolean;
+  failed: boolean;
+}
+
+const SPEED_WINDOW_MS = 5_000;
+
+/**
+ * Tracks accurate live transfer statistics across concurrent downloads:
+ * - 5-second rolling window live speed (decays to 0 B/s when idle/stalled;
+ *   never diluted by pre-download local file hashing or idle waits)
+ * - Per-download byte accounting that reconciles stale/missing Humble API `file_size`
+ *   with actual CDN `Content-Length` / `Content-Range`, credits resumed `.part` bytes,
+ *   and resets attempt bytes on retries so progress never double-counts or mismatches.
+ */
+export class LiveTransferTracker {
+  private slots = new Map<number, TransferSlot>();
+  private nextSlotId = 1;
+  private activeCount = 0;
+  private doneCount = 0;
+  private failedCount = 0;
+  private totalNetworkBytes = 0;
+  private firstTransferMs?: number;
+  private lastTransferMs?: number;
+  private samples: Array<{ t: number; bytes: number }> = [];
+  private sampleHead = 0;
+  private windowBytes = 0;
+
+  constructor(private readonly onChange?: () => void) {}
+
+  register(estimatedBytes: number): number {
+    const id = this.nextSlotId++;
+    this.slots.set(id, {
+      estimated: Math.max(0, estimatedBytes),
+      current: 0,
+      done: false,
+      failed: false,
+    });
+    this.onChange?.();
+    return id;
+  }
+
+  onAttemptStart(id: number): void {
+    const slot = this.slots.get(id);
+    if (slot && !slot.done) {
+      slot.current = 0;
+    }
+    this.activeCount++;
+    this.onChange?.();
+  }
+
+  onAttemptEnd(): void {
+    this.activeCount = Math.max(0, this.activeCount - 1);
+    this.onChange?.();
+  }
+
+  onResolvedTotalSize(id: number, actualTotalBytes: number): void {
+    if (actualTotalBytes <= 0) return;
+    const slot = this.slots.get(id);
+    if (slot) {
+      slot.resolved = actualTotalBytes;
+      this.onChange?.();
+    }
+  }
+
+  onResumeOffset(id: number, existingPartBytes: number): void {
+    if (existingPartBytes <= 0) return;
+    const slot = this.slots.get(id);
+    if (slot) {
+      slot.current = Math.max(slot.current, existingPartBytes);
+      this.onChange?.();
+    }
+  }
+
+  onNetworkBytes(
+    id: number,
+    deltaBytes: number,
+    now = performance.now(),
+  ): void {
+    if (deltaBytes <= 0) return;
+    const slot = this.slots.get(id);
+    if (slot) {
+      slot.current += deltaBytes;
+    }
+    this.totalNetworkBytes += deltaBytes;
+    if (this.firstTransferMs === undefined) {
+      this.firstTransferMs = now;
+    }
+    this.lastTransferMs = now;
+    this.samples.push({ t: now, bytes: deltaBytes });
+    this.windowBytes += deltaBytes;
+    this.pruneSamples(now);
+  }
+
+  onCompleted(id: number, finalBytes: number): void {
+    const slot = this.slots.get(id);
+    if (slot && !slot.done) {
+      slot.done = true;
+      slot.resolved = Math.max(0, finalBytes);
+      slot.current = Math.max(0, finalBytes);
+      this.doneCount++;
+      this.onChange?.();
+    }
+  }
+
+  onFailed(id: number): void {
+    const slot = this.slots.get(id);
+    if (slot && !slot.done && !slot.failed) {
+      slot.failed = true;
+      slot.current = 0;
+      this.failedCount++;
+      this.onChange?.();
+    }
+  }
+
+  private pruneSamples(now: number): void {
+    const cutoff = now - SPEED_WINDOW_MS;
+    while (
+      this.sampleHead < this.samples.length &&
+      this.samples[this.sampleHead].t < cutoff
+    ) {
+      this.windowBytes -= this.samples[this.sampleHead].bytes;
+      this.sampleHead++;
+    }
+    if (this.sampleHead > 64 && this.sampleHead * 2 >= this.samples.length) {
+      this.samples = this.samples.slice(this.sampleHead);
+      this.sampleHead = 0;
+    }
+    if (this.windowBytes < 0) this.windowBytes = 0;
+  }
+
+  getTotals(): {
+    active: number;
+    currentBytes: number;
+    expectedBytes: number;
+    registered: number;
+  } {
+    let currentBytes = 0;
+    let expectedBytes = 0;
+    for (const slot of this.slots.values()) {
+      const target = slot.resolved ?? slot.estimated;
+      expectedBytes += target;
+      currentBytes += slot.done
+        ? target
+        : Math.min(slot.current, target || slot.current);
+    }
+    return {
+      active: this.activeCount,
+      currentBytes,
+      expectedBytes,
+      registered: this.slots.size,
+    };
+  }
+
+  formatSummary(
+    externalFailedCount?: number,
+    now = performance.now(),
+  ): string | undefined {
+    const { active, currentBytes, expectedBytes, registered } = this
+      .getTotals();
+    if (registered === 0 && active === 0) return undefined;
+
+    this.pruneSamples(now);
+    const failed = externalFailedCount ?? this.failedCount;
+    const allFinished = active === 0 &&
+      registered > 0 &&
+      this.doneCount + this.failedCount >= registered;
+
+    let speedStr: string;
+    if (active > 0) {
+      if (this.windowBytes > 0 && this.firstTransferMs !== undefined) {
+        const windowStart = Math.max(
+          this.firstTransferMs,
+          now - SPEED_WINDOW_MS,
+        );
+        const spanSec = Math.max((now - windowStart) / 1000, 0.25);
+        speedStr = `${formatBytes(this.windowBytes / spanSec)}/s`;
+      } else {
+        speedStr = "0 B/s";
+      }
+    } else if (
+      allFinished &&
+      this.totalNetworkBytes > 0 &&
+      this.firstTransferMs !== undefined &&
+      this.lastTransferMs !== undefined
+    ) {
+      const spanSec = Math.max(
+        (this.lastTransferMs - this.firstTransferMs) / 1000,
+        0.1,
+      );
+      speedStr = `avg ${formatBytes(this.totalNetworkBytes / spanSec)}/s`;
+    } else {
+      speedStr = "0 B/s";
+    }
+
+    const displayExpected = Math.max(expectedBytes, currentBytes);
+    const queuedStr = displayExpected > 0
+      ? `/${formatBytes(displayExpected)}`
+      : "";
+    return `${active} active | ${speedStr} | ${
+      formatBytes(currentBytes)
+    }${queuedStr} | ${failed} failed`;
+  }
+}
+
 /**
  * Downloads a single file from Humble Bundle to a temporary `.part` file,
  * tracks stream progress, calculates and verifies checksums on the fly,
@@ -274,8 +489,12 @@ export async function doDownload(
   signal?: AbortSignal,
   options?: Options,
   totals?: Totals,
-  onBytesTransferred?: (bytes: number) => void,
+  onBytesTransferred?: ((bytes: number) => void) | DownloadTransferCallbacks,
 ): Promise<void> {
+  const transferCallbacks: DownloadTransferCallbacks =
+    typeof onBytesTransferred === "function"
+      ? { onBytesTransferred }
+      : (onBytesTransferred ?? {});
   if (signal?.aborted) {
     throw signal.reason ?? new DOMException("Aborted", "AbortError");
   }
@@ -574,6 +793,13 @@ export async function doDownload(
         : (contentLength > 0 ? existingPartSize + contentLength : 0))
       : contentLength;
 
+    if (expectedTotalSize > 0) {
+      transferCallbacks.onTotalSizeResolved?.(expectedTotalSize);
+    }
+    if ((isPartial || alreadyCompletePart) && existingPartSize > 0) {
+      transferCallbacks.onResumeOffset?.(existingPartSize);
+    }
+
     // Persist ETag / Last-Modified validator alongside resumable `.part` for safe `If-Range` resume
     if (!alreadyCompletePart && canResumePart && !isPartial) {
       const etag = req.headers.get("etag")?.trim();
@@ -620,7 +846,7 @@ export async function doDownload(
           globalBandwidthLimiter,
           effectiveSignal,
           {
-            onBytes: onBytesTransferred,
+            onBytes: transferCallbacks.onBytesTransferred,
             stallTimeoutMs,
             onStall: () =>
               stallController.abort(
@@ -768,6 +994,7 @@ export async function doDownload(
 
     await renameWithWindowsRetry(partPath, filePath);
     await Deno.remove(partMetaPath).catch(() => {});
+    transferCallbacks.onCompleted?.(stat.size);
     if (totals) {
       totals.downloadedBytes = (totals.downloadedBytes ?? 0) + stat.size;
     }
@@ -882,9 +1109,11 @@ interface EnqueueDownloadParams {
   options?: Options;
   actionLabel?: string;
   onSuccess?: () => Promise<void> | void;
-  onStart?: () => void;
+  onAttemptStart?: () => void;
+  onAttemptEnd?: () => void;
+  onFailed?: () => void;
   onFinish?: () => void;
-  onBytesTransferred?: (bytes: number) => void;
+  transferCallbacks?: DownloadTransferCallbacks;
 }
 
 function enqueueDownloadWithRetry({
@@ -898,9 +1127,11 @@ function enqueueDownloadWithRetry({
   options,
   actionLabel = "download",
   onSuccess,
-  onStart,
+  onAttemptStart,
+  onAttemptEnd,
+  onFailed,
   onFinish,
-  onBytesTransferred,
+  transferCallbacks,
 }: EnqueueDownloadParams): void {
   const effectiveRetry = createRetryOptions(
     options?.retries ?? retryOptions.maxAttempts,
@@ -910,7 +1141,6 @@ function enqueueDownloadWithRetry({
       onFinish?.();
       return;
     }
-    onStart?.();
 
     let abortedDuringRetry = false;
     try {
@@ -920,6 +1150,7 @@ function enqueueDownloadWithRetry({
             abortedDuringRetry = true;
             return;
           }
+          onAttemptStart?.();
           try {
             await doDownload(
               download,
@@ -928,7 +1159,7 @@ function enqueueDownloadWithRetry({
               signal,
               options,
               totals,
-              onBytesTransferred,
+              transferCallbacks,
             );
           } catch (err) {
             if (signal?.aborted) {
@@ -950,6 +1181,8 @@ function enqueueDownloadWithRetry({
               progressDebug(progress, "Error cause :", err.cause);
             }
             throw err;
+          } finally {
+            onAttemptEnd?.();
           }
         },
         effectiveRetry,
@@ -967,6 +1200,7 @@ function enqueueDownloadWithRetry({
         `Failed to ${actionLabel} ${download.fileName} after ${effectiveRetry.maxAttempts} attempts: ${errorMsg}`,
       );
       recordFailedDownload(totals, download, errorMsg);
+      onFailed?.();
     } finally {
       onFinish?.();
       if (!abortedDuringRetry && !signal?.aborted) {
@@ -1046,28 +1280,15 @@ export function downloadItems(
   const minFreeSpaceBytes = parseSize(options?.minFreeSpace);
   let queuedDownloadsCount = 0;
   let queuedDownloadBytes = 0;
-  let activeDownloadsCount = 0;
-  let totalBytesTransferred = 0;
   let loggedFreeSpaceWarning = false;
   let initialFreeSpacePromise: Promise<number | undefined> | undefined;
-  const startTimeMs = Date.now();
   const inFlightByHash = new Map<string, Promise<void>>();
+  const transferTracker = new LiveTransferTracker(() => progress.render());
 
   if (!options?.dryRun && typeof progress.setSummaryProvider === "function") {
-    progress.setSummaryProvider(() => {
-      if (totals.downloads === 0 && activeDownloadsCount === 0) {
-        return undefined;
-      }
-      const elapsedSec = Math.max((Date.now() - startTimeMs) / 1000, 0.1);
-      const avgSpeed = formatBytes(totalBytesTransferred / elapsedSec);
-      const failedCount = totals.failedDownloads?.length ?? 0;
-      const queuedStr = queuedDownloadBytes > 0
-        ? `/${formatBytes(queuedDownloadBytes)}`
-        : "";
-      return `${activeDownloadsCount} active | ${avgSpeed}/s | ${
-        formatBytes(totalBytesTransferred)
-      }${queuedStr} | ${failedCount} failed`;
-    });
+    progress.setSummaryProvider(() =>
+      transferTracker.formatSummary(totals.failedDownloads?.length ?? 0)
+    );
   }
 
   for (const download of filteredBundles) {
@@ -1254,6 +1475,7 @@ export function downloadItems(
             downloadProgress.increment();
             return;
           }
+          const slotId = transferTracker.register(itemSize);
           enqueueDownloadWithRetry({
             download,
             progress,
@@ -1264,14 +1486,32 @@ export function downloadItems(
             signal,
             options,
             actionLabel: "download",
-            onStart: () => {
-              activeDownloadsCount++;
+            onAttemptStart: () => {
+              transferTracker.onAttemptStart(slotId);
             },
-            onBytesTransferred: (bytes) => {
-              totalBytesTransferred += bytes;
+            onAttemptEnd: () => {
+              transferTracker.onAttemptEnd();
+            },
+            onFailed: () => {
+              transferTracker.onFailed(slotId);
+            },
+            transferCallbacks: {
+              onBytesTransferred: (bytes) => {
+                transferTracker.onNetworkBytes(slotId, bytes);
+              },
+              onResumeOffset: (bytes) => {
+                transferTracker.onResumeOffset(slotId, bytes);
+              },
+              onTotalSizeResolved: (totalBytes) => {
+                transferTracker.onResolvedTotalSize(slotId, totalBytes);
+                totals.queuedBytes = transferTracker.getTotals().expectedBytes;
+              },
+              onCompleted: (finalBytes) => {
+                transferTracker.onCompleted(slotId, finalBytes);
+                totals.queuedBytes = transferTracker.getTotals().expectedBytes;
+              },
             },
             onFinish: () => {
-              activeDownloadsCount = Math.max(0, activeDownloadsCount - 1);
               releaseHashReservation();
             },
             onSuccess: async () => {
@@ -1349,6 +1589,17 @@ export function verifyItems(
   let queuedRepairCount = 0;
   let queuedRepairBytes = 0;
   let initialRepairFreeSpacePromise: Promise<number | undefined> | undefined;
+  const repairTracker = repair
+    ? new LiveTransferTracker(() => progress.render())
+    : undefined;
+  if (
+    repair && repairTracker && !options?.dryRun &&
+    typeof progress.setSummaryProvider === "function"
+  ) {
+    progress.setSummaryProvider(() =>
+      repairTracker.formatSummary(totals.failedDownloads?.length ?? 0)
+    );
+  }
 
   const enqueueRepairDownload = async (
     download: DownloadInfo,
@@ -1403,6 +1654,7 @@ export function verifyItems(
       await Deno.remove(stalePartPath).catch(() => {});
       await Deno.remove(`${stalePartPath}.meta`).catch(() => {});
     }
+    const repairSlotId = repairTracker?.register(itemSize);
     enqueueDownloadWithRetry({
       download,
       progress,
@@ -1413,6 +1665,33 @@ export function verifyItems(
       signal,
       options,
       actionLabel: "repair",
+      onAttemptStart: () => {
+        if (repairSlotId !== undefined) {
+          repairTracker?.onAttemptStart(repairSlotId);
+        }
+      },
+      onAttemptEnd: () => {
+        repairTracker?.onAttemptEnd();
+      },
+      onFailed: () => {
+        if (repairSlotId !== undefined) repairTracker?.onFailed(repairSlotId);
+      },
+      transferCallbacks: repairSlotId !== undefined && repairTracker
+        ? {
+          onBytesTransferred: (bytes) =>
+            repairTracker.onNetworkBytes(repairSlotId, bytes),
+          onResumeOffset: (bytes) =>
+            repairTracker.onResumeOffset(repairSlotId, bytes),
+          onTotalSizeResolved: (totalBytes) => {
+            repairTracker.onResolvedTotalSize(repairSlotId, totalBytes);
+            totals.queuedBytes = repairTracker.getTotals().expectedBytes;
+          },
+          onCompleted: (finalBytes) => {
+            repairTracker.onCompleted(repairSlotId, finalBytes);
+            totals.queuedBytes = repairTracker.getTotals().expectedBytes;
+          },
+        }
+        : undefined,
       onSuccess: maybeFlushChecksums,
     });
   };
