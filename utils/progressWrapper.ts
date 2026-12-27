@@ -95,6 +95,7 @@ export class MultiBarWrapper {
   private lastLineCount = 0;
   private lastRender = 0;
   private renderTimeout: ReturnType<typeof setTimeout> | undefined;
+  private summaryInterval: ReturnType<typeof setInterval> | undefined;
   private readonly isTerminal = Deno.stdout.isTerminal();
   private summaryText?: string;
   private summaryProvider?: () => string | undefined;
@@ -253,11 +254,26 @@ export class MultiBarWrapper {
   /**
    * Registers a lazy summary generator evaluated only when `doRender()` actually
    * draws to a TTY (<= 10Hz, 0Hz in non-TTY/quiet modes).
+   * Starts a lightweight unref'd 500ms refresh while active on a TTY so rolling
+   * speed decays cleanly to 0 B/s if a transfer stalls.
    */
   setSummaryProvider(provider?: () => string | undefined) {
     this.summaryProvider = provider;
+    if (this.summaryInterval) {
+      clearInterval(this.summaryInterval);
+      this.summaryInterval = undefined;
+    }
     if (!provider) {
       this.summaryText = undefined;
+    } else if (this.isTerminal && !this.quietTerminal && !this.stopped) {
+      this.summaryInterval = setInterval(() => {
+        if (!this.stopped) this.render();
+      }, 500);
+      try {
+        Deno.unrefTimer(this.summaryInterval as unknown as number);
+      } catch {
+        // Ignore if unrefTimer unavailable
+      }
     }
     this.render();
   }
@@ -303,6 +319,10 @@ export class MultiBarWrapper {
     if (this.renderTimeout) {
       clearTimeout(this.renderTimeout);
       this.renderTimeout = undefined;
+    }
+    if (this.summaryInterval) {
+      clearInterval(this.summaryInterval);
+      this.summaryInterval = undefined;
     }
 
     // Ensure one final render to show 100% before marking stopped
