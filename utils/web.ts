@@ -1,6 +1,6 @@
 import { newQueue } from "@henrygd/queue";
 import { delay } from "@std/async/delay";
-import { basename, resolve } from "@std/path";
+import { basename } from "@std/path";
 import {
   MultiBarWrapper,
   progressDebug,
@@ -28,27 +28,8 @@ import {
   parseRscStream,
   resolveFlightRefs,
 } from "./rscFlight.ts";
+import type { LibraryStateStore } from "./sqliteCatalog.ts";
 import { globalRateLimitCoordinator } from "./streamProgress.ts";
-import {
-  buildWebhookRequest,
-  sendAlertWebhook,
-  sendCompletionWebhook as sendWebhookWithFetcher,
-  triggerMediaServerScans,
-  WebhookFormat,
-} from "./webhooks.ts";
-
-export {
-  buildWebhookRequest,
-  encodeRfc3986Path,
-  extractFlightBytesFromHtml,
-  findObjectWithKeys,
-  isMigratedPlatformKey,
-  parseRscStream,
-  resolveFlightRefs,
-  sendAlertWebhook,
-  triggerMediaServerScans,
-};
-export type { WebhookFormat };
 
 import { DownloadInfo, Options, Queues, Totals } from "../types/general.ts";
 import { Download as TroveDownload, Trove } from "../types/trove.ts";
@@ -1747,8 +1728,8 @@ const OFFLINE_CACHEABLE_COMMANDS = new Set<string>(
 
 /**
  * Fetches all purchased bundles from the Humble Bundle account (`/home/library` + `filterUserLibrary`).
- * Uses local `bundles.json` cache when available unless `--update` is specified, and preserves
- * unmigrated legacy bundles from `bundles.json` / `bundles.legacy.json` until Humble migrates them.
+ * Uses the SQLite `LibraryStateStore` (`library.db`) as the primary cache with per-bundle WAL
+ * checkpointing, and preserves unmigrated legacy orders (`is_legacy = 1`) until Humble migrates them.
  */
 export async function getAllBundles(
   options: Options,
@@ -1757,11 +1738,13 @@ export async function getAllBundles(
   progress: MultiBarWrapper,
   preloadedDiskBundles?: Bundle[],
   signal?: AbortSignal,
+  stateStore?: LibraryStateStore,
 ): Promise<Bundle[]> {
-  const diskMain = preloadedDiskBundles !== undefined
+  const existingDiskBundles: Bundle[] = preloadedDiskBundles !== undefined
     ? preloadedDiskBundles
-    : await readJsonFile<Bundle[]>(options.downloadFolder, "bundles.json");
-  const existingDiskBundles: Bundle[] = Array.isArray(diskMain) ? diskMain : [];
+    : stateStore
+    ? stateStore.loadBundles()
+    : [];
 
   function sortBundlesByCreatedDesc(bundles: Bundle[]): Bundle[] {
     const times = new Map<Bundle, number>();
@@ -1807,31 +1790,22 @@ export async function getAllBundles(
     totals.bundles = offlineBundles.length;
     progressDebug(
       progress,
-      `Using ${offlineBundles.length} cached bundles from bundles.json`,
+      `Using ${offlineBundles.length} cached bundles from library.db`,
     );
     return sortBundlesByCreatedDesc(offlineBundles);
   }
 
-  // Defer reading `bundles.legacy.json` until we actually need a live catalog sync
-  const diskLegacy = await readJsonFile<Bundle[]>(
-    options.downloadFolder,
-    "bundles.legacy.json",
-  );
-  const existingLegacyArchive: Bundle[] = Array.isArray(diskLegacy)
-    ? diskLegacy
-    : [];
-
-  // Pool of any legacy non-UUID bundles from either `bundles.legacy.json` or `bundles.json`
+  // Pool of any unmigrated legacy non-UUID bundles stored in SQLite
   const legacyPoolMap = new Map<string, Bundle>();
-  for (const b of existingLegacyArchive) {
-    if (b?.gamekey && !isMigratedPlatformKey(b.gamekey)) {
-      legacyPoolMap.set(b.gamekey, b);
+  if (stateStore) {
+    for (const b of stateStore.loadLegacyBundles()) {
+      if (b?.gamekey && !isMigratedPlatformKey(b.gamekey)) {
+        legacyPoolMap.set(b.gamekey, b);
+      }
     }
   }
-  let diskMainHadLegacy = false;
   for (const b of existingDiskBundles) {
     if (b?.gamekey && !isMigratedPlatformKey(b.gamekey)) {
-      diskMainHadLegacy = true;
       if (!legacyPoolMap.has(b.gamekey)) {
         legacyPoolMap.set(b.gamekey, b);
       }
@@ -1953,61 +1927,6 @@ export async function getAllBundles(
     }
   }
 
-  // Recover any bundles saved in an interrupted NDJSON checkpoint journal
-  const checkpointPath = options.downloadFolder
-    ? resolve(options.downloadFolder, "bundles.checkpoint.ndjson")
-    : undefined;
-  let recoveredFromCheckpoint = 0;
-  if (checkpointPath) {
-    if (options.forceUpdate && !options.dryRun) {
-      await Deno.remove(checkpointPath).catch(() => {});
-    } else if (!options.forceUpdate) {
-      try {
-        const rawJournal = await Deno.readTextFile(checkpointPath);
-        const cachedIndexByKey = new Map<string, number>();
-        for (let i = 0; i < cachedBundles.length; i++) {
-          cachedIndexByKey.set(cachedBundles[i].gamekey.toLowerCase(), i);
-        }
-        for (const line of rawJournal.split(/\r?\n/)) {
-          if (!line.trim()) continue;
-          try {
-            const recovered = JSON.parse(line) as Bundle;
-            if (
-              recovered?.gamekey && isMigratedPlatformKey(recovered.gamekey)
-            ) {
-              const lk = recovered.gamekey.toLowerCase();
-              priorMigratedByKey.set(lk, recovered);
-              const existingIdx = cachedIndexByKey.get(lk);
-              if (existingIdx !== undefined) {
-                cachedBundles[existingIdx] = recovered;
-              } else {
-                cachedIndexByKey.set(lk, cachedBundles.length);
-                cachedBundles.push(recovered);
-              }
-              recoveredFromCheckpoint++;
-            }
-          } catch {
-            // Ignore trailing partial journal line
-          }
-        }
-      } catch {
-        // No checkpoint journal exists
-      }
-    }
-  }
-
-  if (
-    !options.dryRun &&
-    diskMainHadLegacy &&
-    legacyPool.length > existingLegacyArchive.length
-  ) {
-    await writeJsonFile(
-      options.downloadFolder,
-      "bundles.legacy.json",
-      legacyPool,
-    );
-  }
-
   const needsKeyOnlyBundles = cmd === COMMANDS.bundles ||
     cmd === COMMANDS.details ||
     cmd === COMMANDS.search ||
@@ -2076,20 +1995,6 @@ export async function getAllBundles(
         file: "Bundles",
       },
     );
-    let journalChain: Promise<void> = Promise.resolve();
-    const appendToCheckpoint = (bundle: Bundle) => {
-      if (options.dryRun || !checkpointPath) return;
-      const line = `${JSON.stringify(bundle)}\n`;
-      journalChain = journalChain
-        .catch(() => {})
-        .then(() =>
-          Deno.writeTextFile(checkpointPath, line, {
-            append: true,
-            create: true,
-          })
-        )
-        .catch(() => {});
-    };
 
     let authErrorCaught: AuthError | undefined;
     for (const bundleId of idsToFetch) {
@@ -2127,7 +2032,14 @@ export async function getAllBundles(
           }
           bundleDetails.synced_at = new Date().toISOString();
           liveBundles.push(bundleDetails);
-          appendToCheckpoint(bundleDetails);
+          // Crash-safe per-bundle WAL commit directly into SQLite (replaces bundles.checkpoint.ndjson)
+          if (!options.dryRun && stateStore) {
+            try {
+              stateStore.upsertBundle(bundleDetails);
+            } catch {
+              // Final batch sync will retry
+            }
+          }
         } catch (err) {
           if (signal?.aborted) return;
           if (err instanceof AuthError) {
@@ -2156,7 +2068,6 @@ export async function getAllBundles(
     }
 
     await queues.orderInfo.done();
-    await journalChain;
     progressBar.stop();
     progress.remove(progressBar);
     if (authErrorCaught) {
@@ -2194,34 +2105,10 @@ export async function getAllBundles(
 
   const combinedBundles = [...liveBundles, ...filteredLegacy];
 
-  if (
-    !options.dryRun &&
-    (idsToFetch.length > 0 || diskMainHadLegacy || recoveredFromCheckpoint > 0)
-  ) {
-    if (targetBundleKeys || !isCompleteLiveCatalog) {
-      const mergedMap = new Map<string, Bundle>();
-      for (const b of existingDiskBundles) {
-        if (b.gamekey && isMigratedPlatformKey(b.gamekey)) {
-          mergedMap.set(b.gamekey.toLowerCase(), b);
-        }
-      }
-      for (const b of liveBundles) mergedMap.set(b.gamekey.toLowerCase(), b);
-      for (const b of filteredLegacy) mergedMap.set(b.gamekey.toLowerCase(), b);
-      await writeJsonFile(
-        options.downloadFolder,
-        "bundles.json",
-        [...mergedMap.values()],
-      );
-    } else {
-      await writeJsonFile(
-        options.downloadFolder,
-        "bundles.json",
-        combinedBundles,
-      );
-    }
-    if (checkpointPath) {
-      await Deno.remove(checkpointPath).catch(() => {});
-    }
+  if (!options.dryRun && stateStore && idsToFetch.length > 0) {
+    stateStore.syncBundles(combinedBundles, {
+      pruneMissing: !targetBundleKeys && isCompleteLiveCatalog,
+    });
   }
 
   return sortBundlesByCreatedDesc(combinedBundles);
@@ -2450,45 +2337,6 @@ export async function getTroveURL(
     );
   }
   return new URL(signed);
-}
-
-export function sendCompletionWebhook(
-  webhookUrl: string,
-  command: string,
-  totals: Totals,
-  progress?: MultiBarWrapper,
-  customHeaders?: string[],
-  webhookFormat: WebhookFormat = "generic",
-  signal?: AbortSignal,
-): Promise<boolean> {
-  // Isolate third-party webhooks from Humble's `globalRateLimitCoordinator`
-  const isolatedFetch = async (url: string, init: RequestInit) => {
-    const reqInit: RequestInit = {
-      ...init,
-      signal: signal ?? AbortSignal.timeout(15_000),
-    };
-    let lastErr: unknown;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await fetch(url, reqInit);
-        if (res.ok || res.status < 500) return res;
-        await res.body?.cancel().catch(() => {});
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-    if (lastErr) throw lastErr;
-    return await fetch(url, reqInit);
-  };
-  return sendWebhookWithFetcher(
-    webhookUrl,
-    command,
-    totals,
-    progress,
-    customHeaders,
-    webhookFormat,
-    isolatedFetch,
-  );
 }
 
 export interface HumbleChoiceProduct {

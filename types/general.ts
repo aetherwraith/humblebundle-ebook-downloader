@@ -118,7 +118,6 @@ export interface Options extends Record<string, unknown> {
   update?: boolean;
   forceUpdate?: boolean;
   dryRun?: boolean;
-  yes?: boolean;
   showConfig?: boolean;
   version?: boolean;
   strictChecksums?: boolean;
@@ -157,7 +156,6 @@ export interface Options extends Record<string, unknown> {
   seriesJson?: boolean;
   port?: number;
   host?: string;
-  sqlite?: boolean;
   hashParallel?: number;
   requireExistingCache?: boolean;
   serveAuth?: string;

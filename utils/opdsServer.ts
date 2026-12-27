@@ -506,11 +506,18 @@ function createBoundedFileRangeStream(
   });
 }
 
+export type UiJobAction = "sync" | "verify" | "repair" | "sidecars";
+
 export interface OpdsServerControlOptions {
   serveAuth?: string;
   enableUi?: boolean;
   onSubscribeEvents?: (listener: (event: SyncEvent) => void) => () => void;
   onCookiesUpdated?: (cookiePath: string) => void;
+  onStartJob?: (
+    action: UiJobAction,
+  ) => Promise<{ ok: boolean; message: string }>;
+  onCancelJob?: () => { ok: boolean; message: string };
+  getActiveJob?: () => { running: boolean; action?: UiJobAction };
 }
 
 /**
@@ -598,9 +605,67 @@ export function createOpdsHttpHandler(
           bundles: new Set(items.map((i) => i.bundle)).size,
           publishers: new Set(items.map((i) => i.publisher).filter(Boolean))
             .size,
+          activeJob: serverOpts.getActiveJob?.() ?? { running: false },
           ui: true,
         });
         return new Response(isHead ? null : payload, {
+          headers: { "content-type": "application/json; charset=utf-8" },
+        });
+      }
+
+      if (pathname === "/api/jobs" && method === "POST") {
+        if (!serverOpts.onStartJob) {
+          return new Response(
+            JSON.stringify({ ok: false, message: "Job runner not enabled" }),
+            {
+              status: 501,
+              headers: { "content-type": "application/json; charset=utf-8" },
+            },
+          );
+        }
+        try {
+          const parsed = JSON.parse(await req.text()) as { action?: string };
+          const action = parsed.action as UiJobAction;
+          if (
+            action !== "sync" && action !== "verify" && action !== "repair" &&
+            action !== "sidecars"
+          ) {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                message:
+                  `Invalid job action "${parsed.action}" (expected sync, verify, repair, or sidecars)`,
+              }),
+              {
+                status: 400,
+                headers: { "content-type": "application/json; charset=utf-8" },
+              },
+            );
+          }
+          const res = await serverOpts.onStartJob(action);
+          return new Response(JSON.stringify(res), {
+            status: res.ok ? 202 : 409,
+            headers: { "content-type": "application/json; charset=utf-8" },
+          });
+        } catch (err) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              message: err instanceof Error ? err.message : String(err),
+            }),
+            {
+              status: 400,
+              headers: { "content-type": "application/json; charset=utf-8" },
+            },
+          );
+        }
+      }
+
+      if (pathname === "/api/jobs/cancel" && method === "POST") {
+        const res = serverOpts.onCancelJob?.() ??
+          { ok: false, message: "No active job" };
+        return new Response(JSON.stringify(res), {
+          status: res.ok ? 200 : 404,
           headers: { "content-type": "application/json; charset=utf-8" },
         });
       }
@@ -1010,7 +1075,16 @@ export function createOpdsHttpHandler(
 
       const uiPanelHtml = serverOpts?.enableUi
         ? `<section class="ui-panel">
-  <strong>Control Plane</strong> &middot; <span id="sse-status">Connecting live events...</span>
+  <div style="display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;justify-content:space-between">
+    <div><strong>Control Plane</strong> &middot; <span id="sse-status">Connecting live events...</span></div>
+    <div style="display:flex;gap:.4rem;flex-wrap:wrap">
+      <button type="button" data-job="verify">Verify</button>
+      <button type="button" data-job="repair">Repair</button>
+      <button type="button" data-job="sync">Sync</button>
+      <button type="button" data-job="sidecars">Sidecars</button>
+      <button type="button" id="cancel-job">Cancel</button>
+    </div>
+  </div>
   <details style="margin-top:.5rem">
     <summary>Refresh Humble Bundle Cookies (cookie.txt)</summary>
     <textarea id="cookie-box" rows="4" style="width:100%;margin:.4rem 0" placeholder="Paste Netscape cookies.txt or Cookie: header here..."></textarea>
@@ -1023,7 +1097,24 @@ export function createOpdsHttpHandler(
   const es = new EventSource('/api/events');
   const st = document.getElementById('sse-status');
   es.addEventListener('ready', () => { st.textContent = 'Live event stream connected'; });
-  es.onmessage = (e) => { st.textContent = e.data; };
+  es.addEventListener('log', (e) => { try { st.textContent = JSON.parse(e.data).message; } catch {} });
+  es.addEventListener('cycle:start', (e) => { try { const d = JSON.parse(e.data); st.textContent = 'Running ' + d.command + '...'; } catch {} });
+  es.addEventListener('transfer:complete', (e) => { try { const d = JSON.parse(e.data); st.textContent = 'Completed ' + d.fileName; } catch {} });
+  es.addEventListener('transfer:error', (e) => { try { const d = JSON.parse(e.data); st.textContent = 'Error ' + d.fileName + ': ' + d.error; } catch {} });
+  es.addEventListener('cycle:complete', (e) => { try { const d = JSON.parse(e.data); st.textContent = 'Finished ' + d.command + ' (exit ' + d.exitCode + ')'; } catch {} });
+  for (const btn of document.querySelectorAll('button[data-job]')) {
+    btn.addEventListener('click', async () => {
+      const action = btn.getAttribute('data-job');
+      const r = await fetch('/api/jobs', { method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({ action }) });
+      const j = await r.json();
+      st.textContent = j.message || (j.ok ? 'Started ' + action : 'Failed');
+    });
+  }
+  document.getElementById('cancel-job')?.addEventListener('click', async () => {
+    const r = await fetch('/api/jobs/cancel', { method: 'POST' });
+    const j = await r.json();
+    st.textContent = j.message || 'Cancelled';
+  });
   document.getElementById('save-cookies')?.addEventListener('click', async () => {
     const val = document.getElementById('cookie-box').value;
     const msg = document.getElementById('cookie-msg');

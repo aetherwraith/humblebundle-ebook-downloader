@@ -1,11 +1,10 @@
 import { assert, assertEquals } from "@std/assert";
+import { generateShellCompletion } from "../../utils/completions.ts";
 import {
   applyConfigAndEnv,
   findClosestCliFlag,
   findClosestCommand,
-  generateShellCompletion,
   handleUnknownCliArg,
-  initializeOptionsToSave,
   isOptionExplicitlySet,
   isOptionValueEqual,
   validateInitialOptions,
@@ -52,21 +51,6 @@ Deno.test("isOptionExplicitlySet - detects camelCase, kebab-case, and aliases", 
   const negatedArgs = ["--no-dedup", "--no-bundle-folders"];
   assertEquals(isOptionExplicitlySet("dedup", negatedArgs), true);
   assertEquals(isOptionExplicitlySet("bundleFolders", negatedArgs), true);
-});
-
-Deno.test("initializeOptionsToSave - returns clean template without argNoSave keys", () => {
-  const template = initializeOptionsToSave();
-  assertEquals(template.dedup, true);
-  assertEquals(template.bundleFolders, true);
-  assertEquals(template.productFolders, true);
-  assertEquals(template.humanFileNames, false);
-  assertEquals(template.parallel, 5);
-  assertEquals(template.format, DEFAULT_FORMATS);
-  assertEquals(template.audioFormat, DEFAULT_AUDIO_FORMATS);
-  assertEquals(template.videoQuality, ["best"]);
-  assertEquals(Object.hasOwn(template, "authToken"), false);
-  assertEquals(Object.hasOwn(template, "downloadFolder"), false);
-  assertEquals(Object.hasOwn(template, "update"), false);
 });
 
 Deno.test("validateInitialOptions & generateShellCompletion - completions works without folder or token", () => {
@@ -314,10 +298,7 @@ Deno.test("applyConfigAndEnv - resolves named profile from config.profiles", () 
   assertEquals(options._, ["ebooks"]);
 });
 
-Deno.test("options - preserves comma in webhookHeader, omits comicInfo from saved defaults, and quotes zsh completions", () => {
-  const saved = initializeOptionsToSave();
-  assertEquals("comicInfo" in saved, false);
-
+Deno.test("options - preserves comma in webhookHeader and quotes zsh completions", () => {
   const options: Options = {
     _: [],
     downloadFolder: "/tmp/out",

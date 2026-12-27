@@ -2,11 +2,8 @@ import { cyan, green, red, yellow } from "@std/fmt/colors";
 import { extname, relative, resolve } from "@std/path";
 import { getChecksumCacheKey, SIDECAR_EXTENSIONS } from "./checksums.ts";
 import { formatBytes } from "./formatNumbers.ts";
-import {
-  getRawChecksumCache,
-  renameWithWindowsRetry,
-  writeFileAtomic,
-} from "./fsStore.ts";
+import { renameWithWindowsRetry, writeFileAtomic } from "./fsStore.ts";
+import { unwrapChecksumsMap } from "./sqliteCatalog.ts";
 import { statFilesBatched, walkExistingFiles } from "./fsWalk.ts";
 import { hashFileDirect } from "./hasher.ts";
 import { CryptoWorkerPool } from "./workerPool.ts";
@@ -94,7 +91,7 @@ export async function exportChecksumManifests(
   const sha1Rows: Array<{ rel: string; hash: string }> = [];
   const md5Rows: Array<{ rel: string; hash: string }> = [];
 
-  const rawChecksums = getRawChecksumCache(checksums);
+  const rawChecksums = unwrapChecksumsMap(checksums);
   for (const file of walkedFiles) {
     const stat = statMap.get(file.path);
     if (!stat || !stat.isFile) continue;
@@ -233,7 +230,7 @@ export async function findAndDedupDuplicates(
   const scanned: ScannedFile[] = [];
   const sizeCounts = new Map<number, number>();
 
-  const rawChecksumsForDedup = getRawChecksumCache(checksums);
+  const rawChecksumsForDedup = unwrapChecksumsMap(checksums);
   for (const file of walked) {
     const stat = statMap.get(file.path);
     if (!stat || !stat.isFile || stat.size === 0) continue;

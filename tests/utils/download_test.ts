@@ -5,11 +5,11 @@ import { join } from "@std/path";
 import {
   doDownload,
   downloadItems,
-  LiveTransferTracker,
   recordEmbeddedCbzChecksum,
-  runShellHook,
   verifyItems,
 } from "../../utils/download.ts";
+import { runShellHook } from "../../utils/hooks.ts";
+import { LiveTransferTracker } from "../../utils/transferTracker.ts";
 import { checkSignatureMatch } from "../../utils/checksums.ts";
 import { writeComicInfoSidecar } from "../../utils/sidecars.ts";
 import { crc32 } from "../../utils/zipReader.ts";

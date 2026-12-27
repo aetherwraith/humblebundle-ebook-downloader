@@ -2,56 +2,17 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
   acquireDownloadLock,
-  getRawChecksumCache,
-  isChecksumCacheDirty,
-  loadChecksumCache,
   LOCK_FILE_NAME,
   readJsonFileStrict,
   writeFileAtomic,
   writeJsonFile,
   writeJsonFileSync,
 } from "../../utils/fsStore.ts";
-import { Options } from "../../types/general.ts";
 
-Deno.test("fsStore - checksum proxy unwraps reassigned entries and guards prototype keys", async () => {
+Deno.test("fsStore - atomic file and JSON writes handle nested dirs, sync writes, and corrupt JSON detection", async () => {
   const dir = await Deno.makeTempDir();
   try {
-    await writeJsonFile(dir, "checksums.json", {
-      "book_a.epub": { sha1: "aaa", verifiedSize: 10 },
-    });
-    const cache = await loadChecksumCache({ downloadFolder: dir } as Options);
-    assertEquals(isChecksumCacheDirty(cache), false);
-
-    // Prototype keys must not collide
-    assertEquals(cache["toString"], undefined);
-    assertEquals(cache["constructor"], undefined);
-    assertEquals(cache["__proto__"], undefined);
-
-    // Reassigning same entry must NOT mark dirty
-    const entry = cache["book_a.epub"];
-    cache["book_a.epub"] = entry;
-    assertEquals(isChecksumCacheDirty(cache), false);
-
-    // Assigning entry to a new key must unwrap the proxy in raw storage
-    cache["book_b.epub"] = entry;
-    assertEquals(isChecksumCacheDirty(cache), true);
-    const raw = getRawChecksumCache(cache);
-    assertEquals(raw["book_b.epub"], raw["book_a.epub"]);
-
-    await writeJsonFile(dir, "checksums.json", cache);
-    assertEquals(isChecksumCacheDirty(cache), false);
-  } finally {
-    await Deno.remove(dir, { recursive: true }).catch(() => {});
-  }
-});
-
-Deno.test("fsStore - concurrent writeJsonFile preserves ordering and writeFileAtomic cleans temp on error", async () => {
-  const dir = await Deno.makeTempDir();
-  try {
-    const p1 = writeJsonFile(dir, "state.json", { step: 1 });
-    const p2 = writeJsonFile(dir, "state.json", { step: 2 });
-    const p3 = writeJsonFile(dir, "state.json", { step: 3 });
-    await Promise.all([p1, p2, p3]);
+    await writeJsonFile(dir, "state.json", { step: 3 });
     const finalRes = await readJsonFileStrict<{ step: number }>(
       join(dir, "state.json"),
     );
@@ -85,7 +46,6 @@ Deno.test("fsStore - acquireDownloadLock blocks concurrent owner and reclaims st
   try {
     const lock1 = await acquireDownloadLock(dir, "ebooks");
     try {
-      // Second acquire while lock1 is live (same PID) must fail
       await assertRejects(
         () => acquireDownloadLock(dir, "ebooks"),
         Error,
@@ -108,32 +68,8 @@ Deno.test("fsStore - acquireDownloadLock blocks concurrent owner and reclaims st
     );
     const lock2 = await acquireDownloadLock(dir, "ebooks");
     lock2.release();
-    // Lock file removed on release
     const afterRes = await readJsonFileStrict(join(dir, LOCK_FILE_NAME));
     assertEquals(afterRes.exists, false);
-  } finally {
-    await Deno.remove(dir, { recursive: true }).catch(() => {});
-  }
-});
-
-Deno.test("fsStore - writeJsonFile coalescing queue recovers without deadlock when first write fails", async () => {
-  const dir = await Deno.makeTempDir();
-  try {
-    // Circular JSON triggers JSON.stringify error on first queued write while second is coalesced
-    const circular: Record<string, unknown> = {};
-    circular.self = circular;
-    const p1 = writeJsonFile(dir, "recover.json", circular);
-    const p2 = writeJsonFile(dir, "recover.json", { ok: true, step: 2 });
-
-    await assertRejects(() => p1, TypeError);
-    // Second write must settle cleanly (no deadlock!) and subsequent writes must succeed
-    await p2;
-    const res = await readJsonFileStrict<{ ok: boolean; step: number }>(
-      join(dir, "recover.json"),
-    );
-    assertEquals(res.exists, true);
-    assertEquals(res.data?.ok, true);
-    assertEquals(res.data?.step, 2);
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }

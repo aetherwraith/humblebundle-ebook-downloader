@@ -25,34 +25,26 @@ import {
   isHashVerified,
   tryHardlinkExistingFile,
   tryRelocateExistingFile,
-  validateFileStructure,
   verifyHashWithLazyMd5Fallback,
 } from "./checksums.ts";
-import {
-  AuthError,
-  cacheFileName,
-  createRetryOptions,
-  retryOptions,
-} from "./constants.ts";
+import { validateFileStructure } from "./fileValidator.ts";
+import { AuthError, createRetryOptions, retryOptions } from "./constants.ts";
+import type { RunContext } from "./events.ts";
 import { getAvailableDiskSpaceBytes } from "./fsWalk.ts";
 import { applyPostDownloadSidecars, runShellHook } from "./hooks.ts";
-export { applyPostDownloadSidecars, runShellHook };
 import {
   DownloadTransferCallbacks,
   LiveTransferTracker,
 } from "./transferTracker.ts";
-export { LiveTransferTracker };
-export type { DownloadTransferCallbacks };
 import { formatBytes } from "./formatNumbers.ts";
 import {
   ensureDirCached,
-  isChecksumCacheDirty,
   normalizeFsKey,
   renameWithWindowsRetry,
   writeAll,
-  writeJsonFile,
 } from "./fsStore.ts";
 import { parseSize } from "./generic.ts";
+import type { LibraryStateStore } from "./sqliteCatalog.ts";
 import {
   globalBandwidthLimiter,
   globalRateLimitCoordinator,
@@ -123,7 +115,6 @@ function recordFailedDownload(
 
 const extractionQueue = newQueue(2);
 const activeExtractionPromises = new Set<Promise<void>>();
-const activeChecksumFlushPromises = new Set<Promise<void>>();
 
 export async function waitForExtractions(): Promise<void> {
   await extractionQueue.done();
@@ -137,12 +128,6 @@ export function clearExtractionQueue(): void {
     extractionQueue.clear();
   } catch {
     // Ignore errors clearing extraction queue
-  }
-}
-
-export async function waitForChecksumFlushes(): Promise<void> {
-  if (activeChecksumFlushPromises.size > 0) {
-    await Promise.allSettled([...activeChecksumFlushPromises]);
   }
 }
 
@@ -179,8 +164,10 @@ async function extractAndMaybeClean(
  * extraction staging directories synchronously on shutdown, preserving resumable
  * `<filePath>.part` files so subsequent runs can resume via HTTP Range.
  */
-export function cleanupActivePartFilesSync(): void {
-  for (const partPath of ephemeralTempPartFiles) {
+export function cleanupActivePartFilesSync(ctx?: RunContext): void {
+  const ephemeralSet = ctx?.ephemeralTempPartFiles ?? ephemeralTempPartFiles;
+  const activeSet = ctx?.activePartFiles ?? activePartFiles;
+  for (const partPath of ephemeralSet) {
     try {
       Deno.removeSync(partPath);
     } catch {
@@ -192,8 +179,8 @@ export function cleanupActivePartFilesSync(): void {
       // Ignore
     }
   }
-  ephemeralTempPartFiles.clear();
-  activePartFiles.clear();
+  ephemeralSet.clear();
+  activeSet.clear();
   cleanupActiveStagingDirsSync();
 }
 
@@ -407,7 +394,12 @@ export async function doDownload(
   options?: Options,
   totals?: Totals,
   onBytesTransferred?: ((bytes: number) => void) | DownloadTransferCallbacks,
+  ctx?: RunContext,
 ): Promise<void> {
+  const partSet = ctx?.activePartFiles ?? activePartFiles;
+  const ephemeralSet = ctx?.ephemeralTempPartFiles ?? ephemeralTempPartFiles;
+  const bwLimiter = ctx?.bandwidthLimiter ?? globalBandwidthLimiter;
+  const rateCoord = ctx?.rateLimitCoordinator ?? globalRateLimitCoordinator;
   const transferCallbacks: DownloadTransferCallbacks =
     typeof onBytesTransferred === "function"
       ? { onBytesTransferred }
@@ -445,13 +437,13 @@ export async function doDownload(
 
   // Claim the resumable .part path before inspecting/requesting HTTP Range so
   // concurrent workers never send Range against a file owned by another worker.
-  const canResumePart = !activePartFiles.has(resumePartPath);
+  const canResumePart = !partSet.has(resumePartPath);
   const partPath = canResumePart
     ? resumePartPath
     : `${filePath}.${crypto.randomUUID()}.part`;
-  activePartFiles.add(partPath);
+  partSet.add(partPath);
   if (!canResumePart) {
-    ephemeralTempPartFiles.add(partPath);
+    ephemeralSet.add(partPath);
   }
 
   let saveFile: Deno.FsFile | undefined;
@@ -494,7 +486,7 @@ export async function doDownload(
       url: URL,
       offset: number,
     ): Promise<Response> => {
-      await globalRateLimitCoordinator.waitIfPaused(effectiveSignal);
+      await rateCoord.waitIfPaused(effectiveSignal);
       const headers = new Headers();
       if (offset > 0) {
         headers.set("Range", `bytes=${offset}-`);
@@ -570,8 +562,8 @@ export async function doDownload(
         const waitMs = parseRetryAfterMs(resp.headers.get("retry-after")) ??
           2000;
         await resp.body?.cancel().catch(() => {});
-        globalRateLimitCoordinator.notifyRateLimited(waitMs);
-        await globalRateLimitCoordinator.waitIfPaused(effectiveSignal);
+        rateCoord.notifyRateLimited(waitMs);
+        await rateCoord.waitIfPaused(effectiveSignal);
         // Retry inline up to 3 times after coordinated pause instead of double-backing-off
         // and consuming finite retry attempts
         if (rateLimitAttempt < 3) {
@@ -760,7 +752,7 @@ export async function doDownload(
           progress,
           isPartial ? "Resuming" : "Downloading",
           cyan,
-          globalBandwidthLimiter,
+          bwLimiter,
           effectiveSignal,
           {
             onBytes: transferCallbacks.onBytesTransferred,
@@ -898,6 +890,12 @@ export async function doDownload(
     await renameWithWindowsRetry(partPath, filePath);
     await Deno.remove(partMetaPath).catch(() => {});
     transferCallbacks.onCompleted?.(stat.size);
+    ctx?.sink.emit({
+      type: "transfer:complete",
+      fileName: download.fileName,
+      filePath,
+      bytes: stat.size,
+    });
     if (totals) {
       totals.downloadedBytes = (totals.downloadedBytes ?? 0) + stat.size;
     }
@@ -961,51 +959,37 @@ export async function doDownload(
     }
     throw err;
   } finally {
-    activePartFiles.delete(partPath);
-    ephemeralTempPartFiles.delete(partPath);
+    partSet.delete(partPath);
+    ephemeralSet.delete(partPath);
   }
 }
 
 /**
- * Creates a throttled, non-blocking periodic checkpoint flusher for `checksums.json`
- * (gates writes on both update count and minimum interval to minimize USB/SSD write amplification;
- * call `waitForChecksumFlushes()` before exit to ensure all pending flushes complete).
+ * Creates a throttled row-level SQLite WAL checkpoint flusher for dirty checksums
+ * (~0.1ms per updated row, zero JSON serialization / USB write amplification).
  */
 export function createChecksumFlusher(
   options: Options | undefined,
   checksums: Record<string, Checksums>,
-  batchSize = 100,
-  minIntervalMs = 5_000,
+  stateStore?: LibraryStateStore,
+  batchSize = 50,
+  minIntervalMs = 2_000,
 ): () => Promise<void> {
   let pendingCacheUpdates = 0;
-  let flushInFlight = false;
   let lastFlushMs = performance.now();
   return () => {
     pendingCacheUpdates++;
     const now = performance.now();
     const shouldFlush = pendingCacheUpdates >= batchSize ||
-      (pendingCacheUpdates >= 10 && now - lastFlushMs >= minIntervalMs);
-    if (
-      options?.downloadFolder &&
-      !options.dryRun &&
-      shouldFlush &&
-      !flushInFlight &&
-      isChecksumCacheDirty(checksums)
-    ) {
+      (pendingCacheUpdates >= 5 && now - lastFlushMs >= minIntervalMs);
+    if (!options?.dryRun && stateStore && shouldFlush) {
       pendingCacheUpdates = 0;
       lastFlushMs = now;
-      flushInFlight = true;
-      const flushPromise = writeJsonFile(
-        options.downloadFolder,
-        cacheFileName,
-        checksums,
-      )
-        .catch(() => {})
-        .finally(() => {
-          flushInFlight = false;
-          activeChecksumFlushPromises.delete(flushPromise);
-        });
-      activeChecksumFlushPromises.add(flushPromise);
+      try {
+        stateStore.flushDirtyChecksums(checksums);
+      } catch {
+        // Final shutdown/cycle flush will retry
+      }
     }
     return Promise.resolve();
   };
@@ -1027,6 +1011,7 @@ interface EnqueueDownloadParams {
   onFailed?: () => void;
   onFinish?: () => void;
   transferCallbacks?: DownloadTransferCallbacks;
+  ctx?: RunContext;
 }
 
 function enqueueDownloadWithRetry({
@@ -1045,6 +1030,7 @@ function enqueueDownloadWithRetry({
   onFailed,
   onFinish,
   transferCallbacks,
+  ctx,
 }: EnqueueDownloadParams): void {
   const effectiveRetry = createRetryOptions(
     options?.retries ?? retryOptions.maxAttempts,
@@ -1076,6 +1062,7 @@ function enqueueDownloadWithRetry({
               options,
               totals,
               transferCallbacks,
+              ctx,
             );
           } catch (err) {
             if (signal?.aborted) {
@@ -1132,6 +1119,11 @@ function enqueueDownloadWithRetry({
       recordFailedDownload(totals, download, errorMsg, {
         attempts: attemptsMade || effectiveRetry.maxAttempts,
         permanent: isPerm,
+      });
+      ctx?.sink.emit({
+        type: "transfer:error",
+        fileName: download.fileName,
+        error: errorMsg,
       });
       onFailed?.();
     } finally {
@@ -1197,8 +1189,12 @@ export function downloadItems(
   signal?: AbortSignal,
   options?: Options,
   workerPool?: CryptoWorkerPool,
+  ctx?: RunContext,
 ): void {
-  configureBandwidthLimiter(options);
+  const effectivePool = workerPool ?? ctx?.workerPool;
+  if (!ctx) {
+    configureBandwidthLimiter(options);
+  }
   const downloadProgress = progress.create(filteredBundles.length, 0, {
     file: "Download Queue",
   });
@@ -1208,7 +1204,11 @@ export function downloadItems(
     filteredBundles.map((d) => normalizeFsKey(d.filePath)),
   );
   const dryRunRelocated = new Set<string>();
-  const maybeFlushChecksums = createChecksumFlusher(options, checksums);
+  const maybeFlushChecksums = createChecksumFlusher(
+    options,
+    checksums,
+    ctx?.stateStore,
+  );
   const maxDownloads = options?.limit;
   const maxTotalBytes = parseSize(options?.maxBytes);
   const minFreeSpaceBytes = parseSize(options?.minFreeSpace);
@@ -1256,7 +1256,7 @@ export function downloadItems(
           progress,
           totals,
           options?.downloadFolder,
-          workerPool,
+          effectivePool,
         );
         if (checksums[cacheKey] && checksums[cacheKey] !== prevEntryRef) {
           addChecksumToHashIndex(hashIndex, cacheKey, checksums[cacheKey]);
@@ -1453,6 +1453,7 @@ export function downloadItems(
               addChecksumToHashIndex(hashIndex, cacheKey, checksums[cacheKey]);
               await maybeFlushChecksums();
             },
+            ctx,
           });
         } else {
           releaseHashReservation();
@@ -1516,13 +1517,22 @@ export function verifyItems(
   options?: Options,
   repair = false,
   workerPool?: CryptoWorkerPool,
+  ctx?: RunContext,
 ): void {
-  configureBandwidthLimiter(options);
+  const effectivePool = workerPool ?? ctx?.workerPool;
+  const partSet = ctx?.activePartFiles ?? activePartFiles;
+  if (!ctx) {
+    configureBandwidthLimiter(options);
+  }
   const verifyProgress = progress.create(filteredBundles.length, 0, {
     file: repair ? "Repair Queue" : "Verify Queue",
   });
 
-  const maybeFlushChecksums = createChecksumFlusher(options, checksums);
+  const maybeFlushChecksums = createChecksumFlusher(
+    options,
+    checksums,
+    ctx?.stateStore,
+  );
   const maxDownloads = options?.limit;
   const maxTotalBytes = parseSize(options?.maxBytes);
   const minFreeSpaceBytes = parseSize(options?.minFreeSpace);
@@ -1590,7 +1600,7 @@ export function verifyItems(
       `Queueing repair download for ${download.fileName} (${reason})`,
     );
     const stalePartPath = `${resolve(download.filePath)}.part`;
-    if (!activePartFiles.has(stalePartPath)) {
+    if (!partSet.has(stalePartPath)) {
       await Deno.remove(stalePartPath).catch(() => {});
       await Deno.remove(`${stalePartPath}.meta`).catch(() => {});
     }
@@ -1605,6 +1615,7 @@ export function verifyItems(
       signal,
       options,
       actionLabel: "repair",
+      ctx,
       onAttemptStart: () => {
         if (repairSlotId !== undefined) {
           repairTracker?.onAttemptStart(repairSlotId);
@@ -1687,8 +1698,12 @@ export function verifyItems(
 
         const expectedHashPresent = hasExpectedHash(download);
         const reqHashOpts = getRequiredHashOptions(download);
-        const initialDiskHash = workerPool
-          ? await workerPool.hashFile(download.filePath, stat.size, reqHashOpts)
+        const initialDiskHash = effectivePool
+          ? await effectivePool.hashFile(
+            download.filePath,
+            stat.size,
+            reqHashOpts,
+          )
           : await checksum(
             download.filePath,
             progress,
@@ -1704,7 +1719,7 @@ export function verifyItems(
             initialDiskHash,
             progress,
             totals,
-            workerPool,
+            effectivePool,
           )
           : { verified: true, hash: initialDiskHash };
         const diskHash = lazyVerify.hash;
@@ -1830,7 +1845,7 @@ export function verifyItems(
           const structure = await validateFileStructure(
             download.filePath,
             Boolean(options?.deep),
-            workerPool,
+            effectivePool,
           );
           if (!structure.valid) {
             const reason = structure.reason ?? "Corrupt file structure";

@@ -19,13 +19,13 @@ Vault (Trove) items from your Humble Bundle account.
   - **Videos (`videos`)**: Prioritizes preferred video resolutions (`best`,
     `1080p`, `4k`, etc.) across video courses and stand-up comedy specials while
     preserving subtitle/supplement archives and multi-part downloads.
-- **Incremental & Migration-Safe Caching**: Caches bundle metadata
-  (`bundles.json`) with smart delta sync (`--update` refreshes updated bundles
-  and `--update -k <key>` targets specific bundles), crash-safe NDJSON
-  checkpointing, optional SQLite WAL + FTS5 catalog mirror (`--sqlite` →
-  `library.db`), preserved unmigrated legacy bundles (`bundles.legacy.json`) and
-  retired Vault items (`troves.archive.json`), and cached file hashes
-  (`checksums.json`).
+- **SQLite-First Primary State Store (`library.db`)**: Stores bundles (with
+  automatic one-time migration from legacy `bundles.json`,
+  `bundles.legacy.json`, `checksums.json`, `troves.json`, and `failed.json`),
+  row-level dirty checksums, Vault/Trove history, failed-download cooldowns, and
+  an external-content FTS5 search index in `<downloadFolder>/library.db` (SQLite
+  WAL mode) — eliminating multi-megabyte JSON rewrites on USB drives while
+  preserving all unmigrated legacy Humble orders (`is_legacy = 1`).
 - **Validated Resume, Integrity & Signed URL Refresh**: Mints fresh signed CDN
   URLs via Humble's Next.js Server Actions, validates resumable `.part`
   downloads with `If-Range` (`ETag`/`Last-Modified`) sidecars, and verifies
@@ -95,7 +95,7 @@ deno run -A index.ts [command] [options]
 | `trove`                          | Download Humble Vault (Trove) catalog items                                                                                             |
 | `verify`                         | Re-hash all matching local files from disk to verify integrity against Humble Bundle hashes                                             |
 | `repair`                         | Verify all matching local files from disk and automatically re-download missing or corrupted files                                      |
-| `stats` / `list`                 | Display library breakdown, format statistics, top publishers, and local download status                                                 |
+| `stats` (`list`)                 | Display library breakdown, format statistics, top publishers, and local download status                                                 |
 | `bundles`                        | List all purchased bundles with purchase date, key/UUID, matched items, completion status, and size                                     |
 | `details [key]`                  | Inspect a bundle's numbered items, formats, sizes, download status, and unredeemed keys                                                 |
 | `search <query>`                 | Search across all purchased bundles, downloadable items, and unredeemed game keys                                                       |
@@ -152,12 +152,11 @@ deno run -A index.ts [command] [options]
 | `--comic-info`                               | —     | Generate Komga / Kavita / Mylar `ComicInfo.xml` (`<stem>.xml`) sidecars alongside `.cbz`/`.cbr` comic downloads                                                                                                       | `false`                                                |
 | `--embed-comic-info`                         | —     | Embed `ComicInfo.xml` directly inside `.cbz` archives in pure Deno (no recompression) in addition to writing `<stem>.xml`                                                                                             | `false`                                                |
 | `--series-json`                              | —     | Generate Komga / Kavita folder-level `series.json` metadata sidecars inside bundle/series folders                                                                                                                     | `false`                                                |
-| `--sqlite`                                   | —     | Mirror catalog and checksums into `<downloadFolder>/library.db` (SQLite WAL + FTS5) and accelerate `search` via FTS5                                                                                                  | `false`                                                |
 | `--fix`                                      | —     | Auto-repair stale dead-PID lockfiles, orphaned `.part`/`.part.meta`/`.tmp` files, and back up corrupt JSON during `doctor`                                                                                            | `false`                                                |
 | `--port <port>`                              | —     | TCP port for the built-in `serve` OPDS 1.2 + local library HTTP server                                                                                                                                                | `8080`                                                 |
 | `--host <addr>`                              | —     | Bind address for the built-in `serve` HTTP server (use `0.0.0.0` for LAN access)                                                                                                                                      | `127.0.0.1`                                            |
 | `--serve-auth <cred>`                        | —     | Require HTTP Basic (`user:pass`) or Bearer (`token`) authentication on the `serve` HTTP/OPDS server                                                                                                                   | —                                                      |
-| `--ui`                                       | —     | Enable the interactive Web Control Plane (`/api/status`, `/api/events` SSE, live cookie upload) on `serve`                                                                                                            | `false`                                                |
+| `--ui`                                       | —     | Enable the interactive Web Control Plane (`/api/status`, `/api/events` SSE, live cookie upload, and one-click `Verify`/`Repair`/`Sync`/`Sidecars` job triggers) on `serve`                                            | `false`                                                |
 | `--covers`                                   | —     | Download cover art images (`.jpg`/`.png`) alongside items (or extract embedded covers from EPUB/CBZ when `icon` is omitted)                                                                                           | `false`                                                |
 | `--diff`                                     | —     | Print a summary of new/migrated bundles, new/changed files, and files to remove/trash before syncing                                                                                                                  | `false`                                                |
 | `--backup-replaced`                          | —     | Move deleted files into `<downloadFolder>/.trash/` instead of permanently deleting them during cleanup                                                                                                                | `false`                                                |
@@ -197,9 +196,8 @@ deno run -A index.ts [command] [options]
 | `--config <path>`                            | `-c`  | Path to a JSON config file (overrides `.humblerc.json` / `HUMBLE_CONFIG`)                                                                                                                                             | —                                                      |
 | `--profile <name>`                           | —     | Named configuration profile from `"profiles"` in `.humblerc.json` (e.g. `--profile comics`)                                                                                                                           | —                                                      |
 | `--check-auth`                               | —     | Verify Humble Bundle session/cookie validity (with cookie expiry info) and exit (`0`=valid, `2`=auth invalid/expired)                                                                                                 | `false`                                                |
-| `--update`                                   | `-u`  | Incrementally fetch new orders/bundles and append to `bundles.json` cache                                                                                                                                             | `false`                                                |
-| `--force-update`                             | —     | Force full refresh of all bundle metadata from API (wipes `bundles.json` cache)                                                                                                                                       | `false`                                                |
-| `--yes`                                      | `-y`  | Auto-confirm option-difference prompts (also auto-enabled on non-TTY stdin)                                                                                                                                           | `false`                                                |
+| `--update`                                   | `-u`  | Incrementally fetch new orders/bundles and update `library.db`                                                                                                                                                        | `false`                                                |
+| `--force-update`                             | —     | Force full refresh of all bundle metadata from API                                                                                                                                                                    | `false`                                                |
 | `--show-config`                              | —     | Print resolved effective configuration (with secrets redacted) and exit                                                                                                                                               | `false`                                                |
 | `--version`                                  | `-V`  | Print application version and exit                                                                                                                                                                                    | `false`                                                |
 | `--dry-run`                                  | `-n`  | Preview downloads and cleanups without modifying files on disk                                                                                                                                                        | `false`                                                |
@@ -219,7 +217,7 @@ in your working directory or `HUMBLE_*` environment variables
 `HUMBLE_VIDEO_QUALITY`, `HUMBLE_OPF`, `HUMBLE_COVERS`, `HUMBLE_VERBOSE`, etc.).
 Priority order is:
 
-`CLI flags > HUMBLE_* environment variables > .humblerc.json > saved options.json > defaults`
+`CLI flags > HUMBLE_* environment variables > .humblerc.json > defaults`
 
 ### Per-Bundle Rules (`.humblerc.json`)
 
@@ -282,25 +280,24 @@ Authentication is required to access your Humble Bundle library:
 
 ---
 
-## Caching Architecture
+## Storage Architecture (v5 SQLite-First)
 
-The downloader stores cache and configuration files inside your
-`--download-folder`:
+The downloader stores its primary state inside `<downloadFolder>/library.db`
+(SQLite WAL mode + external-content FTS5):
 
-- `options.json`: Saves CLI settings so subsequent runs retain your preferences.
-- `bundles.json`: Cached bundle purchase metadata from Humble Bundle (`RSC: 1`
-  Flight streams + `filterUserLibrary`), updated incrementally during syncs. Use
-  `--update` (`-u`) to force a fresh fetch.
-- `bundles.legacy.json`: Automatic archive of pre-migration legacy
-  `bundles.json` metadata so historical purchase dates, cover icons, and any
-  not-yet-migrated bundles are preserved.
-- `troves.json` / `troves.archive.json`: Active Humble Vault catalog metadata
-  and automatic archive of retired Vault items.
-- `checksums.json`: Precomputed SHA-1 and MD5 hashes of local files for
-  instantaneous verification.
-- `library.db`: Optional SQLite WAL + FTS5 catalog & checksum mirror (created
-  when `--sqlite` is passed).
-- `filteredBundles.json`: List of resolved items prepared for downloading.
+- **`bundles` & `items` + `items_fts`**: Cached Humble Bundle metadata (`RSC: 1`
+  Flight streams + `filterUserLibrary`), updated incrementally per bundle in WAL
+  mode, preserving unmigrated legacy orders (`is_legacy = 1`).
+- **`checksums`**: Row-level SHA-1/MD5/size/mtime/embedded-CBZ state flushed in
+  tiny WAL transactions (zero multi-MB JSON rewrites).
+- **`troves`**: Active and retired (`retired = 1`) Humble Vault catalog items.
+- **`failed_downloads`**: Failure history with permanent vs transient cooldown
+  tracking for `--retry-failed` and `--watch-retry-failed`.
+- **Automatic v4 → v5 Migration**: Existing v4 JSON caches (`bundles.json`,
+  `bundles.legacy.json`, `checksums.json`, `troves.json`, `troves.archive.json`,
+  `failed.json`) are imported automatically on first run without data loss.
+- **`.humble-dl.mount-id`**: Volume mount sentinel written on successful syncs
+  to guard against unmounted USB/NAS drives under `--require-existing-cache`.
 
 ---
 

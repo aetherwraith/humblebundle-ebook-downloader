@@ -9,8 +9,8 @@ import {
   pruneMissingChecksums,
   tryHardlinkExistingFile,
   tryRelocateExistingFile,
-  validateFileStructure,
 } from "../../utils/checksums.ts";
+import { validateFileStructure } from "../../utils/fileValidator.ts";
 import { DownloadInfo, Options, Queues, Totals } from "../../types/general.ts";
 import { Checksums } from "../../types/bundle.ts";
 import { verifyItems } from "../../utils/download.ts";

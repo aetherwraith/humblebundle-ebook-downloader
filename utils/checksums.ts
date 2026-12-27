@@ -3,7 +3,6 @@ import { dirname, relative, resolve } from "@std/path";
 import { getExtractedDirPath, isExtractableArchive } from "./archives.ts";
 import {
   ensureDirCached,
-  getRawChecksumCache,
   IS_CASE_INSENSITIVE_FS,
   normalizeFsKey,
   renameWithWindowsRetry,
@@ -15,10 +14,8 @@ import {
   ONE_SHOT_HASH_MAX_BYTES,
 } from "./hasher.ts";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
-import { validateFileStructure } from "./fileValidator.ts";
+import { unwrapChecksumsMap } from "./sqliteCatalog.ts";
 import type { CryptoWorkerPool } from "./workerPool.ts";
-
-export { validateFileStructure };
 
 import { DownloadInfo, Totals } from "../types/general.ts";
 import { Checksums } from "../types/bundle.ts";
@@ -170,9 +167,9 @@ export function getChecksumCacheKey(
 export function getChecksumEntry(
   checksums: Record<string, Checksums>,
   cacheKey: string,
-  fileName: string,
+  _fileName?: string,
 ): Checksums | undefined {
-  return checksums[cacheKey] ?? checksums[fileName];
+  return checksums[cacheKey];
 }
 
 /**
@@ -290,7 +287,7 @@ export async function checkSignatureMatch(
     download.fileName,
     downloadFolder,
   );
-  const rawCache = getRawChecksumCache(checksums);
+  const rawCache = unwrapChecksumsMap(checksums);
   const previousEntry = rawCache[cacheKey] ?? rawCache[download.fileName];
   const fileMtime = stat.mtime?.getTime();
   const expectedApiFingerprint = getExpectedApiHashFingerprint(download);
@@ -526,13 +523,10 @@ async function getOrComputeChecksum(
     (!needSha1 || Boolean(cached.sha1)) &&
     (!needMd5 || Boolean(cached.md5))
   ) {
-    const rawCache = getRawChecksumCache(checksums);
     const needsMetaBackfill = cached.verifiedSize === undefined ||
       (cached.verifiedMtime === undefined && fileMtime !== undefined);
-    const needsMigration = cacheKey !== download.fileName &&
-      !rawCache[cacheKey];
 
-    if (needsMetaBackfill || needsMigration) {
+    if (needsMetaBackfill) {
       const cloned: Checksums = {
         ...cached,
         verifiedSize: cached.verifiedSize ?? fileSize,
@@ -611,7 +605,7 @@ export function buildChecksumHashIndex(
   checksums: Record<string, Checksums>,
 ): Map<string, Set<string>> {
   const index = new Map<string, Set<string>>();
-  for (const [key, entry] of Object.entries(getRawChecksumCache(checksums))) {
+  for (const [key, entry] of Object.entries(unwrapChecksumsMap(checksums))) {
     addChecksumToHashIndex(index, key, entry);
   }
   return index;
@@ -650,7 +644,7 @@ function findCandidateCacheKeys(
     }
   } else {
     for (
-      const [key, cachedHash] of Object.entries(getRawChecksumCache(checksums))
+      const [key, cachedHash] of Object.entries(unwrapChecksumsMap(checksums))
     ) {
       if (isHashVerified(download, cachedHash)) {
         candidateKeys.add(key);
@@ -1071,7 +1065,7 @@ export async function pruneMissingChecksums(
   seenCacheKeys?: ReadonlySet<string>,
 ): Promise<number> {
   const resolvedFolder = resolveDownloadFolderFast(downloadFolder);
-  const keys = Object.keys(getRawChecksumCache(checksums));
+  const keys = Object.keys(unwrapChecksumsMap(checksums));
   let pruned = 0;
 
   const BATCH_SIZE = 32;
