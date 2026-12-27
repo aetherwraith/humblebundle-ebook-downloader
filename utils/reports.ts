@@ -1012,16 +1012,19 @@ export async function computeAndPrintDiff(
       item.fileName,
       options.downloadFolder,
     );
-    const cached = checksums[cacheKey] ?? checksums[item.fileName];
+    const cached = checksums[cacheKey];
     if (cached && hasExpectedHash(item)) {
       const expectedFp = getExpectedApiHashFingerprint(item);
+      const isEmbeddedCbz = cached.embeddedComicInfo === true &&
+        (!cached.originalApiHash || cached.originalApiHash === expectedFp);
       const skipRecordedMismatch = Boolean(
         cached.hashErrors &&
           cached.hashErrors > 0 &&
           cached.acceptedApiMismatch !== false &&
           (!cached.failedApiHash || cached.failedApiHash === expectedFp),
       );
-      const hashChanged = !skipRecordedMismatch &&
+      const hashChanged = !isEmbeddedCbz &&
+        !skipRecordedMismatch &&
         !isHashVerified(item, cached);
       if (hashChanged) {
         pendingBytes += item.file_size ?? 0;

@@ -323,7 +323,10 @@ export async function runDoctorDiagnostics(
           if (inTrash) {
             trashPaths.push(full);
           } else if (
-            entry.name.endsWith(".part") || entry.name.endsWith(".part.meta")
+            entry.name.endsWith(".part") ||
+            entry.name.endsWith(".part.meta") ||
+            entry.name.endsWith(".zip.tmp") ||
+            entry.name.endsWith(".tail.bak")
           ) {
             partPaths.push(full);
           }

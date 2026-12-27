@@ -309,9 +309,11 @@ async function writeAndHashSinglePass(
 }
 
 /**
- * Re-applies `--preserve-mtime` and records the post-embed hash/size/mtime after
- * `--embed-comic-info` modifies a `.cbz` archive in place so subsequent sync/verify runs
- * never treat the embedded `.cbz` as corrupted or re-download it.
+ * Re-applies `--preserve-mtime` and records the post-embed size/mtime/marker after
+ * `--embed-comic-info` appends `ComicInfo.xml` to a `.cbz` archive in place.
+ * Avoids re-reading gigabytes of unchanged image bytes over USB on the hot path;
+ * subsequent syncs trust `(embeddedComicInfo, originalApiHash, verifiedSize, verifiedMtime)`
+ * and `verify` validates full ZIP CRC-32 integrity & populates the post-embed SHA-1.
  */
 export async function recordEmbeddedCbzChecksum(
   download: DownloadInfo,
@@ -324,13 +326,10 @@ export async function recordEmbeddedCbzChecksum(
     await Deno.utime(filePath, download.date, download.date).catch(() => {});
   }
   const st = await Deno.stat(filePath);
-  const postHash = await hashFileDirect(filePath, st.size, {
-    sha1: true,
-    md5: false,
-  });
   checksums[cacheKey] = {
     ...checksums[cacheKey],
-    sha1: postHash.sha1,
+    sha1: undefined,
+    md5: undefined,
     verifiedSize: st.size,
     ...(st.mtime ? { verifiedMtime: st.mtime.getTime() } : {}),
     embeddedComicInfo: true,
@@ -1737,14 +1736,16 @@ export function verifyItems(
         const nextMtime = stat.mtime?.getTime();
 
         const expectedFp = getExpectedApiHashFingerprint(download);
-        const isEmbeddedCbzMatch = existing?.embeddedComicInfo === true &&
+        const isEmbeddedCbzBase = existing?.embeddedComicInfo === true &&
           (!existing.originalApiHash ||
             existing.originalApiHash === expectedFp) &&
-          existing.verifiedSize === stat.size &&
+          existing.verifiedSize === stat.size;
+        const isEmbeddedCbzHashMatch = isEmbeddedCbzBase &&
           Boolean(existing.sha1 && existing.sha1 === diskHash.sha1);
+        const isEmbeddedCbzPendingHash = isEmbeddedCbzBase && !existing.sha1;
 
         const hashMismatch = expectedHashPresent && !lazyVerify.verified &&
-          !isEmbeddedCbzMatch;
+          !isEmbeddedCbzHashMatch && !isEmbeddedCbzPendingHash;
         const isKnownStaleApiHash = hashMismatch &&
           !options?.strictChecksums &&
           existing?.acceptedApiMismatch === true &&
@@ -1754,7 +1755,35 @@ export function verifyItems(
           ((existing.sha1 && existing.sha1 === diskHash.sha1) ||
             (existing.md5 && existing.md5 === diskHash.md5));
 
-        if (isEmbeddedCbzMatch) {
+        if (isEmbeddedCbzPendingHash) {
+          // Validate full ZIP CRC-32 integrity on first verify after zero-read embed,
+          // then cache the computed post-embed SHA-1 for future verifies.
+          const structure = await validateFileStructure(
+            download.filePath,
+            true,
+            effectivePool,
+          );
+          if (!structure.valid) {
+            const reason = structure.reason ?? "Corrupt embedded CBZ archive";
+            progressDebug(
+              progress,
+              `Embedded CBZ structural check failed for ${download.fileName}: ${reason}`,
+            );
+            await failOrRepair(reason, reason, "corrupt");
+            return;
+          }
+          checksums[cacheKey] = {
+            ...existing,
+            sha1: diskHash.sha1,
+            verifiedSize: stat.size,
+            ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
+          };
+          await maybeFlushChecksums();
+          progressDebug(
+            progress,
+            `Verified and cached post-embed SHA-1 for ComicInfo CBZ: ${download.fileName}`,
+          );
+        } else if (isEmbeddedCbzHashMatch) {
           progressDebug(
             progress,
             `Verified locally-embedded ComicInfo CBZ: ${download.fileName}`,
