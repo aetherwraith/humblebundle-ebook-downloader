@@ -14,7 +14,11 @@ export type WorkerRequest =
     id: number;
     kind: "verifyZip";
     zipPath: string;
-    limits?: { maxTotalBytes?: number; maxEntryBytes?: number };
+    limits?: {
+      maxTotalBytes?: number;
+      maxEntryBytes?: number;
+      requiredEntry?: string;
+    };
   };
 
 export type WorkerResponse =

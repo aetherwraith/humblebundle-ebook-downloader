@@ -8,7 +8,7 @@ import { MultiBarWrapper } from "./progressWrapper.ts";
 import {
   extractZipArchive,
   isSafeArchiveEntryPath,
-  listZipEntries,
+  withZipArchive,
 } from "./zipReader.ts";
 
 const EXTRACTABLE_ARCHIVE_RE =
@@ -123,18 +123,26 @@ async function runExternalZipExtract(
   progress?: MultiBarWrapper,
   signal?: AbortSignal,
 ): Promise<boolean> {
-  // Pre-validate entry paths when Central Directory is readable so external unzip/tar
-  // can never be tricked into zip-slip extraction on unsupported compression methods
-  const listed = await listZipEntries(archivePath);
-  if (listed) {
-    for (const name of listed) {
-      if (!isSafeArchiveEntryPath(name, stagingDir)) {
+  // Pre-validate every entry path & symlink bit; fail closed if Central Directory is unreadable
+  const validation = await withZipArchive(archivePath, (archive) => {
+    for (const entry of archive.entries) {
+      if (entry.isSymlink) {
         progress?.debug?.(
-          `Blocked unsafe ZIP entry path "${name}" before external extract: ${archivePath}`,
+          `Blocked symlink ZIP entry "${entry.fileName}" before external extract: ${archivePath}`,
         );
-        return false;
+        return Promise.resolve(false);
+      }
+      if (!isSafeArchiveEntryPath(entry.fileName, stagingDir)) {
+        progress?.debug?.(
+          `Blocked unsafe ZIP entry path "${entry.fileName}" before external extract: ${archivePath}`,
+        );
+        return Promise.resolve(false);
       }
     }
+    return Promise.resolve(true);
+  });
+  if (validation !== true) {
+    return false;
   }
 
   // On Windows, `unzip` is usually unavailable while built-in `tar.exe` natively supports `.zip`
@@ -215,7 +223,9 @@ async function runArchiveExtraction(
     await Deno.mkdir(stagingDir, { recursive: true });
 
     if (lower.endsWith(".zip")) {
-      const pureResult = await extractZipArchive(archivePath, stagingDir);
+      const pureResult = await extractZipArchive(archivePath, stagingDir, {
+        signal,
+      });
       if (pureResult === "extracted") {
         extracted = true;
       } else if (pureResult === "unsafe") {
@@ -310,8 +320,8 @@ export async function extractArchiveDetailed(
   const destDir = getExtractedDirPath(filePath);
   const lockKey = IS_CASE_INSENSITIVE_FS ? destDir.toLowerCase() : destDir;
 
-  const existing = inFlightExtractions.get(lockKey);
-  if (existing) {
+  while (inFlightExtractions.has(lockKey)) {
+    const existing = inFlightExtractions.get(lockKey)!;
     const prevResult = await existing;
     if (!overwrite || prevResult === "extracted") {
       return prevResult;

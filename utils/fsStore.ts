@@ -322,6 +322,19 @@ async function flushJsonSnapshot(
 }
 
 /**
+ * Writes the entire byte slice to an open `Deno.FsFile`, looping until all bytes are written.
+ */
+export async function writeAll(
+  file: Deno.FsFile,
+  data: Uint8Array,
+): Promise<void> {
+  let offset = 0;
+  while (offset < data.byteLength) {
+    offset += await file.write(data.subarray(offset));
+  }
+}
+
+/**
  * Serializes and writes an object as JSON atomically via temp file + rename,
  * coalescing concurrent bursts per file path so at most 1 write is in-flight + 1 queued.
  */
@@ -339,7 +352,14 @@ export function writeJsonFile(
       inFlight: Promise.resolve(),
     };
     const drain = async (firstFile: string, firstContents: unknown) => {
-      await flushJsonSnapshot(filePath, firstFile, firstContents);
+      let firstErr: unknown;
+      let hasFirstErr = false;
+      try {
+        await flushJsonSnapshot(filePath, firstFile, firstContents);
+      } catch (err) {
+        firstErr = err;
+        hasFirstErr = true;
+      }
       while (entry.pending) {
         const next = entry.pending;
         entry.pending = undefined;
@@ -349,6 +369,9 @@ export function writeJsonFile(
         } catch (err) {
           next.reject(err);
         }
+      }
+      if (hasFirstErr) {
+        throw firstErr;
       }
     };
 
@@ -609,10 +632,7 @@ export async function acquireDownloadLock(
       const heldFile = lockFile!;
       await heldFile.truncate(0);
       await heldFile.seek(0, Deno.SeekMode.Start);
-      let written = 0;
-      while (written < encoded.byteLength) {
-        written += await heldFile.write(encoded.subarray(written));
-      }
+      await writeAll(heldFile, encoded);
 
       inProcessLocks.add(lockMapKey);
       let released = false;
@@ -622,25 +642,42 @@ export async function acquireDownloadLock(
           if (released) return;
           released = true;
           inProcessLocks.delete(lockMapKey);
-          try {
-            const current = JSON.parse(
-              Deno.readTextFileSync(lockPath),
-            ) as Partial<LockFilePayload>;
-            if (current.token === token) {
-              Deno.removeSync(lockPath);
+          const removeIfOwned = () => {
+            try {
+              const current = JSON.parse(
+                Deno.readTextFileSync(lockPath),
+              ) as Partial<LockFilePayload>;
+              if (current.token === token) {
+                Deno.removeSync(lockPath);
+              }
+            } catch {
+              // ignore
             }
-          } catch {
-            // ignore
-          }
-          try {
-            heldFile.unlockSync();
-          } catch {
-            // ignore
-          }
-          try {
-            heldFile.close();
-          } catch {
-            // ignore
+          };
+          if (Deno.build.os === "windows") {
+            try {
+              heldFile.unlockSync();
+            } catch {
+              // ignore
+            }
+            try {
+              heldFile.close();
+            } catch {
+              // ignore
+            }
+            removeIfOwned();
+          } else {
+            removeIfOwned();
+            try {
+              heldFile.unlockSync();
+            } catch {
+              // ignore
+            }
+            try {
+              heldFile.close();
+            } catch {
+              // ignore
+            }
           }
         },
       };

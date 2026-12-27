@@ -13,11 +13,70 @@ const INTERNAL_SQLITE_FILES = new Set([
 ]);
 
 const WALK_DIR_CONCURRENCY = 8;
+const PATH_SEP = Deno.build.os === "windows" ? "\\" : "/";
+const textDecoder = new TextDecoder();
+
+/**
+ * Joins an already-resolved directory path and child entry name without `resolve()` overhead.
+ */
+function joinResolved(dir: string, name: string): string {
+  return dir.endsWith(PATH_SEP) || dir.endsWith("/")
+    ? `${dir}${name}`
+    : `${dir}${PATH_SEP}${name}`;
+}
+
+/**
+ * Shared recursive file collector (skips symlinks) for trash, doctor, and maintenance commands.
+ */
+export async function collectFilesRecursive(
+  rootDir: string,
+  options?: {
+    skipDir?: (fullPath: string, name: string) => boolean;
+    includeFile?: (fullPath: string, name: string) => boolean;
+  },
+): Promise<string[]> {
+  const out: string[] = [];
+  const pending: string[] = [resolve(rootDir)];
+  while (pending.length > 0) {
+    const batch = pending.splice(0, WALK_DIR_CONCURRENCY);
+    const results = await Promise.all(
+      batch.map(async (dir) => {
+        const files: string[] = [];
+        const subDirs: string[] = [];
+        try {
+          for await (const entry of Deno.readDir(dir)) {
+            if (entry.isSymlink) continue;
+            const full = joinResolved(dir, entry.name);
+            if (entry.isDirectory) {
+              if (!options?.skipDir?.(full, entry.name)) {
+                subDirs.push(full);
+              }
+            } else if (entry.isFile) {
+              if (
+                !options?.includeFile || options.includeFile(full, entry.name)
+              ) {
+                files.push(full);
+              }
+            }
+          }
+        } catch {
+          // Directory missing or unreadable
+        }
+        return { files, subDirs };
+      }),
+    );
+    for (const r of results) {
+      for (const d of r.subDirs) pending.push(d);
+      for (const f of r.files) out.push(f);
+    }
+  }
+  return out;
+}
 
 /**
  * Async generator yielding all existing non-JSON, non-log, non-internal files in `downloadFolder`.
- * Scans up to 8 subdirectories concurrently (significantly faster on USB/NAS/SMB trees)
- * and uses OS-aware case-sensitivity matching (`normalizeFsKey`) for `skipDirPaths`.
+ * Uses a rolling concurrent worker queue (up to 8 active `Deno.readDir` calls without wave barriers)
+ * and OS-aware case-sensitivity matching (`normalizeFsKey`) for `skipDirPaths`.
  */
 export async function* walkExistingFiles(
   options: Options,
@@ -37,7 +96,7 @@ export async function* walkExistingFiles(
     try {
       for await (const entry of Deno.readDir(dir)) {
         if (entry.isSymlink) continue;
-        const fullPath = resolve(dir, entry.name);
+        const fullPath = joinResolved(dir, entry.name);
         if (entry.isDirectory) {
           if (entry.name.toLowerCase() === ".trash") continue;
           if (skipDirPaths && skipDirPaths.has(normalizeFsKey(fullPath))) {
@@ -71,12 +130,40 @@ export async function* walkExistingFiles(
   };
 
   const pendingDirs: string[] = [rootDir];
-  while (pendingDirs.length > 0) {
-    const batch = pendingDirs.splice(0, WALK_DIR_CONCURRENCY);
-    const results = await Promise.all(batch.map(scanOneDir));
-    for (const { files, subDirs } of results) {
-      for (const d of subDirs) pendingDirs.push(d);
-      for (const f of files) yield f;
+  const completed: Array<{ files: WalkEntry[]; subDirs: string[] }> = [];
+  let inFlightCount = 0;
+  let notifyReady: (() => void) | undefined;
+
+  const scheduleMore = () => {
+    while (inFlightCount < WALK_DIR_CONCURRENCY && pendingDirs.length > 0) {
+      const dir = pendingDirs.pop()!;
+      inFlightCount++;
+      scanOneDir(dir).then((res) => {
+        inFlightCount--;
+        completed.push(res);
+        if (notifyReady) {
+          const fn = notifyReady;
+          notifyReady = undefined;
+          fn();
+        }
+      });
+    }
+  };
+
+  scheduleMore();
+  while (
+    completed.length > 0 || inFlightCount > 0 || pendingDirs.length > 0
+  ) {
+    if (completed.length === 0) {
+      await new Promise<void>((res) => {
+        notifyReady = res;
+      });
+    }
+    while (completed.length > 0) {
+      const result = completed.shift()!;
+      for (const d of result.subDirs) pendingDirs.push(d);
+      scheduleMore();
+      for (const f of result.files) yield f;
     }
   }
 }
@@ -168,7 +255,7 @@ export async function getAvailableDiskSpaceBytes(
         stderr: "null",
       }).output();
       if (!success) return undefined;
-      const num = Number(new TextDecoder().decode(stdout).trim());
+      const num = Number(textDecoder.decode(stdout).trim());
       return Number.isFinite(num) && num >= 0 ? num : undefined;
     }
 
@@ -179,7 +266,7 @@ export async function getAvailableDiskSpaceBytes(
       stderr: "null",
     }).output();
     if (!success) return undefined;
-    const lines = new TextDecoder().decode(stdout).trim().split(/\r?\n/);
+    const lines = textDecoder.decode(stdout).trim().split(/\r?\n/);
     if (lines.length < 2) return undefined;
     const dataLine = lines[lines.length - 1].trim();
     const cols = dataLine.split(/\s+/);

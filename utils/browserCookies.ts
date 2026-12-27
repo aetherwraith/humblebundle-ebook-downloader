@@ -337,13 +337,14 @@ export async function lookupChromiumKeyringPassword(
         stdin: "null",
         stdout: "piped",
         stderr: "null",
+        signal: AbortSignal.timeout(10_000),
       }).output();
       if (success) {
         const pw = new TextDecoder().decode(stdout).trim();
         if (pw) return pw;
       }
     } catch {
-      // security CLI unavailable or denied
+      // security CLI unavailable, denied, or timed out
     }
     return undefined;
   }
@@ -359,20 +360,33 @@ export async function lookupChromiumKeyringPassword(
     };
     const apps = appMap[browser] ?? [browser];
     for (const app of apps) {
-      try {
-        const { success, stdout } = await new Deno.Command("secret-tool", {
-          args: ["lookup", "application", app],
-          stdin: "null",
-          stdout: "piped",
-          stderr: "null",
-        }).output();
-        if (success) {
-          const pw = new TextDecoder().decode(stdout).trim();
-          if (pw) return pw;
+      const argSets = [
+        [
+          "lookup",
+          "xdg:schema",
+          "chrome_libsecret_os_crypt_password_v2",
+          "application",
+          app,
+        ],
+        ["lookup", "application", app],
+      ];
+      for (const args of argSets) {
+        try {
+          const { success, stdout } = await new Deno.Command("secret-tool", {
+            args,
+            stdin: "null",
+            stdout: "piped",
+            stderr: "null",
+            signal: AbortSignal.timeout(10_000),
+          }).output();
+          if (success) {
+            const pw = new TextDecoder().decode(stdout).trim();
+            if (pw) return pw;
+          }
+        } catch {
+          // secret-tool unavailable or timed out
+          return undefined;
         }
-      } catch {
-        // secret-tool unavailable
-        break;
       }
     }
   }
@@ -589,7 +603,7 @@ export async function readChromiumCookiesFromDb(
     }
 
     const result = buildCookieResult(rows, dbPath, nowSec);
-    if (result.cookieCount === 0 && encryptedFailures > 0) {
+    if (!result.hasActiveAuthCookie && encryptedFailures > 0) {
       throw new AuthError(
         `Found ${encryptedFailures} encrypted Humble Bundle cookie(s) in "${dbPath}", but this browser profile uses OS keyring/Keychain/DPAPI encryption that could not be decrypted automatically. Use "--cookies-from-browser firefox" or export a Netscape cookies.txt file instead.`,
       );

@@ -137,6 +137,7 @@ export const COMMANDS = {
   restoreTrash: "restoretrash",
   search: "search",
   serve: "serve",
+  sidecars: "sidecars",
   stats: "stats",
   trove: "trove",
   unclaimed: "unclaimed",
@@ -359,10 +360,20 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
   },
   [COMMANDS.serve]: {
     description:
-      "Serve local OPDS 1.2 catalog feed and library files over HTTP (--port, --host)",
+      "Serve local OPDS 1.2 catalog feed, navigation facets, OpenSearch, and optional web control UI (--port, --host, --ui, --serve-auth)",
     readOnly: true,
     skipChecksumSave: true,
     skipChecksumLoad: true,
+    offlineCacheable: true,
+    allowWithoutTokenWithCache: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
+  },
+  [COMMANDS.sidecars]: {
+    description:
+      "Backfill or refresh metadata sidecars (.opf, .nfo, ComicInfo.xml, --embed-comic-info, series.json, covers, playlists) offline across existing local files",
+    readOnly: true,
+    requiresLock: true,
     offlineCacheable: true,
     allowWithoutTokenWithCache: true,
     supportsWatch: false,
@@ -1009,6 +1020,70 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     noSave: true,
     description:
       "Sync and query a local SQLite FTS5 catalog database (<downloadFolder>/library.db)",
+  },
+  hashParallel: {
+    type: "number",
+    noSave: true,
+    description:
+      "Maximum concurrent disk hashing / deep-verify worker threads (decoupled from network --parallel)",
+  },
+  requireExistingCache: {
+    type: "boolean",
+    default: false,
+    noSave: true,
+    description:
+      "USB/NAS mount guard: abort if downloadFolder lacks an existing bundles.json / checksums.json / .humble-dl.mount-id sentinel",
+  },
+  serveAuth: {
+    type: "string",
+    noSave: true,
+    description:
+      "Require HTTP Basic or Bearer auth for `serve` (format: user:pass or bearer token)",
+  },
+  ui: {
+    type: "boolean",
+    default: false,
+    noSave: true,
+    description:
+      "Enable interactive web control UI (SSE live events, cover browser, cookie upload, action triggers) in `serve`",
+  },
+  webhookOnChange: {
+    type: "boolean",
+    default: false,
+    noSave: true,
+    description:
+      "Only send --webhook when files were downloaded, repaired, or failed (quiet idle watch cycles)",
+  },
+  rateLimitSchedule: {
+    type: "string",
+    noSave: true,
+    description:
+      'Time-of-day bandwidth schedule, e.g. "08:00-23:00=2MB,23:00-08:00=0"',
+  },
+  watchRetryFailed: {
+    type: "boolean",
+    default: false,
+    noSave: true,
+    description:
+      "In --watch mode, automatically retry transient failed.json items once their exponential cooldown expires",
+  },
+  notifyKomga: {
+    type: "string",
+    noSave: true,
+    description:
+      "Trigger a Komga library scan on new downloads (format: http://host:port:<libraryId>; auth via --webhook-header)",
+  },
+  notifyKavita: {
+    type: "string",
+    noSave: true,
+    description:
+      "Trigger a Kavita library scan on new downloads (format: http://host:port:<libraryId>; auth via --webhook-header)",
+  },
+  notifyAbs: {
+    type: "string",
+    noSave: true,
+    description:
+      "Trigger an Audiobookshelf library scan on new downloads (format: http://host:port:<libraryId>; auth via --webhook-header)",
   },
 };
 

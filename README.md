@@ -39,13 +39,18 @@ Vault (Trove) items from your Humble Bundle account.
   tags), external or in-CBZ embedded `ComicInfo.xml` (`--embed-comic-info`),
   Komga/Kavita `series.json` (`--series-json`), cover art, `.m3u8` playlists,
   and archive extraction.
-- **Built-in OPDS 1.2 Server, Watch Mode, Browser Cookie Import & Recovery**:
-  Serve your local library over HTTP/OPDS 1.2 (`serve`), run continuously with
-  `--watch <interval>` (with `cookie.txt` hot-reload and webhook auth alerts),
-  pull session cookies from local browsers (including Linux GNOME Keyring `v11`
-  and macOS Keychain), find/hardlink duplicates (`duplicates --dedup-disk`),
-  export `SHA1SUMS`/`MD5SUMS` manifests, self-heal with `doctor --fix`, and roll
-  back trashed files with `restore-trash`.
+- **Built-in OPDS 1.2 Server, Web Control Plane, Watch Mode & Recovery**: Serve
+  your local library over HTTP/OPDS 1.2 (`serve` with navigation feeds,
+  OpenSearch, optional `--serve-auth`, and interactive `--ui` live status/SSE
+  control plane), backfill metadata offline (`sidecars`), protect external USB
+  drives with mount sentinels (`--require-existing-cache`), run continuously
+  with `--watch <interval>` (with `cookie.txt` hot-reload,
+  `--watch-retry-failed`, `--rate-limit-schedule`, `--webhook-on-change`,
+  proactive `<48h` cookie-expiry alerts, and native Komga/Kavita/Audiobookshelf
+  scan triggers), pull session cookies from local browsers (including Linux
+  GNOME Keyring `v11` and macOS Keychain), find/hardlink duplicates
+  (`duplicates --dedup-disk`), export `SHA1SUMS`/`MD5SUMS` manifests, self-heal
+  with `doctor --fix`, and roll back trashed files with `restore-trash`.
 - **Humble Vault (Trove) Support**: Download DRM-free games and items from the
   Humble Choice Vault catalog.
 
@@ -81,34 +86,35 @@ deno run -A index.ts [command] [options]
 
 ### Commands
 
-| Command                          | Description                                                                                             |
-| :------------------------------- | :------------------------------------------------------------------------------------------------------ |
-| `ebooks`                         | Download ebooks and comics with format prioritization (Default)                                         |
-| `audio`                          | Download soundtracks, audiobooks, and comedy albums with audio format prioritization                    |
-| `videos` (or `video`)            | Download videos, courses, and comedy specials with video quality prioritization                         |
-| `all`                            | Download all items matching selected platforms                                                          |
-| `trove`                          | Download Humble Vault (Trove) catalog items                                                             |
-| `verify`                         | Re-hash all matching local files from disk to verify integrity against Humble Bundle hashes             |
-| `repair`                         | Verify all matching local files from disk and automatically re-download missing or corrupted files      |
-| `stats` / `list`                 | Display library breakdown, format statistics, top publishers, and local download status                 |
-| `bundles`                        | List all purchased bundles with purchase date, key/UUID, matched items, completion status, and size     |
-| `details [key]`                  | Inspect a bundle's numbered items, formats, sizes, download status, and unredeemed keys                 |
-| `search <query>`                 | Search across all purchased bundles, downloadable items, and unredeemed game keys                       |
-| `choices [month]`                | List Humble Choice titles for the current month or a specified month slug                               |
-| `unclaimed`                      | List unclaimed Humble Choice picks, unredeemed third-party keys, and external-link-only items           |
-| `export`                         | Export searchable `catalog.json`, `catalog.csv`, offline-ready OPDS 1.2 feed (`--opds`), and checksums  |
-| `serve` (`opds`)                 | Serve local downloaded library over HTTP with a browsable web index, OPDS 1.2 feed, and HTTP Range      |
-| `duplicates`                     | Find identical files across bundles and optionally replace duplicates with hardlinks (`--dedup-disk`)   |
-| `doctor`                         | Run local health checks on config, cookies, caches, lockfile, and free space (supports `--fix`)         |
-| `checksums`                      | Calculate and cache checksums of all existing files in the download folder (`--prune`, `--export-sums`) |
-| `cleanup`                        | Organize files and delete items that are no longer part of your bundles                                 |
-| `cleanupaudio`                   | Clean up audio downloads specifically                                                                   |
-| `cleanupebooks`                  | Clean up ebook downloads specifically                                                                   |
-| `cleanuptrove`                   | Clean up Trove downloads                                                                                |
-| `cleanupvideos`                  | Clean up video downloads specifically                                                                   |
-| `cleanuptrash`                   | Purge `.trash/` backup files older than `--trash-max-age` days                                          |
-| `restoretrash` (`restore-trash`) | Restore files from `<downloadFolder>/.trash/` using `.trash/manifest.json` (supports `-s`, `-n`)        |
-| `completions [shell]`            | Print shell tab-completion script (`bash`, `zsh`, or `fish`)                                            |
+| Command                          | Description                                                                                                                             |
+| :------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------- |
+| `ebooks`                         | Download ebooks and comics with format prioritization (Default)                                                                         |
+| `audio`                          | Download soundtracks, audiobooks, and comedy albums with audio format prioritization                                                    |
+| `videos` (or `video`)            | Download videos, courses, and comedy specials with video quality prioritization                                                         |
+| `all`                            | Download all items matching selected platforms                                                                                          |
+| `trove`                          | Download Humble Vault (Trove) catalog items                                                                                             |
+| `verify`                         | Re-hash all matching local files from disk to verify integrity against Humble Bundle hashes                                             |
+| `repair`                         | Verify all matching local files from disk and automatically re-download missing or corrupted files                                      |
+| `stats` / `list`                 | Display library breakdown, format statistics, top publishers, and local download status                                                 |
+| `bundles`                        | List all purchased bundles with purchase date, key/UUID, matched items, completion status, and size                                     |
+| `details [key]`                  | Inspect a bundle's numbered items, formats, sizes, download status, and unredeemed keys                                                 |
+| `search <query>`                 | Search across all purchased bundles, downloadable items, and unredeemed game keys                                                       |
+| `choices [month]`                | List Humble Choice titles for the current month or a specified month slug                                                               |
+| `unclaimed`                      | List unclaimed Humble Choice picks, unredeemed third-party keys, and external-link-only items                                           |
+| `export`                         | Export searchable `catalog.json`, `catalog.csv`, offline-ready OPDS 1.2 feed (`--opds`), and checksums                                  |
+| `serve` (`opds`)                 | Serve local downloaded library over HTTP with OPDS 1.2 navigation feeds, OpenSearch, Range, `--serve-auth`, and `--ui`                  |
+| `sidecars`                       | Backfill or refresh metadata sidecars (`.opf`, `.nfo`, `ComicInfo.xml`, `--embed-comic-info`, `series.json`, covers, playlists) offline |
+| `duplicates`                     | Find identical files across bundles and optionally replace duplicates with hardlinks (`--dedup-disk`)                                   |
+| `doctor`                         | Run local health checks on config, cookies, caches, lockfile, and free space (supports `--fix`)                                         |
+| `checksums`                      | Calculate and cache checksums of all existing files in the download folder (`--prune`, `--export-sums`)                                 |
+| `cleanup`                        | Organize files and delete items that are no longer part of your bundles                                                                 |
+| `cleanupaudio`                   | Clean up audio downloads specifically                                                                                                   |
+| `cleanupebooks`                  | Clean up ebook downloads specifically                                                                                                   |
+| `cleanuptrove`                   | Clean up Trove downloads                                                                                                                |
+| `cleanupvideos`                  | Clean up video downloads specifically                                                                                                   |
+| `cleanuptrash`                   | Purge `.trash/` backup files older than `--trash-max-age` days                                                                          |
+| `restoretrash` (`restore-trash`) | Restore files from `<downloadFolder>/.trash/` using `.trash/manifest.json` (supports `-s`, `-n`)                                        |
+| `completions [shell]`            | Print shell tab-completion script (`bash`, `zsh`, or `fish`)                                                                            |
 
 ### Options
 
@@ -118,6 +124,8 @@ deno run -A index.ts [command] [options]
 | `--auth-token <cookie>`                      | `-t`  | Path to Netscape `cookie.txt` file, `Cookie` header string, or `ory_session_*` cookie                                                                                                                                 | Auto-detected from `cookie.txt`                        |
 | `--cookies-from-browser <spec>`              | —     | Import Humble Bundle cookies directly from a local browser profile (`firefox`, `librewolf`, `waterfox`, `floorp`, `zen`, `chrome`, `chromium`, `brave`, `edge`, `vivaldi`, `opera`, optionally `:profile` or `:path`) | —                                                      |
 | `--parallel <num>`                           | `-l`  | Maximum concurrent downloads                                                                                                                                                                                          | `5`                                                    |
+| `--hash-parallel <num>`                      | —     | Maximum concurrent CPU hashing/verification workers (tune lower on USB drives, higher on NVMe/multi-core CPUs)                                                                                                        | Matches `--parallel`                                   |
+| `--require-existing-cache`                   | —     | Abort before syncing/cleaning if `<downloadFolder>` lacks an existing cache or `.humble-dl.mount-id` sentinel (protects unmounted USB/NAS drives)                                                                     | `false`                                                |
 | `--bundle-key <key>`                         | `-k`  | Only process specific bundle UUID(s), `group/<uuid>`, legacy gamekey(s), or `/home/library/...` URLs. Repeatable.                                                                                                     | —                                                      |
 | `--format <format>`                          | `-f`  | Ebook/comic format priority (`cb?` for `cbz`/`cbr`, or explicit `cbz`, `cbr`, `epub`, `pdf_hd`, `pdf`, `mobi`). Repeatable.                                                                                           | `cb?, epub, pdf_hd, pdf, mobi`                         |
 | `--audio-format <fmt>`                       | `-a`  | Audio codec priority (`flac`, `alac`, `wav`, `aiff`, `m4b`, `m4a`, `aac`, `ogg`, `opus`, `mp3`). Repeatable.                                                                                                          | `flac, alac, wav, aiff, m4b, m4a, aac, ogg, opus, mp3` |
@@ -131,6 +139,7 @@ deno run -A index.ts [command] [options]
 | `--max-size <size>`                          | `-m`  | Skip files larger than `<size>` (e.g. `500MB`, `2GB`)                                                                                                                                                                 | —                                                      |
 | `--min-size <size>`                          | —     | Skip files smaller than `<size>` (e.g. `1MB`, `50KB`)                                                                                                                                                                 | —                                                      |
 | `--rate-limit <speed>`                       | `-r`  | Cap total download bandwidth speed across all workers (e.g. `5MB`, `500KB`)                                                                                                                                           | —                                                      |
+| `--rate-limit-schedule <spec>`               | —     | Time-of-day bandwidth schedule (`HH:MM-HH:MM=RATE,...`, e.g. `08:00-23:00=2MB,23:00-08:00=0`)                                                                                                                         | —                                                      |
 | `--http-timeout <sec>`                       | —     | HTTP request timeout in seconds for API metadata calls (`0` disables)                                                                                                                                                 | `30`                                                   |
 | `--stall-timeout <sec>`                      | —     | Abort and retry a download stream if no bytes arrive for `<sec>` seconds (`0` disables)                                                                                                                               | `60`                                                   |
 | `--output-template <tpl>`                    | —     | Custom path template using `{bundle}`, `{publisher}`, `{author}`, `{series}`, `{isbn}`, `{product}`, `{title}`, `{platform}`, `{format}`, `{ext}`, `{year}`, `{month}`, `{day}`, `{date}`, `{gamekey}`, `{filename}`  | —                                                      |
@@ -147,6 +156,8 @@ deno run -A index.ts [command] [options]
 | `--fix`                                      | —     | Auto-repair stale dead-PID lockfiles, orphaned `.part`/`.part.meta`/`.tmp` files, and back up corrupt JSON during `doctor`                                                                                            | `false`                                                |
 | `--port <port>`                              | —     | TCP port for the built-in `serve` OPDS 1.2 + local library HTTP server                                                                                                                                                | `8080`                                                 |
 | `--host <addr>`                              | —     | Bind address for the built-in `serve` HTTP server (use `0.0.0.0` for LAN access)                                                                                                                                      | `127.0.0.1`                                            |
+| `--serve-auth <cred>`                        | —     | Require HTTP Basic (`user:pass`) or Bearer (`token`) authentication on the `serve` HTTP/OPDS server                                                                                                                   | —                                                      |
+| `--ui`                                       | —     | Enable the interactive Web Control Plane (`/api/status`, `/api/events` SSE, live cookie upload) on `serve`                                                                                                            | `false`                                                |
 | `--covers`                                   | —     | Download cover art images (`.jpg`/`.png`) alongside items (or extract embedded covers from EPUB/CBZ when `icon` is omitted)                                                                                           | `false`                                                |
 | `--diff`                                     | —     | Print a summary of new/migrated bundles, new/changed files, and files to remove/trash before syncing                                                                                                                  | `false`                                                |
 | `--backup-replaced`                          | —     | Move deleted files into `<downloadFolder>/.trash/` instead of permanently deleting them during cleanup                                                                                                                | `false`                                                |
@@ -164,11 +175,16 @@ deno run -A index.ts [command] [options]
 | `--dedup-disk`                               | —     | Replace duplicate files on disk with hardlinks to save space (for `duplicates`)                                                                                                                                       | `false`                                                |
 | `--export-sums <algo>`                       | —     | Export GNU coreutils `SHA1SUMS` and/or `MD5SUMS` manifests (`sha1`, `md5`, or `both`)                                                                                                                                 | —                                                      |
 | `--watch <interval>`                         | —     | Run continuously in watch/daemon mode at this interval (e.g. `30m`, `6h`, `1d`; minimum `1m`) with automatic `--update` on cycle 2+                                                                                   | —                                                      |
+| `--watch-retry-failed`                       | —     | In `--watch` mode, automatically retry due transient failures in `failed.json` while skipping permanent/cooling-down errors                                                                                           | `false`                                                |
 | `--field <cols>`                             | —     | Select specific output columns for `bundles` (`key`, `name`, `date`, `size`, `downloaded`, `total`, `claimed`, `legacy`)                                                                                              | —                                                      |
 | `--items <ranges>`                           | `-i`  | Select specific 1-based item indices or ranges to download (e.g. `-i 1,3,5-10`)                                                                                                                                       | —                                                      |
-| `--webhook <url>`                            | —     | POST a completion payload to `<url>` upon sync/repair completion                                                                                                                                                      | —                                                      |
+| `--webhook <url>`                            | —     | POST a completion payload to `<url>` upon sync/repair completion (plus proactive `<48h` cookie-expiry alerts)                                                                                                         | —                                                      |
+| `--webhook-on-change`                        | —     | Only send completion `--webhook` when files were downloaded, moved, extracted, removed, or failed                                                                                                                     | `false`                                                |
 | `--webhook-format <fmt>`                     | —     | Payload format for `--webhook`: `generic`, `discord`, `slack`, `ntfy`, or `gotify`                                                                                                                                    | `generic`                                              |
-| `--webhook-header <header>`                  | —     | Custom HTTP header for `--webhook` in `"Name: Value"` format (repeatable, e.g. `"X-API-Key: secret"`)                                                                                                                 | —                                                      |
+| `--webhook-header <header>`                  | —     | Custom HTTP header for `--webhook` and media server notifications in `"Name: Value"` format (repeatable)                                                                                                              | —                                                      |
+| `--notify-komga <spec>`                      | —     | Trigger a Komga library scan after new downloads (`url\|libraryId\|apiKey`)                                                                                                                                           | —                                                      |
+| `--notify-kavita <spec>`                     | —     | Trigger a Kavita library scan after new downloads (`url\|libraryId\|apiKey`)                                                                                                                                          | —                                                      |
+| `--notify-abs <spec>`                        | —     | Trigger an Audiobookshelf library scan after new downloads (`url\|libraryId\|token`)                                                                                                                                  | —                                                      |
 | `--on-download <cmd>`                        | —     | Shell command run after each completed download (supports `{file}`, `{dir}`, `{bundle}`, `{product}`, `{format}` and `HB_*` env vars)                                                                                 | —                                                      |
 | `--post-sync <cmd>`                          | —     | Shell command run after sync/repair completes (supports `{folder}`, `{downloaded}`, `{failed}`, `{command}` and `HB_*` env vars)                                                                                      | —                                                      |
 | `--retry-failed`                             | —     | Only process items recorded in `<downloadFolder>/failed.json` from a previous failed run                                                                                                                              | `false`                                                |

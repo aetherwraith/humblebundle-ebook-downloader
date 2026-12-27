@@ -4,6 +4,7 @@ import { join } from "@std/path";
 import {
   buildOpdsFeedXml,
   buildUnclaimedReport,
+  bundleMatchesFilters,
   clean,
   computeAndPrintDiff,
   deleteEmptyFolders,
@@ -35,6 +36,7 @@ import {
   withZipArchive,
 } from "../../utils/zipReader.ts";
 import { LOCK_FILE_NAME } from "../../utils/fsStore.ts";
+import { compileItemFilters } from "../../utils/generic.ts";
 import { DownloadInfo, Options, Totals } from "../../types/general.ts";
 import { Bundle, Checksums } from "../../types/bundle.ts";
 import { MultiBarWrapper } from "../../utils/progressWrapper.ts";
@@ -1302,11 +1304,104 @@ Deno.test("writeComicInfoSidecar (embedInCbz) & writeSeriesJsonSidecar - embeds 
     });
     assert(embedded?.includes("<Title>Saga Vol. 1</Title>"));
     assert(embedded?.includes("<Number>1</Number>"));
+    assert(embedded?.includes("<PageCount>1</PageCount>"));
 
     const seriesJson = await readJsonFile<{ metadata: { name: string } }>(
       dir,
       "series.json",
     );
     assertEquals(seriesJson.metadata.name, "Image Comics Bundle");
+  });
+});
+
+Deno.test("bundleMatchesFilters - strictly enforces --publisher and --exclude on bundle title", () => {
+  const bundle: Bundle = {
+    gamekey: "gk_manga",
+    created: "2026-01-10T00:00:00Z",
+    product: {
+      human_name: "Manga Mega Bundle",
+      machine_name: "manga_mega",
+      category: "bundle",
+      empty_tpkds: {},
+      post_purchase_text: "",
+    },
+    subproducts: [
+      {
+        human_name: "Blade Chronicle Vol. 1",
+        machine_name: "blade_1",
+        payee: { human_name: "Kodansha", machine_name: "kodansha" },
+        url: "",
+        icon: "",
+        custom_download_page_box_css: "",
+        custom_download_page_box_html: "",
+        downloads: [],
+      },
+    ],
+    tpkd_dict: { all_tpks: [] },
+  } as unknown as Bundle;
+
+  // --publisher must NOT be bypassed by bundle title matching
+  assertEquals(
+    bundleMatchesFilters(bundle, compileItemFilters({ publisher: "O'Reilly" })),
+    false,
+  );
+  assertEquals(
+    bundleMatchesFilters(bundle, compileItemFilters({ publisher: "Kodansha" })),
+    true,
+  );
+
+  // --exclude matching bundle title must exclude the bundle even if subproduct name differs
+  assertEquals(
+    bundleMatchesFilters(bundle, compileItemFilters({ exclude: "Manga" })),
+    false,
+  );
+});
+
+Deno.test("restoreTrash - blocks path traversal outside downloadFolder", async () => {
+  await withTempDir(async (dir) => {
+    const trashDir = join(dir, ".trash");
+    await Deno.mkdir(trashDir, { recursive: true });
+    await Deno.writeTextFile(join(trashDir, "evil.epub"), "pwn");
+    await Deno.writeTextFile(
+      join(trashDir, "manifest.json"),
+      JSON.stringify([
+        {
+          originalPath: join(dir, "..", "escaped_by_trash.epub"),
+          trashRelativePath: "evil.epub",
+          trashedAt: new Date().toISOString(),
+        },
+      ]),
+    );
+    const res = await restoreTrash(dir, {});
+    assertEquals(res.restored, 0);
+    assertEquals(res.skipped, 1);
+    assertEquals(await exists(join(dir, "..", "escaped_by_trash.epub")), false);
+  });
+});
+
+Deno.test("runDoctorDiagnostics --fix - refuses to delete .part files while live PID holds lockfile", async () => {
+  await withTempDir(async (dir) => {
+    const lockPath = join(dir, LOCK_FILE_NAME);
+    const activePart = join(dir, "inflight.epub.part");
+    await Deno.writeTextFile(
+      lockPath,
+      JSON.stringify({
+        pid: Deno.pid,
+        command: "ebooks",
+        createdAt: new Date().toISOString(),
+      }),
+    );
+    await Deno.writeTextFile(activePart, "active-download-bytes");
+
+    const report = await runDoctorDiagnostics({
+      downloadFolder: dir,
+      authToken: "tok",
+      fix: true,
+      json: false,
+    } as Options);
+
+    assertEquals(await exists(activePart), true);
+    assertEquals(await exists(lockPath), true);
+    assertEquals(report.fixesApplied.length, 0);
   });
 });

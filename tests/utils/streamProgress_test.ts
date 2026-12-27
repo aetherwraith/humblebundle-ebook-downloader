@@ -1,6 +1,8 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import {
   BandwidthLimiter,
+  evaluateBandwidthSchedule,
+  parseBandwidthSchedule,
   RateLimitCoordinator,
   StreamProgress,
 } from "../../utils/streamProgress.ts";
@@ -120,4 +122,32 @@ Deno.test("StreamProgress - tracks bytes, fires stall watchdog on silence, and p
   } finally {
     progress.stop();
   }
+});
+
+Deno.test("BandwidthLimiter - parseBandwidthSchedule & evaluateBandwidthSchedule handle daytime and overnight windows", () => {
+  const rules = parseBandwidthSchedule("08:00-23:00=2MB,23:00-08:00=0");
+  assertEquals(rules.length, 2);
+
+  const noon = new Date(2026, 3, 1, 12, 30, 0);
+  const midnight = new Date(2026, 3, 1, 1, 15, 0);
+  const lateNight = new Date(2026, 3, 1, 23, 30, 0);
+
+  assertEquals(
+    evaluateBandwidthSchedule(rules, 500_000, noon),
+    2_000_000,
+  );
+  assertEquals(evaluateBandwidthSchedule(rules, 500_000, midnight), 0);
+  assertEquals(evaluateBandwidthSchedule(rules, 500_000, lateNight), 0);
+
+  // Fallback when outside defined windows
+  const narrow = parseBandwidthSchedule("09:00-17:00=1MB");
+  assertEquals(evaluateBandwidthSchedule(narrow, 123_456, lateNight), 123_456);
+
+  const limiter = new BandwidthLimiter(0);
+  limiter.setSchedule(narrow, 123_456);
+  assertEquals(limiter.getRate(noon), 1_000_000);
+  assertEquals(limiter.getRate(lateNight), 123_456);
+
+  assertThrows(() => parseBandwidthSchedule("25:00-26:00=1MB"));
+  assertThrows(() => parseBandwidthSchedule("invalid-spec"));
 });

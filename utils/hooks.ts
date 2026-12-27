@@ -8,6 +8,8 @@ import {
 } from "./sidecars.ts";
 import { DownloadInfo, Options } from "../types/general.ts";
 
+const textDecoder = new TextDecoder();
+
 function shellQuote(val: string): string {
   const safeVal = val.replace(/[\r\n]+/g, " ");
   if (Deno.build.os === "windows") {
@@ -54,7 +56,7 @@ export async function runShellHook(
       },
     ).output();
     if (!success) {
-      const errText = new TextDecoder().decode(stderr).trim().slice(0, 300);
+      const errText = textDecoder.decode(stderr).trim().slice(0, 300);
       progressDebug(
         progress,
         `Hook exited with code ${code}: ${rendered}${
@@ -77,13 +79,14 @@ export async function runShellHook(
 /**
  * Generates configured post-download sidecars (cover art, OPF, NFO, ComicInfo.xml,
  * in-CBZ embedded ComicInfo.xml, and folder-level `series.json`), honoring per-bundle rule overrides.
+ * Returns `{ cbzModified: true }` when `--embed-comic-info` mutated the `.cbz` archive in place.
  */
 export async function applyPostDownloadSidecars(
   download: DownloadInfo,
   overwrite: boolean,
   options?: Options,
   signal?: AbortSignal,
-): Promise<void> {
+): Promise<{ cbzModified: boolean }> {
   const wantCovers = download.ruleOverrides?.covers ?? options?.covers;
   const wantOpf = download.ruleOverrides?.opf ?? options?.opf;
   const wantNfo = download.ruleOverrides?.nfo ?? options?.nfo;
@@ -97,6 +100,7 @@ export async function applyPostDownloadSidecars(
   if (wantCovers) {
     await downloadCoverArt(download, overwrite, signal).catch(() => {});
   }
+  let cbzModified = false;
   const metadataTasks: Promise<unknown>[] = [];
   if (wantOpf) {
     metadataTasks.push(writeOpfSidecar(download, overwrite).catch(() => {}));
@@ -110,7 +114,10 @@ export async function applyPostDownloadSidecars(
         download,
         overwrite,
         Boolean(wantEmbedComicInfo),
-      ).catch(() => {}),
+        Boolean(wantComicInfo),
+      ).then((res) => {
+        if (res?.cbzModified) cbzModified = true;
+      }).catch(() => {}),
     );
   }
   if (wantSeriesJson) {
@@ -121,4 +128,5 @@ export async function applyPostDownloadSidecars(
   if (metadataTasks.length > 0) {
     await Promise.all(metadataTasks);
   }
+  return { cbzModified };
 }

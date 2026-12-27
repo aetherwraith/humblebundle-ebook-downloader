@@ -78,6 +78,22 @@ Deno.test("hasher - hashBuffer and createStreamHasher match SHA-1 & MD5 vectors 
   assertEquals(info.md5, "node:crypto-native");
 });
 
+Deno.test("hasher - createStreamHasher is immune to caller buffer reuse/mutation between update() calls", async () => {
+  const enc = new TextEncoder();
+  const expected = await hashBuffer(enc.encode("AABBCCDD"));
+  const sharedBuf = new Uint8Array(2);
+  const hasher = createStreamHasher({ sha1: true, md5: true });
+  for (const chunk of ["AA", "BB", "CC", "DD"]) {
+    sharedBuf.set(enc.encode(chunk));
+    hasher.update(sharedBuf);
+    // Overwrite caller buffer immediately after update()
+    sharedBuf.fill(0xff);
+  }
+  const actual = await hasher.digest();
+  assertEquals(actual.sha1, expected.sha1);
+  assertEquals(actual.md5, expected.md5);
+});
+
 Deno.test("hashFileDirect & CryptoWorkerPool - offloads file hashing and Deflate ZIP verification cleanly across workers", async () => {
   const dir = await Deno.makeTempDir();
   const pool = new CryptoWorkerPool(2, { minOffloadBytes: 0 });

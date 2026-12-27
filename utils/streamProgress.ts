@@ -1,12 +1,101 @@
 import { basename } from "@std/path/basename";
+import { parseSize } from "./generic.ts";
 import { MultiBarWrapper, SingleBarWrapper } from "./progressWrapper.ts";
+
+export interface BandwidthScheduleRule {
+  startMinutes: number; // 0..1439
+  endMinutes: number; // 0..1440 (if end < start, wraps midnight)
+  bytesPerSecond: number; // 0 = unlimited
+}
+
+/**
+ * Parses a comma-separated time-of-day bandwidth schedule string such as
+ * `"08:00-23:00=2MB,23:00-08:00=0"` into structured rules.
+ * Throws an `Error` if any rule is malformed.
+ */
+export function parseBandwidthSchedule(spec: string): BandwidthScheduleRule[] {
+  const parts = spec.split(",").map((s) => s.trim()).filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error("Bandwidth schedule cannot be empty");
+  }
+  const rules: BandwidthScheduleRule[] = [];
+  for (const part of parts) {
+    const m = /^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})=(.+)$/.exec(part);
+    if (!m) {
+      throw new Error(
+        `Invalid --rate-limit-schedule rule "${part}". Expected HH:MM-HH:MM=<rate> (e.g. "08:00-23:00=2MB,23:00-08:00=0")`,
+      );
+    }
+    const sh = Number(m[1]);
+    const sm = Number(m[2]);
+    const eh = Number(m[3]);
+    const em = Number(m[4]);
+    if (
+      sh > 23 || sm > 59 || eh > 24 || em > 59 || (eh === 24 && em > 0)
+    ) {
+      throw new Error(`Invalid clock time in --rate-limit-schedule: "${part}"`);
+    }
+    const rateRaw = m[5].trim();
+    let bytesPerSecond = 0;
+    if (
+      rateRaw !== "0" &&
+      rateRaw.toLowerCase() !== "unlimited" &&
+      rateRaw.toLowerCase() !== "none"
+    ) {
+      const parsed = parseSize(rateRaw);
+      if (parsed === undefined || parsed < 0) {
+        throw new Error(
+          `Invalid rate "${rateRaw}" in --rate-limit-schedule rule "${part}"`,
+        );
+      }
+      bytesPerSecond = parsed;
+    }
+    rules.push({
+      startMinutes: sh * 60 + sm,
+      endMinutes: eh * 60 + em,
+      bytesPerSecond,
+    });
+  }
+  return rules;
+}
+
+/**
+ * Evaluates a parsed bandwidth schedule at `now` (local time), returning the
+ * active rate in bytes/sec (or `fallbackBytesPerSecond` if no window matches).
+ */
+export function evaluateBandwidthSchedule(
+  rules: readonly BandwidthScheduleRule[],
+  fallbackBytesPerSecond = 0,
+  now: Date = new Date(),
+): number {
+  const mins = now.getHours() * 60 + now.getMinutes();
+  for (const r of rules) {
+    if (r.startMinutes === r.endMinutes) {
+      return r.bytesPerSecond;
+    }
+    if (r.startMinutes < r.endMinutes) {
+      if (mins >= r.startMinutes && mins < r.endMinutes) {
+        return r.bytesPerSecond;
+      }
+    } else {
+      // Overnight wrap-around window (e.g. 23:00-08:00)
+      if (mins >= r.startMinutes || mins < r.endMinutes) {
+        return r.bytesPerSecond;
+      }
+    }
+  }
+  return fallbackBytesPerSecond;
+}
 
 /**
  * Shared virtual-time bandwidth rate limiter that paces concurrent download streams
  * so total throughput across all active workers stays within `bytesPerSecond`.
+ * Supports optional time-of-day `--rate-limit-schedule` dynamic evaluation.
  */
 export class BandwidthLimiter {
   private bytesPerSecond: number;
+  private scheduleRules: BandwidthScheduleRule[] = [];
+  private lastScheduleCheckMs = 0;
   private nextAvailableMs = 0;
 
   constructor(bytesPerSecond = 0) {
@@ -19,20 +108,50 @@ export class BandwidthLimiter {
     this.bytesPerSecond = Number.isFinite(bytesPerSecond) && bytesPerSecond > 0
       ? bytesPerSecond
       : 0;
+    this.scheduleRules = [];
     this.nextAvailableMs = 0;
   }
 
-  getRate(): number {
-    return this.bytesPerSecond;
+  setSchedule(rules: BandwidthScheduleRule[], fallbackBytesPerSecond = 0) {
+    this.bytesPerSecond =
+      Number.isFinite(fallbackBytesPerSecond) && fallbackBytesPerSecond > 0
+        ? fallbackBytesPerSecond
+        : 0;
+    this.scheduleRules = rules;
+    this.lastScheduleCheckMs = 0;
+    this.nextAvailableMs = 0;
+  }
+
+  getRate(nowDate?: Date): number {
+    if (this.scheduleRules.length === 0) return this.bytesPerSecond;
+    return evaluateBandwidthSchedule(
+      this.scheduleRules,
+      this.bytesPerSecond,
+      nowDate,
+    );
   }
 
   async consume(bytes: number, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) {
       throw signal.reason ?? new DOMException("Aborted", "AbortError");
     }
-    if (this.bytesPerSecond <= 0 || bytes <= 0) return;
+    if (bytes <= 0) return;
+
+    let activeRate = this.bytesPerSecond;
+    if (this.scheduleRules.length > 0) {
+      const perfNow = performance.now();
+      if (perfNow - this.lastScheduleCheckMs > 15_000) {
+        this.lastScheduleCheckMs = perfNow;
+      }
+      activeRate = evaluateBandwidthSchedule(
+        this.scheduleRules,
+        this.bytesPerSecond,
+      );
+    }
+
+    if (activeRate <= 0) return;
     const now = performance.now();
-    const durationMs = (bytes / this.bytesPerSecond) * 1000;
+    const durationMs = (bytes / activeRate) * 1000;
     const startAt = Math.max(now, this.nextAvailableMs);
     this.nextAvailableMs = startAt + durationMs;
     const waitMs = startAt - now;

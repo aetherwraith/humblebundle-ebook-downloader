@@ -15,13 +15,10 @@ import {
   ONE_SHOT_HASH_MAX_BYTES,
 } from "./hasher.ts";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
-import {
-  findZipEocd,
-  hasZipEntry,
-  readFileRange,
-  verifyZipArchiveIntegrity,
-} from "./zipReader.ts";
+import { validateFileStructure } from "./fileValidator.ts";
 import type { CryptoWorkerPool } from "./workerPool.ts";
+
+export { validateFileStructure };
 
 import { DownloadInfo, Totals } from "../types/general.ts";
 import { Checksums } from "../types/bundle.ts";
@@ -113,7 +110,8 @@ export async function verifyHashWithLazyMd5Fallback(
   hash: Checksums,
   progress: MultiBarWrapper,
   totals?: Totals,
-): Promise<{ verified: boolean; hash: Checksums }> {
+  workerPool?: CryptoWorkerPool,
+): Promise<{ verified: boolean; hash: Checksums; computedMd5?: boolean }> {
   if (!hasExpectedHash(download)) return { verified: true, hash };
   if (isHashVerified(download, hash)) return { verified: true, hash };
 
@@ -122,13 +120,22 @@ export async function verifyHashWithLazyMd5Fallback(
       progress,
       `SHA-1 did not match for ${download.fileName}; computing fallback MD5 check`,
     );
-    const md5Res = await checksum(filePath, progress, fileSize, {
-      sha1: false,
-      md5: true,
-    });
+    const md5Res = workerPool
+      ? await workerPool.hashFile(filePath, fileSize, {
+        sha1: false,
+        md5: true,
+      })
+      : await checksum(filePath, progress, fileSize, {
+        sha1: false,
+        md5: true,
+      });
     if (totals) totals.checksums++;
     const merged: Checksums = { ...hash, md5: md5Res.md5 };
-    return { verified: isHashVerified(download, merged), hash: merged };
+    return {
+      verified: isHashVerified(download, merged),
+      hash: merged,
+      computedMd5: true,
+    };
   }
 
   return { verified: false, hash };
@@ -268,6 +275,7 @@ export async function checkSignatureMatch(
   progress: MultiBarWrapper,
   totals: Totals,
   downloadFolder?: string,
+  workerPool?: CryptoWorkerPool,
 ): Promise<boolean> {
   let stat: Deno.FileInfo;
   try {
@@ -282,19 +290,91 @@ export async function checkSignatureMatch(
     download.fileName,
     downloadFolder,
   );
-  const previousEntry = checksums[cacheKey] ?? checksums[download.fileName];
+  const rawCache = getRawChecksumCache(checksums);
+  const previousEntry = rawCache[cacheKey] ?? rawCache[download.fileName];
+  const fileMtime = stat.mtime?.getTime();
+  const expectedApiFingerprint = getExpectedApiHashFingerprint(download);
+
+  // Fast path: locally embedded ComicInfo.xml CBZ whose upstream API hash has not changed
+  if (
+    previousEntry?.embeddedComicInfo === true &&
+    (!previousEntry.originalApiHash ||
+      previousEntry.originalApiHash === expectedApiFingerprint)
+  ) {
+    if (
+      previousEntry.verifiedSize === stat.size &&
+      (previousEntry.verifiedMtime === undefined ||
+        fileMtime === undefined ||
+        previousEntry.verifiedMtime === fileMtime)
+    ) {
+      if (cacheKey !== download.fileName && !rawCache[cacheKey]) {
+        checksums[cacheKey] = { ...previousEntry };
+      }
+      return true;
+    }
+    if (previousEntry.verifiedSize === stat.size && previousEntry.sha1) {
+      const diskSha = workerPool
+        ? await workerPool.hashFile(download.filePath, stat.size, {
+          sha1: true,
+          md5: false,
+        })
+        : await checksum(download.filePath, progress, stat.size, {
+          sha1: true,
+          md5: false,
+        });
+      totals.checksums++;
+      if (diskSha.sha1 === previousEntry.sha1) {
+        checksums[cacheKey] = {
+          ...previousEntry,
+          verifiedSize: stat.size,
+          ...(fileMtime !== undefined ? { verifiedMtime: fileMtime } : {}),
+        };
+        return true;
+      }
+    }
+  }
+
+  // Zero-read fast path BEFORE lazy MD5: known accepted Humble API mismatch with matching size & mtime
+  const apiHashUnchanged = !previousEntry?.failedApiHash ||
+    previousEntry.failedApiHash === expectedApiFingerprint;
+  const isAcceptedMismatch = previousEntry?.acceptedApiMismatch !== false;
+  if (
+    hasExpectedHash(download) &&
+    previousEntry?.hashErrors &&
+    previousEntry.hashErrors > 0 &&
+    isAcceptedMismatch &&
+    apiHashUnchanged &&
+    previousEntry.verifiedSize !== undefined &&
+    previousEntry.verifiedSize === stat.size &&
+    previousEntry.verifiedMtime !== undefined &&
+    fileMtime !== undefined &&
+    previousEntry.verifiedMtime === fileMtime
+  ) {
+    if (cacheKey !== download.fileName && !rawCache[cacheKey]) {
+      checksums[cacheKey] = { ...previousEntry };
+    }
+    progressDebug(
+      progress,
+      `Skipping ${download.fileName}: matches file on disk (${previousEntry.hashErrors} recorded API hash mismatch${
+        previousEntry.hashErrors === 1 ? "" : "es"
+      })`,
+    );
+    return true;
+  }
 
   const { entry: initialHash, fromDisk } = await getOrComputeChecksum(
     download,
     stat.size,
-    stat.mtime?.getTime(),
+    fileMtime,
     checksums,
     progress,
     totals,
     cacheKey,
     previousEntry,
+    workerPool,
   );
   if (!hasExpectedHash(download)) return true;
+
   const lazyCheck = await verifyHashWithLazyMd5Fallback(
     download,
     download.filePath,
@@ -302,14 +382,15 @@ export async function checkSignatureMatch(
     initialHash,
     progress,
     totals,
+    workerPool,
   );
   const hash = lazyCheck.hash;
   if (hash !== initialHash) {
     checksums[cacheKey] = {
-      ...checksums[cacheKey],
+      ...rawCache[cacheKey],
       ...hash,
       verifiedSize: stat.size,
-      ...(stat.mtime ? { verifiedMtime: stat.mtime.getTime() } : {}),
+      ...(fileMtime !== undefined ? { verifiedMtime: fileMtime } : {}),
     };
   }
   if (lazyCheck.verified) return true;
@@ -323,16 +404,6 @@ export async function checkSignatureMatch(
     );
   };
 
-  // If this file previously completed a fresh download with an accepted API hash
-  // mismatch (`acceptedApiMismatch !== false`) and the file on disk still matches
-  // that cached entry's hash/size AND the API hash hasn't changed, skip re-downloading.
-  // Note: Do NOT compare `stat.size` against Humble's API `download.file_size`, since
-  // Humble frequently leaves both `sha1`/`md5` AND `file_size` stale when updating CDN assets.
-  // Corrupt pre-existing local files (`acceptedApiMismatch === false`) are NEVER skipped.
-  const expectedApiFingerprint = getExpectedApiHashFingerprint(download);
-  const apiHashUnchanged = !previousEntry?.failedApiHash ||
-    previousEntry.failedApiHash === expectedApiFingerprint;
-  const isAcceptedMismatch = previousEntry?.acceptedApiMismatch !== false;
   let rehashedFromDisk: Checksums | undefined;
   if (
     previousEntry?.hashErrors &&
@@ -340,35 +411,29 @@ export async function checkSignatureMatch(
     isAcceptedMismatch &&
     apiHashUnchanged
   ) {
-    const fileMtime = stat.mtime?.getTime();
-    // Zero-read fast path: if size and mtime match the previously verified download on disk
-    if (
-      previousEntry.verifiedSize !== undefined &&
-      previousEntry.verifiedSize === stat.size &&
-      previousEntry.verifiedMtime !== undefined &&
-      fileMtime !== undefined &&
-      previousEntry.verifiedMtime === fileMtime
-    ) {
-      logRecordedMismatchSkip(previousEntry.hashErrors);
-      return true;
-    }
-
-    // Reuse diskHash if getOrComputeChecksum already hashed the file and it ALREADY matches
-    // previousEntry; only perform a full dual-algorithm rehash when needed.
-    const alreadyMatchesPrev = fromDisk &&
+    const alreadyMatchesPrev = (fromDisk || lazyCheck.computedMd5) &&
       ((previousEntry.sha1 && previousEntry.sha1 === hash.sha1) ||
         (previousEntry.md5 && previousEntry.md5 === hash.md5));
-    const needsFullRehash = !alreadyMatchesPrev &&
-      (!fromDisk ||
-        Boolean(previousEntry.sha1 && !hash.sha1) ||
-        Boolean(previousEntry.md5 && !hash.md5));
-    rehashedFromDisk = !needsFullRehash
-      ? hash
-      : await checksum(download.filePath, progress, stat.size, {
-        sha1: true,
-        md5: true,
-      });
-    if (needsFullRehash) totals.checksums++;
+    const needSha1Rehash = !fromDisk && Boolean(previousEntry.sha1) &&
+      !alreadyMatchesPrev;
+    const needMd5Rehash = !lazyCheck.computedMd5 && !fromDisk &&
+      Boolean(previousEntry.md5) && !alreadyMatchesPrev;
+
+    if (!needSha1Rehash && !needMd5Rehash) {
+      rehashedFromDisk = hash;
+    } else {
+      const fresh = workerPool
+        ? await workerPool.hashFile(download.filePath, stat.size, {
+          sha1: needSha1Rehash,
+          md5: needMd5Rehash,
+        })
+        : await checksum(download.filePath, progress, stat.size, {
+          sha1: needSha1Rehash,
+          md5: needMd5Rehash,
+        });
+      totals.checksums++;
+      rehashedFromDisk = { ...hash, ...fresh };
+    }
 
     if (
       (!previousEntry.verifiedSize ||
@@ -376,24 +441,32 @@ export async function checkSignatureMatch(
       ((previousEntry.sha1 && previousEntry.sha1 === rehashedFromDisk.sha1) ||
         (previousEntry.md5 && previousEntry.md5 === rehashedFromDisk.md5))
     ) {
-      if (fileMtime !== undefined) {
-        previousEntry.verifiedMtime = fileMtime;
-        previousEntry.verifiedSize = stat.size;
-        checksums[cacheKey] = previousEntry;
-      }
+      checksums[cacheKey] = {
+        ...previousEntry,
+        verifiedSize: stat.size,
+        ...(fileMtime !== undefined ? { verifiedMtime: fileMtime } : {}),
+      };
       logRecordedMismatchSkip(previousEntry.hashErrors);
       return true;
     }
   }
 
-  // Otherwise, record the hash mismatch and compute the actual disk file hash only if we didn't just hash from disk
-  let diskHash = rehashedFromDisk ?? hash;
+  // Otherwise, record the hash mismatch without redundant re-hashing of already-computed algorithms
+  let diskHash: Checksums = { ...(rehashedFromDisk ?? hash) };
   if (previousEntry && !fromDisk && !rehashedFromDisk) {
-    diskHash = await checksum(download.filePath, progress, stat.size, {
-      sha1: true,
-      md5: true,
-    });
+    const needSha1 = true;
+    const needMd5 = !lazyCheck.computedMd5;
+    const fresh = workerPool
+      ? await workerPool.hashFile(download.filePath, stat.size, {
+        sha1: needSha1,
+        md5: needMd5,
+      })
+      : await checksum(download.filePath, progress, stat.size, {
+        sha1: needSha1,
+        md5: needMd5,
+      });
     totals.checksums++;
+    diskHash = { ...diskHash, ...fresh };
   }
 
   const errorCount = (previousEntry?.hashErrors ?? 0) + 1;
@@ -403,8 +476,8 @@ export async function checkSignatureMatch(
   // runs never permanently skip pre-existing corrupt local files.
   diskHash.acceptedApiMismatch = false;
   diskHash.verifiedSize = stat.size;
-  if (stat.mtime) {
-    diskHash.verifiedMtime = stat.mtime.getTime();
+  if (fileMtime !== undefined) {
+    diskHash.verifiedMtime = fileMtime;
   }
   checksums[cacheKey] = diskHash;
   totals.hashErrors = (totals.hashErrors ?? 0) + 1;
@@ -426,7 +499,7 @@ export async function checkSignatureMatch(
 
 /**
  * Retrieves the cached checksum for a file or computes and caches it.
- * Supports both relative-path keys and legacy fileName keys.
+ * Supports both relative-path keys and legacy fileName keys without mutating legacy entries in place.
  * Automatically re-hashes if `verifiedSize` is recorded and does not match the current `fileSize` on disk.
  */
 async function getOrComputeChecksum(
@@ -438,6 +511,7 @@ async function getOrComputeChecksum(
   totals: Totals,
   cacheKey: string,
   cached?: Checksums,
+  workerPool?: CryptoWorkerPool,
 ): Promise<{ entry: Checksums; fromDisk: boolean }> {
   const hashOptions = getRequiredHashOptions(download);
   const needSha1 = Boolean(hashOptions.sha1);
@@ -452,33 +526,40 @@ async function getOrComputeChecksum(
     (!needSha1 || Boolean(cached.sha1)) &&
     (!needMd5 || Boolean(cached.md5))
   ) {
-    if (cached.verifiedSize === undefined) {
-      cached.verifiedSize = fileSize;
-    }
-    if (cached.verifiedMtime === undefined && fileMtime !== undefined) {
-      cached.verifiedMtime = fileMtime;
-    }
-    // Migrate legacy fileName key to cacheKey as an independent clone
-    if (cacheKey !== download.fileName && !checksums[cacheKey]) {
-      checksums[cacheKey] = { ...cached };
+    const rawCache = getRawChecksumCache(checksums);
+    const needsMetaBackfill = cached.verifiedSize === undefined ||
+      (cached.verifiedMtime === undefined && fileMtime !== undefined);
+    const needsMigration = cacheKey !== download.fileName &&
+      !rawCache[cacheKey];
+
+    if (needsMetaBackfill || needsMigration) {
+      const cloned: Checksums = {
+        ...cached,
+        verifiedSize: cached.verifiedSize ?? fileSize,
+        ...(cached.verifiedMtime !== undefined
+          ? {}
+          : fileMtime !== undefined
+          ? { verifiedMtime: fileMtime }
+          : {}),
+      };
+      checksums[cacheKey] = cloned;
+      return { entry: cloned, fromDisk: false };
     }
     return { entry: cached, fromDisk: false };
   }
 
-  const hash = await checksum(
-    download.filePath,
-    progress,
-    fileSize,
-    hashOptions,
-  );
+  const hash = workerPool
+    ? await workerPool.hashFile(download.filePath, fileSize, hashOptions)
+    : await checksum(download.filePath, progress, fileSize, hashOptions);
   totals.checksums++;
-  checksums[cacheKey] = {
+  const nextEntry: Checksums = {
     ...(sizeMatchesCache ? cached : undefined),
     ...hash,
     verifiedSize: fileSize,
     ...(fileMtime !== undefined ? { verifiedMtime: fileMtime } : {}),
   };
-  return { entry: checksums[cacheKey], fromDisk: true };
+  checksums[cacheKey] = nextEntry;
+  return { entry: nextEntry, fromDisk: true };
 }
 
 /**
@@ -682,13 +763,14 @@ async function moveFileCrossDevice(src: string, dst: string): Promise<void> {
   }
 }
 
+const SIDECAR_EXT_SET = new Set(SIDECAR_EXTENSIONS);
+
 async function hasSiblingMediaForStem(
   candidatePath: string,
   candidateStemLower: string,
 ): Promise<boolean> {
   const dir = dirname(candidatePath);
   const candidateLower = candidatePath.toLowerCase();
-  const sidecarSet = new Set(SIDECAR_EXTENSIONS);
   try {
     for await (const entry of Deno.readDir(dir)) {
       if (!entry.isFile) continue;
@@ -698,7 +780,7 @@ async function hasSiblingMediaForStem(
       if (stripFileExtension(lower) !== candidateStemLower) continue;
       const dotIdx = lower.lastIndexOf(".");
       const ext = dotIdx !== -1 ? lower.slice(dotIdx) : "";
-      if (!sidecarSet.has(ext)) {
+      if (!SIDECAR_EXT_SET.has(ext)) {
         return true;
       }
     }
@@ -894,7 +976,8 @@ async function applyExistingCandidate(
       }
       return true;
     } catch {
-      return false;
+      skippedThisCall.add(claimKey);
+      continue;
     } finally {
       if (mode === "relocate") {
         activeRelocateClaims.delete(claimKey);
@@ -988,7 +1071,7 @@ export async function pruneMissingChecksums(
   seenCacheKeys?: ReadonlySet<string>,
 ): Promise<number> {
   const resolvedFolder = resolveDownloadFolderFast(downloadFolder);
-  const keys = Object.keys(checksums);
+  const keys = Object.keys(getRawChecksumCache(checksums));
   let pruned = 0;
 
   const BATCH_SIZE = 32;
@@ -1047,386 +1130,6 @@ export async function pruneMissingChecksums(
     }
   }
   return pruned;
-}
-
-const latin1Decoder = new TextDecoder("latin1");
-
-/**
- * Validates the binary header and trailer structure of common ebook and archive formats
- * (`.pdf`, `.epub`, `.cbz`, `.zip`, `.gz`, `.tgz`, `.bz2`, `.xz`, `.mobi`, `.prc`)
- * to catch truncated or corrupted files even when API hashes are absent or stale.
- */
-async function testArchiveIntegrity(
-  command: "unzip" | "tar",
-  args: string[],
-): Promise<{ valid: boolean; reason?: string }> {
-  try {
-    const { success, code } = await new Deno.Command(command, {
-      args,
-      stdin: "null",
-      stdout: "null",
-      stderr: "null",
-    }).output();
-    // Info-ZIP `unzip -tq` returns exit code 1 for benign warnings (e.g., extra SFX bytes)
-    const ok = command === "unzip" ? (code === 0 || code === 1) : success;
-    return ok ? { valid: true } : {
-      valid: false,
-      reason: `Archive CRC/integrity test failed (${command})`,
-    };
-  } catch {
-    // External tool unavailable; fall back to structural header/trailer result
-    return { valid: true };
-  }
-}
-
-export async function validateFileStructure(
-  filePath: string,
-  deepArchiveCheck = false,
-  workerPool?: CryptoWorkerPool,
-): Promise<{ valid: boolean; reason?: string }> {
-  let file: Deno.FsFile;
-  let size: number;
-  try {
-    const stat = await Deno.stat(filePath);
-    if (!stat.isFile) return { valid: false, reason: "Not a regular file" };
-    size = stat.size;
-    if (size === 0) return { valid: false, reason: "Empty 0-byte file" };
-    file = await Deno.open(filePath, { read: true });
-  } catch (err) {
-    return {
-      valid: false,
-      reason: err instanceof Error ? err.message : "Cannot open file",
-    };
-  }
-
-  let pendingDeepCheck:
-    | { kind: "zip"; isEpub: boolean; isEmptyArchive: boolean }
-    | { kind: "tar"; flag: string }
-    | undefined;
-
-  try {
-    const lower = filePath.toLowerCase();
-    const readChunk = (offset: number, length: number) =>
-      readFileRange(file, offset, length);
-
-    if (lower.endsWith(".pdf")) {
-      if (size < 16) return { valid: false, reason: "PDF file too small" };
-      const head = latin1Decoder.decode(
-        await readChunk(0, Math.min(size, 1024)),
-      );
-      if (!head.includes("%PDF-")) {
-        return { valid: false, reason: "Missing %PDF- header" };
-      }
-      const tailLen = Math.min(size, 2048);
-      const tail = latin1Decoder.decode(
-        await readChunk(size - tailLen, tailLen),
-      );
-      if (!tail.includes("%%EOF")) {
-        return {
-          valid: false,
-          reason: "Missing %%EOF trailer (truncated PDF)",
-        };
-      }
-      return { valid: true };
-    }
-
-    if (
-      lower.endsWith(".zip") ||
-      lower.endsWith(".epub") ||
-      lower.endsWith(".cbz")
-    ) {
-      if (size < 22) {
-        return { valid: false, reason: "ZIP/EPUB/CBZ archive too small" };
-      }
-      const head = await readChunk(0, 4);
-      const isLocalHeader = head[0] === 0x50 && head[1] === 0x4b &&
-        head[2] === 0x03 && head[3] === 0x04;
-      const isEmptyArchive = head[0] === 0x50 && head[1] === 0x4b &&
-        head[2] === 0x05 && head[3] === 0x06;
-      if (!isLocalHeader && !isEmptyArchive) {
-        return { valid: false, reason: "Missing PKZIP magic header" };
-      }
-      const tailLen = Math.min(size, 65558);
-      const tail = await readChunk(size - tailLen, tailLen);
-      const eocd = findZipEocd(tail);
-      if (!eocd) {
-        return {
-          valid: false,
-          reason:
-            "Missing ZIP End of Central Directory record (truncated archive)",
-        };
-      }
-      if (!isEmptyArchive) {
-        if (
-          eocd.cdSize !== 0xffffffff &&
-          eocd.cdOffset !== 0xffffffff &&
-          eocd.cdSize > 0
-        ) {
-          if (eocd.cdOffset + eocd.cdSize > size) {
-            return {
-              valid: false,
-              reason: "ZIP Central Directory offset out of bounds",
-            };
-          }
-          const cdHead = await readChunk(eocd.cdOffset, 4);
-          if (
-            cdHead.length < 4 ||
-            cdHead[0] !== 0x50 ||
-            cdHead[1] !== 0x4b ||
-            cdHead[2] !== 0x01 ||
-            cdHead[3] !== 0x02
-          ) {
-            return {
-              valid: false,
-              reason: "Corrupt ZIP Central Directory header",
-            };
-          }
-        }
-      }
-      if (deepArchiveCheck) {
-        pendingDeepCheck = {
-          kind: "zip",
-          isEpub: lower.endsWith(".epub"),
-          isEmptyArchive,
-        };
-      } else {
-        return { valid: true };
-      }
-    } else if (lower.endsWith(".cbr")) {
-      if (size < 20) return { valid: false, reason: "CBR archive too small" };
-      const head = await readChunk(0, 7);
-      const isRar = head[0] === 0x52 &&
-        head[1] === 0x61 &&
-        head[2] === 0x72 &&
-        head[3] === 0x21 &&
-        head[4] === 0x1a &&
-        head[5] === 0x07;
-      // Publishers on Humble occasionally upload PKZIP archives with a .cbr extension
-      const isPkZip = head[0] === 0x50 &&
-        head[1] === 0x4b &&
-        ((head[2] === 0x03 && head[3] === 0x04) ||
-          (head[2] === 0x05 && head[3] === 0x06));
-      if (!isRar && !isPkZip) {
-        return { valid: false, reason: "Missing RAR/ZIP magic header on CBR" };
-      }
-      return { valid: true };
-    } else if (lower.endsWith(".gz") || lower.endsWith(".tgz")) {
-      if (size < 18) return { valid: false, reason: "Gzip archive too small" };
-      const head = await readChunk(0, 2);
-      if (head[0] !== 0x1f || head[1] !== 0x8b) {
-        return { valid: false, reason: "Missing gzip magic header" };
-      }
-      if (
-        deepArchiveCheck &&
-        (lower.endsWith(".tar.gz") || lower.endsWith(".tgz"))
-      ) {
-        pendingDeepCheck = { kind: "tar", flag: "-tzf" };
-      } else {
-        return { valid: true };
-      }
-    } else if (lower.endsWith(".bz2") || lower.endsWith(".tbz2")) {
-      if (size < 14) return { valid: false, reason: "Bzip2 archive too small" };
-      const head = await readChunk(0, 3);
-      if (head[0] !== 0x42 || head[1] !== 0x5a || head[2] !== 0x68) {
-        return { valid: false, reason: "Missing BZh header" };
-      }
-      if (
-        deepArchiveCheck &&
-        (lower.endsWith(".tar.bz2") || lower.endsWith(".tbz2"))
-      ) {
-        pendingDeepCheck = { kind: "tar", flag: "-tjf" };
-      } else {
-        return { valid: true };
-      }
-    } else if (lower.endsWith(".xz") || lower.endsWith(".txz")) {
-      if (size < 32) return { valid: false, reason: "XZ archive too small" };
-      const head = await readChunk(0, 6);
-      if (
-        head[0] !== 0xfd ||
-        head[1] !== 0x37 ||
-        head[2] !== 0x7a ||
-        head[3] !== 0x58 ||
-        head[4] !== 0x5a ||
-        head[5] !== 0x00
-      ) {
-        return { valid: false, reason: "Missing XZ magic header" };
-      }
-      const tail = await readChunk(size - 2, 2);
-      if (tail[0] !== 0x59 || tail[1] !== 0x5a) {
-        return { valid: false, reason: "Missing XZ YZ stream footer" };
-      }
-      if (
-        deepArchiveCheck &&
-        (lower.endsWith(".tar.xz") || lower.endsWith(".txz"))
-      ) {
-        pendingDeepCheck = { kind: "tar", flag: "-tJf" };
-      } else {
-        return { valid: true };
-      }
-    } else if (lower.endsWith(".tar")) {
-      if (size < 512) return { valid: false, reason: "TAR archive too small" };
-      const ustar = latin1Decoder.decode(await readChunk(257, 5));
-      if (ustar !== "ustar") {
-        if (!deepArchiveCheck) {
-          return { valid: true };
-        }
-      }
-      if (deepArchiveCheck) {
-        pendingDeepCheck = { kind: "tar", flag: "-tf" };
-      } else {
-        return { valid: true };
-      }
-    } else if (lower.endsWith(".mobi") || lower.endsWith(".prc")) {
-      if (size < 68) return { valid: false, reason: "MOBI file too small" };
-      const ident = latin1Decoder.decode(await readChunk(60, 8));
-      if (ident !== "BOOKMOBI" && ident !== "TEXtREAd") {
-        return { valid: false, reason: "Missing BOOKMOBI/PalmDOC header" };
-      }
-      return { valid: true };
-    } else if (lower.endsWith(".flac")) {
-      if (size < 16) return { valid: false, reason: "FLAC file too small" };
-      const head = latin1Decoder.decode(await readChunk(0, 4));
-      if (head !== "fLaC") {
-        return { valid: false, reason: "Missing fLaC magic header" };
-      }
-      return { valid: true };
-    } else if (lower.endsWith(".ogg") || lower.endsWith(".opus")) {
-      if (size < 28) return { valid: false, reason: "Ogg/Opus file too small" };
-      const head = latin1Decoder.decode(await readChunk(0, 4));
-      if (head !== "OggS") {
-        return { valid: false, reason: "Missing OggS magic header" };
-      }
-      return { valid: true };
-    } else if (lower.endsWith(".mp3")) {
-      if (size < 16) return { valid: false, reason: "MP3 file too small" };
-      const head = await readChunk(0, 3);
-      const isId3 = head[0] === 0x49 && head[1] === 0x44 && head[2] === 0x33;
-      const isSync = head[0] === 0xff && (head[1] & 0xe0) === 0xe0;
-      if (!isId3 && !isSync) {
-        return { valid: false, reason: "Missing ID3 or MP3 frame sync header" };
-      }
-      return { valid: true };
-    } else if (
-      lower.endsWith(".mp4") ||
-      lower.endsWith(".m4a") ||
-      lower.endsWith(".m4b") ||
-      lower.endsWith(".m4v")
-    ) {
-      if (size < 16) return { valid: false, reason: "MP4/M4A file too small" };
-      const ident = latin1Decoder.decode(await readChunk(4, 4));
-      if (
-        ident !== "ftyp" &&
-        ident !== "moov" &&
-        ident !== "mdat" &&
-        ident !== "wide" &&
-        ident !== "free"
-      ) {
-        return { valid: false, reason: "Missing ISO BMFF atom header" };
-      }
-      return { valid: true };
-    } else if (lower.endsWith(".wav")) {
-      if (size < 16) return { valid: false, reason: "WAV file too small" };
-      const head = await readChunk(0, 12);
-      const riff = latin1Decoder.decode(head.subarray(0, 4));
-      const wave = latin1Decoder.decode(head.subarray(8, 12));
-      if (riff !== "RIFF" || wave !== "WAVE") {
-        return { valid: false, reason: "Missing RIFF/WAVE header" };
-      }
-      return { valid: true };
-    } else if (lower.endsWith(".aiff") || lower.endsWith(".aif")) {
-      if (size < 16) return { valid: false, reason: "AIFF file too small" };
-      const head = await readChunk(0, 12);
-      const form = latin1Decoder.decode(head.subarray(0, 4));
-      const aiff = latin1Decoder.decode(head.subarray(8, 12));
-      if (form !== "FORM" || (aiff !== "AIFF" && aiff !== "AIFC")) {
-        return { valid: false, reason: "Missing FORM/AIFF header" };
-      }
-      return { valid: true };
-    } else if (lower.endsWith(".mkv") || lower.endsWith(".webm")) {
-      if (size < 16) return { valid: false, reason: "MKV/WebM file too small" };
-      const head = await readChunk(0, 4);
-      if (
-        head[0] !== 0x1a ||
-        head[1] !== 0x45 ||
-        head[2] !== 0xdf ||
-        head[3] !== 0xa3
-      ) {
-        return { valid: false, reason: "Missing EBML magic header" };
-      }
-      return { valid: true };
-    } else if (lower.endsWith(".avi")) {
-      if (size < 16) return { valid: false, reason: "AVI file too small" };
-      const head = await readChunk(0, 12);
-      const riff = latin1Decoder.decode(head.subarray(0, 4));
-      const avi = latin1Decoder.decode(head.subarray(8, 12));
-      if (riff !== "RIFF" || avi !== "AVI ") {
-        return { valid: false, reason: "Missing RIFF/AVI header" };
-      }
-      return { valid: true };
-    } else if (lower.endsWith(".mov")) {
-      if (size < 16) return { valid: false, reason: "MOV file too small" };
-      const ident = latin1Decoder.decode(await readChunk(4, 4));
-      if (
-        ident !== "ftyp" &&
-        ident !== "moov" &&
-        ident !== "mdat" &&
-        ident !== "wide" &&
-        ident !== "free"
-      ) {
-        return { valid: false, reason: "Missing QuickTime atom header" };
-      }
-      return { valid: true };
-    } else if (lower.endsWith(".aac")) {
-      if (size < 16) return { valid: false, reason: "AAC file too small" };
-      const head = await readChunk(0, 3);
-      const isAdts = head[0] === 0xff && (head[1] & 0xf0) === 0xf0;
-      const isId3 = head[0] === 0x49 && head[1] === 0x44 && head[2] === 0x33;
-      if (!isAdts && !isId3) {
-        return { valid: false, reason: "Missing ADTS/ID3 header on AAC" };
-      }
-      return { valid: true };
-    } else {
-      return { valid: true };
-    }
-  } finally {
-    file.close();
-  }
-
-  // Run pure-Deno / external deep checks after releasing `file`
-  if (pendingDeepCheck?.kind === "zip") {
-    if (pendingDeepCheck.isEpub) {
-      if (pendingDeepCheck.isEmptyArchive) {
-        return { valid: false, reason: "EPUB missing META-INF/container.xml" };
-      }
-      const hasContainer = await hasZipEntry(
-        filePath,
-        "META-INF/container.xml",
-        true,
-      );
-      if (hasContainer !== true) {
-        return {
-          valid: false,
-          reason: hasContainer === false
-            ? "EPUB missing META-INF/container.xml"
-            : "EPUB ZIP Central Directory unreadable",
-        };
-      }
-    }
-    if (!pendingDeepCheck.isEmptyArchive) {
-      const pureZip = workerPool
-        ? await workerPool.verifyZip(filePath)
-        : await verifyZipArchiveIntegrity(filePath);
-      if (!pureZip.unsupported) {
-        return { valid: pureZip.valid, reason: pureZip.reason };
-      }
-      return await testArchiveIntegrity("unzip", ["-tq", filePath]);
-    }
-    return { valid: true };
-  }
-  if (pendingDeepCheck?.kind === "tar") {
-    return await testArchiveIntegrity("tar", [pendingDeepCheck.flag, filePath]);
-  }
-  return { valid: true };
 }
 
 /**

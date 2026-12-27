@@ -6,9 +6,13 @@ import {
   doDownload,
   downloadItems,
   LiveTransferTracker,
+  recordEmbeddedCbzChecksum,
   runShellHook,
   verifyItems,
 } from "../../utils/download.ts";
+import { checkSignatureMatch } from "../../utils/checksums.ts";
+import { writeComicInfoSidecar } from "../../utils/sidecars.ts";
+import { crc32 } from "../../utils/zipReader.ts";
 import { MultiBarWrapper } from "../../utils/progressWrapper.ts";
 import { DownloadInfo, Options, Queues, Totals } from "../../types/general.ts";
 import { Checksums } from "../../types/bundle.ts";
@@ -597,4 +601,155 @@ Deno.test("LiveTransferTracker - live rolling speed, stale file_size reconciliat
   assert(doneSummary.startsWith("0 active | avg "), doneSummary);
   assert(doneSummary.includes("300 MB/300 MB | 0 failed"), doneSummary);
   assert(renderCalls >= 5);
+});
+
+Deno.test("embedComicInfo + recordEmbeddedCbzChecksum - prevents infinite re-download loop on subsequent sync & verify", async () => {
+  const dir = await Deno.makeTempDir();
+  const progress = new MultiBarWrapper({ quietTerminal: true });
+  try {
+    // Build a valid minimal CBZ containing 1 page image
+    const enc = new TextEncoder();
+    const pageBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+    const nameBytes = enc.encode("001.jpg");
+    const c = crc32(pageBytes);
+    const lh = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(lh.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint32(14, c, true);
+    lv.setUint32(18, pageBytes.length, true);
+    lv.setUint32(22, pageBytes.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lh.set(nameBytes, 30);
+    const cd = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint32(16, c, true);
+    cv.setUint32(20, pageBytes.length, true);
+    cv.setUint32(24, pageBytes.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cd.set(nameBytes, 46);
+    const eocd = new Uint8Array(22);
+    const ev = new DataView(eocd.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(8, 1, true);
+    ev.setUint16(10, 1, true);
+    ev.setUint32(12, cd.length, true);
+    ev.setUint32(16, lh.length + pageBytes.length, true);
+
+    const cbzBytes = new Uint8Array(
+      lh.length + pageBytes.length + cd.length + eocd.length,
+    );
+    cbzBytes.set(lh, 0);
+    cbzBytes.set(pageBytes, lh.length);
+    cbzBytes.set(cd, lh.length + pageBytes.length);
+    cbzBytes.set(eocd, lh.length + pageBytes.length + cd.length);
+
+    const cbzPath = join(dir, "Issue1.cbz");
+    await Deno.writeFile(cbzPath, cbzBytes);
+
+    const dl: DownloadInfo = {
+      name: "Issue #1",
+      bundle: "Comics Bundle",
+      publisher: "Indie",
+      gameKey: "gk1",
+      machineName: "issue_1",
+      fileName: "Issue1.cbz",
+      downloadPath: dir,
+      filePath: cbzPath,
+      url: new URL("https://cdn.example.com/Issue1.cbz"),
+      structName: "CBZ",
+      sha1: "1111111111111111111111111111111111111111", // original Humble API SHA-1
+      date: new Date("2026-01-01T00:00:00Z"),
+    };
+    const opts = {
+      downloadFolder: dir,
+      embedComicInfo: true,
+    } as Options;
+    const checksums: Record<string, Checksums> = {};
+
+    // Embed ComicInfo.xml in place and record post-embed checksum
+    const embedRes = await writeComicInfoSidecar(dl, true, true, false);
+    assertEquals(embedRes.cbzModified, true);
+    await recordEmbeddedCbzChecksum(dl, checksums, "Issue1.cbz", opts);
+    assertEquals(checksums["Issue1.cbz"].embeddedComicInfo, true);
+
+    // 1. checkSignatureMatch must recognize the embedded CBZ as valid (no re-download!)
+    const matched = await checkSignatureMatch(
+      dl,
+      checksums,
+      progress,
+      makeTotals(),
+      dir,
+    );
+    assertEquals(matched, true);
+
+    // 2. verifyItems must pass with 0 failures!
+    const totals = makeTotals();
+    const queues: Queues = {
+      fileCheck: newQueue(2),
+      orderInfo: newQueue(1),
+      downloads: newQueue(2),
+    };
+    verifyItems([dl], progress, checksums, queues, totals, undefined, opts);
+    await queues.fileCheck.done();
+    await queues.downloads.done();
+    assertEquals(totals.failedDownloads?.length ?? 0, 0);
+    assertEquals(totals.doneDownloads, 1);
+  } finally {
+    progress.stop();
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("downloadItems - fails fast on permanent HTTP 404 without wasting retry attempts", async () => {
+  const dir = await Deno.makeTempDir();
+  const origFetch = globalThis.fetch;
+  const progress = new MultiBarWrapper({ quietTerminal: true });
+  let fetchAttempts = 0;
+  try {
+    globalThis.fetch = () => {
+      fetchAttempts++;
+      return Promise.resolve(new Response("Not Found", { status: 404 }));
+    };
+    const dl: DownloadInfo = {
+      name: "Dead Link Book",
+      bundle: "Old Bundle",
+      gameKey: "gk_dead",
+      machineName: "dead_book",
+      fileName: "dead.epub",
+      downloadPath: dir,
+      filePath: join(dir, "dead.epub"),
+      url: new URL("https://cdn.example.com/dead.epub"),
+      structName: "EPUB",
+      date: new Date("2026-01-01T00:00:00Z"),
+    };
+    const totals = makeTotals();
+    const queues: Queues = {
+      fileCheck: newQueue(1),
+      orderInfo: newQueue(1),
+      downloads: newQueue(1),
+    };
+    downloadItems(
+      [dl],
+      progress,
+      {},
+      queues,
+      totals,
+      undefined,
+      { downloadFolder: dir, retries: 5 } as Options,
+    );
+    await queues.fileCheck.done();
+    await queues.downloads.done();
+
+    assertEquals(fetchAttempts, 1);
+    assertEquals(totals.failedDownloads?.length, 1);
+    assertEquals(totals.failedDownloads?.[0].permanent, true);
+  } finally {
+    progress.stop();
+    globalThis.fetch = origFetch;
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
 });

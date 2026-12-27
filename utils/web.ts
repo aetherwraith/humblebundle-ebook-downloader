@@ -31,7 +31,9 @@ import {
 import { globalRateLimitCoordinator } from "./streamProgress.ts";
 import {
   buildWebhookRequest,
+  sendAlertWebhook,
   sendCompletionWebhook as sendWebhookWithFetcher,
+  triggerMediaServerScans,
   WebhookFormat,
 } from "./webhooks.ts";
 
@@ -43,6 +45,8 @@ export {
   isMigratedPlatformKey,
   parseRscStream,
   resolveFlightRefs,
+  sendAlertWebhook,
+  triggerMediaServerScans,
 };
 export type { WebhookFormat };
 
@@ -990,6 +994,9 @@ export function convertLibraryItemToBundle(
     (Number.isFinite(earliestCreatedMs)
       ? new Date(earliestCreatedMs).toISOString()
       : new Date(0).toISOString());
+  const updatedIso = (item as unknown as { updatedAt?: string }).updatedAt ||
+    undefined;
+  const nowIso = new Date().toISOString();
 
   return {
     amount_spent: 0,
@@ -999,7 +1006,7 @@ export function convertLibraryItemToBundle(
         ? Category.Subscriptioncontent
         : Category.Bundle,
       machine_name: slugifyMachineName(item.title),
-      empty_tpkds: unredeemedKeyItems as unknown as { [key: string]: string[] },
+      empty_tpkds: unredeemedKeyItems,
       post_purchase_text: "",
       human_name: item.title,
       partial_gift_enabled: false,
@@ -1007,6 +1014,8 @@ export function convertLibraryItemToBundle(
     gamekey: gameKey,
     uid: item.id,
     created: createdIso,
+    ...(updatedIso ? { updated_at: updatedIso } : {}),
+    synced_at: nowIso,
     missed_credit: null,
     subproducts,
     total_choices: 0,
@@ -1048,6 +1057,11 @@ export async function fetchBundleDetails(
     );
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
+      if (response.status === 401 || response.status === 403) {
+        throw new AuthError(
+          `Authentication failed fetching bundle ${gameKey}: HTTP ${response.status} ${response.statusText}`,
+        );
+      }
       throw new Error(
         `Failed to fetch bundle details for ${gameKey}: HTTP ${response.status} ${response.statusText}`,
       );
@@ -1741,38 +1755,13 @@ export async function getAllBundles(
   totals: Totals,
   queues: Queues,
   progress: MultiBarWrapper,
+  preloadedDiskBundles?: Bundle[],
+  signal?: AbortSignal,
 ): Promise<Bundle[]> {
-  const diskMain = await readJsonFile<Bundle[]>(
-    options.downloadFolder,
-    "bundles.json",
-  );
+  const diskMain = preloadedDiskBundles !== undefined
+    ? preloadedDiskBundles
+    : await readJsonFile<Bundle[]>(options.downloadFolder, "bundles.json");
   const existingDiskBundles: Bundle[] = Array.isArray(diskMain) ? diskMain : [];
-
-  const diskLegacy = await readJsonFile<Bundle[]>(
-    options.downloadFolder,
-    "bundles.legacy.json",
-  );
-  const existingLegacyArchive: Bundle[] = Array.isArray(diskLegacy)
-    ? diskLegacy
-    : [];
-
-  // Pool of any legacy non-UUID bundles from either `bundles.legacy.json` or `bundles.json`
-  const legacyPoolMap = new Map<string, Bundle>();
-  for (const b of existingLegacyArchive) {
-    if (b?.gamekey && !isMigratedPlatformKey(b.gamekey)) {
-      legacyPoolMap.set(b.gamekey, b);
-    }
-  }
-  let diskMainHadLegacy = false;
-  for (const b of existingDiskBundles) {
-    if (b?.gamekey && !isMigratedPlatformKey(b.gamekey)) {
-      diskMainHadLegacy = true;
-      if (!legacyPoolMap.has(b.gamekey)) {
-        legacyPoolMap.set(b.gamekey, b);
-      }
-    }
-  }
-  const legacyPool = [...legacyPoolMap.values()];
 
   function sortBundlesByCreatedDesc(bundles: Bundle[]): Bundle[] {
     const times = new Map<Bundle, number>();
@@ -1781,16 +1770,6 @@ export async function getAllBundles(
     }
     return bundles.sort((a, b) => (times.get(b) ?? 0) - (times.get(a) ?? 0));
   }
-
-  const priorMigratedByKey = new Map<string, Bundle>();
-  for (const b of existingDiskBundles) {
-    if (b?.gamekey && isMigratedPlatformKey(b.gamekey)) {
-      priorMigratedByKey.set(b.gamekey.toLowerCase(), b);
-    }
-  }
-  const cachedBundles: Bundle[] = options.forceUpdate
-    ? []
-    : [...priorMigratedByKey.values()];
 
   const targetBundleKeys = parseBundleKeys(options.bundleKey);
   const rawRequestedKeys = (options.bundleKey ?? [])
@@ -1832,6 +1811,43 @@ export async function getAllBundles(
     );
     return sortBundlesByCreatedDesc(offlineBundles);
   }
+
+  // Defer reading `bundles.legacy.json` until we actually need a live catalog sync
+  const diskLegacy = await readJsonFile<Bundle[]>(
+    options.downloadFolder,
+    "bundles.legacy.json",
+  );
+  const existingLegacyArchive: Bundle[] = Array.isArray(diskLegacy)
+    ? diskLegacy
+    : [];
+
+  // Pool of any legacy non-UUID bundles from either `bundles.legacy.json` or `bundles.json`
+  const legacyPoolMap = new Map<string, Bundle>();
+  for (const b of existingLegacyArchive) {
+    if (b?.gamekey && !isMigratedPlatformKey(b.gamekey)) {
+      legacyPoolMap.set(b.gamekey, b);
+    }
+  }
+  let diskMainHadLegacy = false;
+  for (const b of existingDiskBundles) {
+    if (b?.gamekey && !isMigratedPlatformKey(b.gamekey)) {
+      diskMainHadLegacy = true;
+      if (!legacyPoolMap.has(b.gamekey)) {
+        legacyPoolMap.set(b.gamekey, b);
+      }
+    }
+  }
+  const legacyPool = [...legacyPoolMap.values()];
+
+  const priorMigratedByKey = new Map<string, Bundle>();
+  for (const b of existingDiskBundles) {
+    if (b?.gamekey && isMigratedPlatformKey(b.gamekey)) {
+      priorMigratedByKey.set(b.gamekey.toLowerCase(), b);
+    }
+  }
+  const cachedBundles: Bundle[] = options.forceUpdate
+    ? []
+    : [...priorMigratedByKey.values()];
   const allTargetsAreExplicitUuids = rawRequestedKeys.length > 0 &&
     rawRequestedKeys.every((k) => isMigratedPlatformKey(k));
 
@@ -1882,7 +1898,11 @@ export async function getAllBundles(
             "",
         );
         if (Number.isFinite(metaTs)) {
-          liveMetaUpdatedAtById.set(id.toLowerCase(), metaTs);
+          const lk = id.toLowerCase();
+          const prevTs = liveMetaUpdatedAtById.get(lk) ?? -Infinity;
+          if (metaTs > prevTs) {
+            liveMetaUpdatedAtById.set(lk, metaTs);
+          }
         }
         if (
           item.type === "download_drm_free" ||
@@ -1937,26 +1957,42 @@ export async function getAllBundles(
   const checkpointPath = options.downloadFolder
     ? resolve(options.downloadFolder, "bundles.checkpoint.ndjson")
     : undefined;
-  if (checkpointPath && !options.forceUpdate) {
-    try {
-      const rawJournal = await Deno.readTextFile(checkpointPath);
-      for (const line of rawJournal.split(/\r?\n/)) {
-        if (!line.trim()) continue;
-        try {
-          const recovered = JSON.parse(line) as Bundle;
-          if (recovered?.gamekey && isMigratedPlatformKey(recovered.gamekey)) {
-            const lk = recovered.gamekey.toLowerCase();
-            if (!priorMigratedByKey.has(lk)) {
-              priorMigratedByKey.set(lk, recovered);
-              cachedBundles.push(recovered);
-            }
-          }
-        } catch {
-          // Ignore trailing partial journal line
+  let recoveredFromCheckpoint = 0;
+  if (checkpointPath) {
+    if (options.forceUpdate && !options.dryRun) {
+      await Deno.remove(checkpointPath).catch(() => {});
+    } else if (!options.forceUpdate) {
+      try {
+        const rawJournal = await Deno.readTextFile(checkpointPath);
+        const cachedIndexByKey = new Map<string, number>();
+        for (let i = 0; i < cachedBundles.length; i++) {
+          cachedIndexByKey.set(cachedBundles[i].gamekey.toLowerCase(), i);
         }
+        for (const line of rawJournal.split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          try {
+            const recovered = JSON.parse(line) as Bundle;
+            if (
+              recovered?.gamekey && isMigratedPlatformKey(recovered.gamekey)
+            ) {
+              const lk = recovered.gamekey.toLowerCase();
+              priorMigratedByKey.set(lk, recovered);
+              const existingIdx = cachedIndexByKey.get(lk);
+              if (existingIdx !== undefined) {
+                cachedBundles[existingIdx] = recovered;
+              } else {
+                cachedIndexByKey.set(lk, cachedBundles.length);
+                cachedBundles.push(recovered);
+              }
+              recoveredFromCheckpoint++;
+            }
+          } catch {
+            // Ignore trailing partial journal line
+          }
+        }
+      } catch {
+        // No checkpoint journal exists
       }
-    } catch {
-      // No checkpoint journal exists
     }
   }
 
@@ -2000,11 +2036,14 @@ export async function getAllBundles(
       }
       if (options.update) {
         const liveUpdatedMs = liveMetaUpdatedAtById.get(lowerId);
-        const cachedCreatedMs = Date.parse(existing.created) || 0;
+        const cachedAnchorMs = Math.max(
+          Date.parse(existing.updated_at || "") || 0,
+          Date.parse(existing.synced_at || "") || 0,
+          Date.parse(existing.created || "") || 0,
+        );
         if (
           liveUpdatedMs !== undefined &&
-          cachedCreatedMs > 0 &&
-          liveUpdatedMs > cachedCreatedMs + 60_000
+          liveUpdatedMs > cachedAnchorMs + 60_000
         ) {
           return true;
         }
@@ -2052,8 +2091,10 @@ export async function getAllBundles(
         .catch(() => {});
     };
 
+    let authErrorCaught: AuthError | undefined;
     for (const bundleId of idsToFetch) {
       queues.orderInfo.add(async () => {
+        if (signal?.aborted || authErrorCaught) return;
         try {
           let bundleDetails: Bundle;
           try {
@@ -2061,6 +2102,7 @@ export async function getAllBundles(
               BASE_URL,
               bundleId,
               headers,
+              signal,
             );
           } catch (fetchErr) {
             if (
@@ -2073,14 +2115,25 @@ export async function getAllBundles(
                 BASE_URL,
                 `group/${bundleId}`,
                 headers,
+                signal,
               );
             } else {
               throw fetchErr;
             }
           }
+          const liveTs = liveMetaUpdatedAtById.get(bundleId.toLowerCase());
+          if (liveTs !== undefined) {
+            bundleDetails.updated_at = new Date(liveTs).toISOString();
+          }
+          bundleDetails.synced_at = new Date().toISOString();
           liveBundles.push(bundleDetails);
           appendToCheckpoint(bundleDetails);
         } catch (err) {
+          if (signal?.aborted) return;
+          if (err instanceof AuthError) {
+            authErrorCaught = err;
+            return;
+          }
           const priorCached = priorMigratedByKey.get(bundleId.toLowerCase());
           if (priorCached) {
             liveBundles.push(priorCached);
@@ -2106,6 +2159,9 @@ export async function getAllBundles(
     await journalChain;
     progressBar.stop();
     progress.remove(progressBar);
+    if (authErrorCaught) {
+      throw authErrorCaught;
+    }
   }
 
   enrichMigratedBundlesFromLegacy(liveBundles, legacyPool);
@@ -2138,11 +2194,14 @@ export async function getAllBundles(
 
   const combinedBundles = [...liveBundles, ...filteredLegacy];
 
-  if (!options.dryRun && (idsToFetch.length > 0 || diskMainHadLegacy)) {
+  if (
+    !options.dryRun &&
+    (idsToFetch.length > 0 || diskMainHadLegacy || recoveredFromCheckpoint > 0)
+  ) {
     if (targetBundleKeys || !isCompleteLiveCatalog) {
       const mergedMap = new Map<string, Bundle>();
       for (const b of existingDiskBundles) {
-        if (b.gamekey) {
+        if (b.gamekey && isMigratedPlatformKey(b.gamekey)) {
           mergedMap.set(b.gamekey.toLowerCase(), b);
         }
       }
@@ -2400,7 +2459,27 @@ export function sendCompletionWebhook(
   progress?: MultiBarWrapper,
   customHeaders?: string[],
   webhookFormat: WebhookFormat = "generic",
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  // Isolate third-party webhooks from Humble's `globalRateLimitCoordinator`
+  const isolatedFetch = async (url: string, init: RequestInit) => {
+    const reqInit: RequestInit = {
+      ...init,
+      signal: signal ?? AbortSignal.timeout(15_000),
+    };
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(url, reqInit);
+        if (res.ok || res.status < 500) return res;
+        await res.body?.cancel().catch(() => {});
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (lastErr) throw lastErr;
+    return await fetch(url, reqInit);
+  };
   return sendWebhookWithFetcher(
     webhookUrl,
     command,
@@ -2408,7 +2487,7 @@ export function sendCompletionWebhook(
     progress,
     customHeaders,
     webhookFormat,
-    (url, init) => fetchWithRetry(url, init, 2),
+    isolatedFetch,
   );
 }
 

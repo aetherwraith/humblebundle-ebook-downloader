@@ -13,6 +13,8 @@ import {
   parseRscStream,
   refreshDownloadUrl,
   resolveFlightRefs,
+  sendAlertWebhook,
+  triggerMediaServerScans,
 } from "../../utils/web.ts";
 import { normalizeBundleKey, parseCookieInput } from "../../utils/generic.ts";
 import { DownloadInfo, Options } from "../../types/general.ts";
@@ -531,4 +533,61 @@ Deno.test("rscFlight - preserves literal T text chunks starting with '$' without
   >;
   assertEquals(resolved.promo, "$5 off");
   assertEquals(resolved.ref, { ok: true });
+});
+
+Deno.test("webhooks - sendAlertWebhook & triggerMediaServerScans post formatted alerts and scan triggers", async () => {
+  const calls: Array<
+    { url: string; method: string; headers: Headers; body: string }
+  > = [];
+  const mockFetch = (url: string, init: RequestInit) => {
+    calls.push({
+      url,
+      method: init.method ?? "GET",
+      headers: new Headers(init.headers),
+      body: typeof init.body === "string" ? init.body : "",
+    });
+    return Promise.resolve(new Response("ok", { status: 200 }));
+  };
+
+  const alertOk = await sendAlertWebhook(
+    "https://hooks.example.test/discord",
+    "Cookie Expiring",
+    "Expires in 12h",
+    undefined,
+    ["X-Custom: abc"],
+    "discord",
+    mockFetch,
+  );
+  assertEquals(alertOk, true);
+  assertEquals(calls.length, 1);
+  assertEquals(calls[0].headers.get("X-Custom"), "abc");
+  assertEquals(
+    JSON.parse(calls[0].body).content.includes("Cookie Expiring"),
+    true,
+  );
+
+  const scanCount = await triggerMediaServerScans(
+    {
+      komga: "http://komga.local:25600|lib-1|k-api-key",
+      kavita: "http://kavita.local:5000|42|kav-key",
+      abs: "http://abs.local:13378|abs-lib|abs-token",
+    },
+    undefined,
+    mockFetch,
+  );
+  assertEquals(scanCount, 3);
+  assertEquals(
+    calls[1].url,
+    "http://komga.local:25600/api/v1/libraries/lib-1/scan",
+  );
+  assertEquals(calls[1].headers.get("X-API-Key"), "k-api-key");
+  assertEquals(
+    calls[2].url,
+    "http://kavita.local:5000/api/Library/scan?libraryId=42",
+  );
+  assertEquals(
+    calls[3].url,
+    "http://abs.local:13378/api/libraries/abs-lib/scan",
+  );
+  assertEquals(calls[3].headers.get("Authorization"), "Bearer abs-token");
 });

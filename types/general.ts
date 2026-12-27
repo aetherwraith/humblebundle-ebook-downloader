@@ -9,6 +9,9 @@ export interface FailedDownload {
   filePath?: string;
   statusCode?: number;
   lastFailedAt?: string;
+  attempts?: number;
+  permanent?: boolean;
+  nextRetryAfter?: string;
 }
 
 /**
@@ -155,6 +158,16 @@ export interface Options extends Record<string, unknown> {
   port?: number;
   host?: string;
   sqlite?: boolean;
+  hashParallel?: number;
+  requireExistingCache?: boolean;
+  serveAuth?: string;
+  ui?: boolean;
+  webhookOnChange?: boolean;
+  rateLimitSchedule?: string;
+  watchRetryFailed?: boolean;
+  notifyKomga?: string;
+  notifyKavita?: string;
+  notifyAbs?: string;
 }
 
 /**

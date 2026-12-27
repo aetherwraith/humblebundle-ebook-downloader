@@ -98,5 +98,130 @@ Deno.test("opdsServer - serves HTML index, OPDS 1.2 feed with local covers & ?q=
       new Request("http://127.0.0.1:8080/files/..%2F..%2Fetc%2Fpasswd"),
     );
     assertEquals(traversalRes.status, 403);
+
+    // 6. Strict allowlist blocks internal cache files (bundles.json, options.json, etc.)
+    await Deno.writeTextFile(join(dir, "bundles.json"), '[{"secret":true}]');
+    const secretRes = await handler(
+      new Request("http://127.0.0.1:8080/files/bundles.json"),
+    );
+    assertEquals(secretRes.status, 403);
+
+    // 7. Suffix range, unsatisfiable 416, HEAD, 405, and ETag/304
+    const suffixRes = await handler(
+      new Request("http://127.0.0.1:8080/files/SciFi%20Bundle/Dune.epub", {
+        headers: { range: "bytes=-4" },
+      }),
+    );
+    assertEquals(suffixRes.status, 206);
+    assertEquals(suffixRes.headers.get("content-range"), "bytes 12-15/16");
+    assertEquals(await suffixRes.text(), "CDEF");
+
+    const badRangeRes = await handler(
+      new Request("http://127.0.0.1:8080/files/SciFi%20Bundle/Dune.epub", {
+        headers: { range: "bytes=999-1000" },
+      }),
+    );
+    assertEquals(badRangeRes.status, 416);
+    assertEquals(badRangeRes.headers.get("content-range"), "bytes */16");
+
+    const headRes = await handler(
+      new Request("http://127.0.0.1:8080/files/SciFi%20Bundle/Dune.epub", {
+        method: "HEAD",
+      }),
+    );
+    assertEquals(headRes.status, 200);
+    assertEquals(await headRes.text(), "");
+    const etag = headRes.headers.get("etag");
+    assert(Boolean(etag));
+
+    const notModRes = await handler(
+      new Request("http://127.0.0.1:8080/files/SciFi%20Bundle/Dune.epub", {
+        headers: { "if-none-match": etag! },
+      }),
+    );
+    assertEquals(notModRes.status, 304);
+
+    const methodRes = await handler(
+      new Request("http://127.0.0.1:8080/opds.xml", { method: "DELETE" }),
+    );
+    assertEquals(methodRes.status, 405);
+
+    // 8. OPDS 1.2 Navigation feeds & OpenSearch descriptor
+    for (
+      const path of [
+        "/opds/nav.xml",
+        "/opds/bundles.xml",
+        "/opds/publishers.xml",
+        "/opds/formats.xml",
+        "/opensearch.xml",
+      ]
+    ) {
+      const res = await handler(new Request(`http://127.0.0.1:8080${path}`));
+      assertEquals(res.status, 200);
+      const body = await res.text();
+      assert(body.includes("<?xml"));
+    }
+
+    // 9. --serve-auth (Basic & Bearer) + --ui control plane (/api/status, POST /api/cookies)
+    let updatedCookiePath = "";
+    const authUiHandler = createOpdsHttpHandler(items, dir, localCovers, {
+      serveAuth: "admin:s3cret",
+      enableUi: true,
+      onCookiesUpdated: (p) => {
+        updatedCookiePath = p;
+      },
+    });
+    const unauthRes = await authUiHandler(
+      new Request("http://127.0.0.1:8080/opds.xml"),
+    );
+    assertEquals(unauthRes.status, 401);
+
+    const basicHeader = `Basic ${btoa("admin:s3cret")}`;
+    const statusRes = await authUiHandler(
+      new Request("http://127.0.0.1:8080/api/status", {
+        headers: { authorization: basicHeader },
+      }),
+    );
+    assertEquals(statusRes.status, 200);
+    const statusJson = await statusRes.json();
+    assertEquals(statusJson.items, 1);
+    assertEquals(statusJson.ui, true);
+
+    const cookiePostRes = await authUiHandler(
+      new Request("http://127.0.0.1:8080/api/cookies", {
+        method: "POST",
+        headers: {
+          authorization: basicHeader,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          cookies: '_simpleauth_sess="fresh_token_123"',
+        }),
+      }),
+    );
+    assertEquals(cookiePostRes.status, 200);
+    assert(updatedCookiePath.endsWith("cookie.txt"));
+    const savedCookie = await Deno.readTextFile(join(dir, "cookie.txt"));
+    assert(savedCookie.includes("fresh_token_123"));
+
+    // Bearer token auth mode
+    const bearerHandler = createOpdsHttpHandler(items, dir, localCovers, {
+      serveAuth: "my-bearer-token",
+    });
+    assertEquals(
+      (await bearerHandler(new Request("http://127.0.0.1:8080/opds.xml")))
+        .status,
+      401,
+    );
+    assertEquals(
+      (
+        await bearerHandler(
+          new Request("http://127.0.0.1:8080/opds.xml", {
+            headers: { authorization: "Bearer my-bearer-token" },
+          }),
+        )
+      ).status,
+      200,
+    );
   });
 });

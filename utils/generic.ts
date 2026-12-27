@@ -104,9 +104,10 @@ interface NetscapeCookieRecord {
 export const MAX_VALID_EPOCH_SECONDS = 8_640_000_000_000;
 
 export function isHumbleDomain(host: string): boolean {
-  const normalized = host.trim().toLowerCase().replace(/^\.+/, "");
+  const raw = host.trim().toLowerCase();
+  const normalized = raw.replace(/^\.+/, "");
   return normalized === "humblebundle.com" ||
-    normalized.endsWith(".humblebundle.com");
+    normalized === "www.humblebundle.com";
 }
 
 export function isAuthCookieName(name: string): boolean {
@@ -991,8 +992,10 @@ export function resolveOutputTemplate(
 
 export interface CompiledItemFilters {
   hasSubsetFilter: boolean;
+  hasPublisherFilter: boolean;
   matchesBundleKey: (gameKey: string) => boolean;
   matchesText: (...candidates: (string | undefined)[]) => boolean;
+  matchesExclude: (...candidates: (string | undefined)[]) => boolean;
   matchesPublisher: (publisher?: string) => boolean;
   matchesSize: (fileSize?: number) => boolean;
   matchesDate: (date: Date) => boolean;
@@ -1081,9 +1084,16 @@ export function compileItemFilters(
   options: Partial<Options>,
 ): CompiledItemFilters {
   const bundleKeySet = parseBundleKeys(options.bundleKey);
-  const filterMatch = createFilterMatcher(options.filter);
-  const excludeMatch = createExcludeMatcher(options.exclude);
-  const publisherMatch = createFilterMatcher(options.publisher);
+  const hasFilter = Boolean(options.filter?.trim());
+  const hasExclude = Boolean(options.exclude?.trim());
+  const hasPublisher = Boolean(options.publisher?.trim());
+  const filterMatch = hasFilter ? createFilterMatcher(options.filter) : null;
+  const excludeMatch = hasExclude
+    ? createExcludeMatcher(options.exclude)
+    : null;
+  const publisherMatch = hasPublisher
+    ? createFilterMatcher(options.publisher)
+    : null;
   const maxBytes = parseSize(options.maxSize);
   const minBytes = parseSize(options.minSize);
   const sinceDate = parseDateOption(options.since, false);
@@ -1091,19 +1101,30 @@ export function compileItemFilters(
 
   return {
     hasSubsetFilter: hasSubsetFilter(options),
-    matchesBundleKey: (gameKey: string) =>
-      !bundleKeySet || bundleKeySet.has(gameKey.toLowerCase()),
-    matchesText: (...candidates: (string | undefined)[]) =>
-      filterMatch(...candidates) && !excludeMatch(...candidates),
-    matchesPublisher: (publisher?: string) =>
-      !options.publisher?.trim() || publisherMatch(publisher),
-    matchesSize: (fileSize?: number) => {
-      if (fileSize === undefined) return true;
-      if (maxBytes !== undefined && fileSize > maxBytes) return false;
-      if (minBytes !== undefined && fileSize < minBytes) return false;
-      return true;
-    },
-    matchesDate: (date: Date) => {
+    hasPublisherFilter: hasPublisher,
+    matchesBundleKey: bundleKeySet
+      ? (gameKey: string) => bundleKeySet.has(gameKey.toLowerCase())
+      : () => true,
+    matchesText: (!filterMatch && !excludeMatch)
+      ? () => true
+      : (...candidates: (string | undefined)[]) =>
+        (!filterMatch || filterMatch(...candidates)) &&
+        (!excludeMatch || !excludeMatch(...candidates)),
+    matchesExclude: excludeMatch
+      ? (...candidates: (string | undefined)[]) => excludeMatch(...candidates)
+      : () => false,
+    matchesPublisher: publisherMatch
+      ? (publisher?: string) => publisherMatch(publisher)
+      : () => true,
+    matchesSize: (maxBytes === undefined && minBytes === undefined)
+      ? () => true
+      : (fileSize?: number) => {
+        if (fileSize === undefined) return true;
+        if (maxBytes !== undefined && fileSize > maxBytes) return false;
+        if (minBytes !== undefined && fileSize < minBytes) return false;
+        return true;
+      },
+    matchesDate: (!sinceDate && !beforeDate) ? () => true : (date: Date) => {
       if (sinceDate && date < sinceDate) return false;
       if (beforeDate && date > beforeDate) return false;
       return true;
