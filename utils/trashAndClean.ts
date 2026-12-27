@@ -4,7 +4,6 @@ import { getChecksumCacheKey, SIDECAR_EXTENSIONS } from "./checksums.ts";
 import { logFileName } from "./constants.ts";
 import {
   ensureDirCached,
-  getRawChecksumCache,
   LOCK_FILE_NAME,
   normalizeFsKey,
   readJsonFile,
@@ -28,7 +27,10 @@ import {
   progressLog,
 } from "./progressWrapper.ts";
 import { getPlaylistPathForFolder, isAudioFile } from "./sidecars.ts";
-import { SQLITE_CATALOG_FILENAME } from "./sqliteCatalog.ts";
+import {
+  SQLITE_CATALOG_FILENAME,
+  unwrapChecksumsMap,
+} from "./sqliteCatalog.ts";
 import { Checksums } from "../types/bundle.ts";
 import { DownloadInfo, Options, Totals } from "../types/general.ts";
 
@@ -250,7 +252,7 @@ export async function clean(
     );
   }
 
-  for (const key of Object.keys(getRawChecksumCache(checksums))) {
+  for (const key of Object.keys(unwrapChecksumsMap(checksums))) {
     if (!allowedCacheKeys.has(key.toLowerCase())) {
       progressDebug(progress, `Removing checksum from cache: ${key}`);
       totals.removedChecksums += 1;

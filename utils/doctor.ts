@@ -1,6 +1,5 @@
 import { cyan, green, red, yellow } from "@std/fmt/colors";
 import { resolve } from "@std/path";
-import { cacheFileName, optionsFileName } from "./constants.ts";
 import { formatBytes } from "./formatNumbers.ts";
 import {
   isProcessAlive,
@@ -207,11 +206,10 @@ export async function runDoctorDiagnostics(
 
   const applyFix = requestedFix && !activeLiveLock;
 
-  // 4. JSON state files integrity (quarantine corrupt files to `.corrupt.bak` under `--fix`)
+  // 4. Optional legacy JSON state files integrity (quarantine corrupt files to `.corrupt.bak` under `--fix`)
   const jsonChecks: Array<{ file: string; expectArray?: boolean }> = [
-    { file: cacheFileName },
+    { file: "checksums.json" },
     { file: "bundles.json", expectArray: true },
-    { file: optionsFileName },
     { file: "failed.json", expectArray: true },
   ];
   for (const jc of jsonChecks) {

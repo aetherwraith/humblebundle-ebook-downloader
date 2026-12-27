@@ -162,14 +162,35 @@ Deno.test("opdsServer - serves HTML index, OPDS 1.2 feed with local covers & ?q=
       assert(body.includes("<?xml"));
     }
 
-    // 9. --serve-auth (Basic & Bearer) + --ui control plane (/api/status, POST /api/cookies)
+    // 9. --serve-auth (Basic & Bearer) + --ui control plane (/api/status, POST /api/cookies, POST /api/jobs)
     let updatedCookiePath = "";
+    let activeJob: {
+      running: boolean;
+      action?: "sync" | "verify" | "repair" | "sidecars";
+    } = {
+      running: false,
+    };
     const authUiHandler = createOpdsHttpHandler(items, dir, localCovers, {
       serveAuth: "admin:s3cret",
       enableUi: true,
       onCookiesUpdated: (p) => {
         updatedCookiePath = p;
       },
+      onStartJob: (action) => {
+        if (activeJob.running) {
+          return Promise.resolve({ ok: false, message: "Already running" });
+        }
+        activeJob = { running: true, action };
+        return Promise.resolve({ ok: true, message: `Started ${action}` });
+      },
+      onCancelJob: () => {
+        if (!activeJob.running) {
+          return { ok: false, message: "No active job" };
+        }
+        activeJob = { running: false };
+        return { ok: true, message: "Cancelled" };
+      },
+      getActiveJob: () => activeJob,
     });
     const unauthRes = await authUiHandler(
       new Request("http://127.0.0.1:8080/opds.xml"),
@@ -186,6 +207,38 @@ Deno.test("opdsServer - serves HTML index, OPDS 1.2 feed with local covers & ?q=
     const statusJson = await statusRes.json();
     assertEquals(statusJson.items, 1);
     assertEquals(statusJson.ui, true);
+    assertEquals(statusJson.activeJob.running, false);
+
+    // Start, overlap-reject (409), and cancel a Web UI job
+    const startJobRes = await authUiHandler(
+      new Request("http://127.0.0.1:8080/api/jobs", {
+        method: "POST",
+        headers: {
+          authorization: basicHeader,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ action: "verify" }),
+      }),
+    );
+    assertEquals(startJobRes.status, 202);
+    const overlapRes = await authUiHandler(
+      new Request("http://127.0.0.1:8080/api/jobs", {
+        method: "POST",
+        headers: {
+          authorization: basicHeader,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ action: "sync" }),
+      }),
+    );
+    assertEquals(overlapRes.status, 409);
+    const cancelRes = await authUiHandler(
+      new Request("http://127.0.0.1:8080/api/jobs/cancel", {
+        method: "POST",
+        headers: { authorization: basicHeader },
+      }),
+    );
+    assertEquals(cancelRes.status, 200);
 
     const cookiePostRes = await authUiHandler(
       new Request("http://127.0.0.1:8080/api/cookies", {

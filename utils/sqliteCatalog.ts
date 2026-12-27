@@ -1,15 +1,25 @@
 import { DatabaseSync } from "node:sqlite";
 import { resolve } from "@std/path";
-import { ensureDirCached, getRawChecksumCache } from "./fsStore.ts";
+import { ensureDirCached, readJsonFile } from "./fsStore.ts";
 import { compileItemFilters, isMigratedPlatformKey } from "./generic.ts";
 import { crc32 } from "./hasher.ts";
 import { Bundle, Checksums } from "../types/bundle.ts";
-import { DownloadInfo, Options } from "../types/general.ts";
+import { DownloadInfo, FailedDownload, Options } from "../types/general.ts";
 import { Trove } from "../types/trove.ts";
 
 export const SQLITE_CATALOG_FILENAME = "library.db";
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const utf8Encoder = new TextEncoder();
+
+export function getFailedEntryMatchKey(
+  item: Pick<FailedDownload, "bundle" | "fileName" | "gameKey" | "machineName">,
+): string {
+  if (item.gameKey && item.machineName) {
+    return `${item.gameKey}::${item.machineName}::${item.fileName}`
+      .toLowerCase();
+  }
+  return `${item.bundle}::${item.fileName}`.toLowerCase();
+}
 
 function computeBundleDigest(bundle: Bundle): string {
   const summary = JSON.stringify({
@@ -34,6 +44,131 @@ function computeBundleDigest(bundle: Bundle): string {
   return crc32(utf8Encoder.encode(summary)).toString(16);
 }
 
+/**
+ * Lightweight dirty-key tracker for an in-memory `Record<string, Checksums>` map
+ * backed by SQLite so flushes only execute row-level `UPSERT`/`DELETE` statements
+ * for modified keys instead of rewriting the entire catalog.
+ */
+const DIRTY_KEYS_SYM = Symbol("sqliteDirtyChecksumKeys");
+const DELETED_KEYS_SYM = Symbol("sqliteDeletedChecksumKeys");
+const RAW_TARGET_SYM = Symbol("sqliteRawChecksumTarget");
+const ENTRY_UNWRAP_SYM = Symbol("sqliteChecksumEntryUnwrap");
+const BLOCKED_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+type TrackedChecksumRecord = Record<string, Checksums> & {
+  [DIRTY_KEYS_SYM]?: Set<string>;
+  [DELETED_KEYS_SYM]?: Set<string>;
+  [RAW_TARGET_SYM]?: Record<string, Checksums>;
+};
+
+export function unwrapChecksumsMap(
+  checksums: Record<string, Checksums>,
+): Record<string, Checksums> {
+  return (checksums as TrackedChecksumRecord)[RAW_TARGET_SYM] ?? checksums;
+}
+
+export function getDirtyChecksumChanges(
+  checksums: Record<string, Checksums>,
+): { dirty: Set<string>; deleted: Set<string> } | undefined {
+  const tracked = checksums as TrackedChecksumRecord;
+  if (!tracked[DIRTY_KEYS_SYM] || !tracked[DELETED_KEYS_SYM]) return undefined;
+  return {
+    dirty: tracked[DIRTY_KEYS_SYM]!,
+    deleted: tracked[DELETED_KEYS_SYM]!,
+  };
+}
+
+export function hasDirtyChecksumChanges(
+  checksums: Record<string, Checksums>,
+): boolean {
+  const changes = getDirtyChecksumChanges(checksums);
+  if (!changes) return Object.keys(checksums).length > 0;
+  return changes.dirty.size > 0 || changes.deleted.size > 0;
+}
+
+export function createTrackedChecksumMap(
+  initial: Record<string, Checksums> = {},
+): Record<string, Checksums> {
+  const target: Record<string, Checksums> = Object.create(null);
+  for (const [k, v] of Object.entries(initial)) {
+    if (BLOCKED_PROTO_KEYS.has(k) || !v || typeof v !== "object") continue;
+    target[k] = v;
+  }
+
+  const dirtyKeys = new Set<string>();
+  const deletedKeys = new Set<string>();
+  const entryProxies = new WeakMap<Checksums, Checksums>();
+
+  const markDirty = (key: string) => {
+    deletedKeys.delete(key);
+    dirtyKeys.add(key);
+  };
+
+  const wrapEntry = (key: string, entry: Checksums): Checksums => {
+    const existing = entryProxies.get(entry);
+    if (existing) return existing;
+    const proxy = new Proxy(entry, {
+      get(obj, prop, receiver) {
+        if (prop === ENTRY_UNWRAP_SYM) return obj;
+        return Reflect.get(obj, prop, receiver);
+      },
+      set(obj, prop, value, receiver) {
+        const prev = Reflect.get(obj, prop, receiver);
+        const ok = Reflect.set(obj, prop, value, receiver);
+        if (ok && prev !== value) markDirty(key);
+        return ok;
+      },
+      deleteProperty(obj, prop) {
+        const had = Object.prototype.hasOwnProperty.call(obj, prop);
+        const ok = Reflect.deleteProperty(obj, prop);
+        if (ok && had) markDirty(key);
+        return ok;
+      },
+    });
+    entryProxies.set(entry, proxy);
+    return proxy;
+  };
+
+  return new Proxy(target, {
+    get(obj, prop, receiver) {
+      if (prop === DIRTY_KEYS_SYM) return dirtyKeys;
+      if (prop === DELETED_KEYS_SYM) return deletedKeys;
+      if (prop === RAW_TARGET_SYM) return obj;
+      if (typeof prop === "string" && BLOCKED_PROTO_KEYS.has(prop)) {
+        return undefined;
+      }
+      const val = Reflect.get(obj, prop, receiver);
+      if (typeof prop === "string" && val && typeof val === "object") {
+        return wrapEntry(prop, val as Checksums);
+      }
+      return val;
+    },
+    set(obj, prop, value, receiver) {
+      if (typeof prop === "string" && BLOCKED_PROTO_KEYS.has(prop)) {
+        return false;
+      }
+      const rawVal = value && typeof value === "object"
+        ? ((value as Record<symbol, unknown>)[ENTRY_UNWRAP_SYM] ?? value)
+        : value;
+      const prev = Reflect.get(obj, prop, receiver);
+      const ok = Reflect.set(obj, prop, rawVal, receiver);
+      if (ok && typeof prop === "string" && prev !== rawVal) {
+        markDirty(prop);
+      }
+      return ok;
+    },
+    deleteProperty(obj, prop) {
+      const had = Object.prototype.hasOwnProperty.call(obj, prop);
+      const ok = Reflect.deleteProperty(obj, prop);
+      if (ok && had && typeof prop === "string") {
+        dirtyKeys.delete(prop);
+        deletedKeys.add(prop);
+      }
+      return ok;
+    },
+  });
+}
+
 function openCatalogDb(downloadFolder: string): DatabaseSync {
   const dbPath = resolve(downloadFolder, SQLITE_CATALOG_FILENAME);
   const db = new DatabaseSync(dbPath);
@@ -49,7 +184,6 @@ function openCatalogDb(downloadFolder: string): DatabaseSync {
   const currentVersion = Number(verRow?.user_version ?? 0);
 
   if (currentVersion < SCHEMA_VERSION) {
-    // Rebuild cleanly to v2 schema (indexed `items(gamekey)`, external-content FTS5, `bundle_hash`, `troves`, `meta`)
     db.exec(`
       DROP TRIGGER IF EXISTS items_ai;
       DROP TRIGGER IF EXISTS items_ad;
@@ -59,6 +193,7 @@ function openCatalogDb(downloadFolder: string): DatabaseSync {
       DROP TABLE IF EXISTS bundles;
       DROP TABLE IF EXISTS checksums;
       DROP TABLE IF EXISTS troves;
+      DROP TABLE IF EXISTS failed_downloads;
       DROP TABLE IF EXISTS meta;
 
       CREATE TABLE meta (
@@ -75,7 +210,8 @@ function openCatalogDb(downloadFolder: string): DatabaseSync {
         claimed INTEGER NOT NULL DEFAULT 1,
         choices_remaining INTEGER NOT NULL DEFAULT 0,
         is_legacy INTEGER NOT NULL DEFAULT 0,
-        bundle_hash TEXT NOT NULL DEFAULT ''
+        bundle_hash TEXT NOT NULL DEFAULT '',
+        raw_json TEXT NOT NULL DEFAULT '{}'
       );
 
       CREATE TABLE items (
@@ -139,7 +275,23 @@ function openCatalogDb(downloadFolder: string): DatabaseSync {
         human_name TEXT NOT NULL,
         publisher TEXT NOT NULL DEFAULT '',
         date_added INTEGER NOT NULL DEFAULT 0,
-        platforms TEXT NOT NULL DEFAULT ''
+        platforms TEXT NOT NULL DEFAULT '',
+        retired INTEGER NOT NULL DEFAULT 0,
+        raw_json TEXT NOT NULL DEFAULT '{}'
+      );
+
+      CREATE TABLE failed_downloads (
+        match_key TEXT PRIMARY KEY,
+        file_name TEXT NOT NULL,
+        bundle TEXT NOT NULL,
+        game_key TEXT,
+        machine_name TEXT,
+        file_path TEXT,
+        error TEXT NOT NULL,
+        last_failed_at TEXT,
+        attempts INTEGER NOT NULL DEFAULT 1,
+        permanent INTEGER NOT NULL DEFAULT 0,
+        next_retry_after TEXT
       );
 
       PRAGMA user_version = ${SCHEMA_VERSION};
@@ -147,6 +299,74 @@ function openCatalogDb(downloadFolder: string): DatabaseSync {
   }
 
   return db;
+}
+
+function upsertSingleBundleInTx(
+  db: DatabaseSync,
+  b: Bundle,
+  nowIso: string,
+  localPathByKey?: ReadonlyMap<string, string>,
+): number {
+  const digest = computeBundleDigest(b);
+  const title = b.product?.human_name ?? b.gamekey;
+  const isClaimed = b.claimed !== false && (b.choices_remaining ?? 0) === 0;
+  db.prepare(`
+    INSERT OR REPLACE INTO bundles
+      (gamekey, title, created, updated_at, category, claimed, choices_remaining, is_legacy, bundle_hash, raw_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    b.gamekey,
+    title,
+    b.created ?? "",
+    b.updated_at ?? nowIso,
+    b.product?.category ?? "",
+    isClaimed ? 1 : 0,
+    b.choices_remaining ?? 0,
+    isMigratedPlatformKey(b.gamekey) ? 0 : 1,
+    digest,
+    JSON.stringify(b),
+  );
+  db.prepare("DELETE FROM items WHERE gamekey = ?").run(b.gamekey);
+
+  const insertItem = db.prepare(`
+    INSERT OR REPLACE INTO items
+      (id, gamekey, bundle_title, created, machine_name, name, publisher, platform, formats, file_size, local_path, downloaded)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  let itemsSynced = 0;
+  for (let idx = 0; idx < (b.subproducts ?? []).length; idx++) {
+    const sp = b.subproducts[idx];
+    const publisher = sp.payee?.human_name ?? "";
+    const platforms = new Set<string>();
+    const formats = new Set<string>();
+    let totalSize = 0;
+    for (const dl of sp.downloads ?? []) {
+      if (dl.platform) platforms.add(dl.platform);
+      for (const st of dl.download_struct ?? []) {
+        if (st.name) formats.add(st.name);
+        if (st.file_size && st.file_size > 0) totalSize += st.file_size;
+      }
+    }
+    const itemId = `${b.gamekey}::${sp.machine_name || "item"}::${idx}`;
+    const localPath = localPathByKey?.get(`${b.gamekey}::${sp.machine_name}`) ??
+      "";
+    insertItem.run(
+      itemId,
+      b.gamekey,
+      title,
+      b.created ?? "",
+      sp.machine_name ?? "",
+      sp.human_name ?? "",
+      publisher,
+      [...platforms].join(","),
+      [...formats].join(","),
+      totalSize,
+      localPath,
+      0,
+    );
+    itemsSynced++;
+  }
+  return itemsSynced;
 }
 
 function syncBundlesInTx(
@@ -159,10 +379,7 @@ function syncBundlesInTx(
   const existingHashes = new Map<string, string>();
   for (
     const row of db.prepare("SELECT gamekey, bundle_hash FROM bundles")
-      .all() as Array<{
-        gamekey: string;
-        bundle_hash: string;
-      }>
+      .all() as Array<{ gamekey: string; bundle_hash: string }>
   ) {
     existingHashes.set(row.gamekey, row.bundle_hash);
   }
@@ -176,18 +393,8 @@ function syncBundlesInTx(
     }
   }
 
-  const upsertBundle = db.prepare(`
-    INSERT OR REPLACE INTO bundles
-      (gamekey, title, created, updated_at, category, claimed, choices_remaining, is_legacy, bundle_hash)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
   const deleteBundleItems = db.prepare("DELETE FROM items WHERE gamekey = ?");
   const deleteBundleRow = db.prepare("DELETE FROM bundles WHERE gamekey = ?");
-  const insertItem = db.prepare(`
-    INSERT OR REPLACE INTO items
-      (id, gamekey, bundle_title, created, machine_name, name, publisher, platform, formats, file_size, local_path, downloaded)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
 
   const liveKeys = new Set<string>();
   let bundlesSynced = 0;
@@ -202,59 +409,7 @@ function syncBundlesInTx(
       bundlesSkipped++;
       continue;
     }
-
-    const title = b.product?.human_name ?? b.gamekey;
-    const isClaimed = b.claimed !== false &&
-      (b.choices_remaining ?? 0) === 0;
-    upsertBundle.run(
-      b.gamekey,
-      title,
-      b.created ?? "",
-      b.updated_at ?? nowIso,
-      b.product?.category ?? "",
-      isClaimed ? 1 : 0,
-      b.choices_remaining ?? 0,
-      isMigratedPlatformKey(b.gamekey) ? 0 : 1,
-      digest,
-    );
-    deleteBundleItems.run(b.gamekey);
-
-    for (let idx = 0; idx < (b.subproducts ?? []).length; idx++) {
-      const sp = b.subproducts[idx];
-      const publisher = sp.payee?.human_name ?? "";
-      const platforms = new Set<string>();
-      const formats = new Set<string>();
-      let totalSize = 0;
-      for (const dl of sp.downloads ?? []) {
-        if (dl.platform) platforms.add(dl.platform);
-        for (const st of dl.download_struct ?? []) {
-          if (st.name) formats.add(st.name);
-          if (st.file_size && st.file_size > 0) totalSize += st.file_size;
-        }
-      }
-      const platStr = [...platforms].join(",");
-      const fmtStr = [...formats].join(",");
-      // Include `idx` so duplicate `machine_name` entries in a bundle stay 1:1 with FTS5
-      const itemId = `${b.gamekey}::${sp.machine_name || "item"}::${idx}`;
-      const localPath =
-        localPathByKey.get(`${b.gamekey}::${sp.machine_name}`) ??
-          "";
-      insertItem.run(
-        itemId,
-        b.gamekey,
-        title,
-        b.created ?? "",
-        sp.machine_name ?? "",
-        sp.human_name ?? "",
-        publisher,
-        platStr,
-        fmtStr,
-        totalSize,
-        localPath,
-        0,
-      );
-      itemsSynced++;
-    }
+    itemsSynced += upsertSingleBundleInTx(db, b, nowIso, localPathByKey);
     bundlesSynced++;
   }
 
@@ -270,44 +425,54 @@ function syncBundlesInTx(
   return { bundlesSynced, itemsSynced, bundlesSkipped };
 }
 
+function upsertChecksumEntry(
+  stmt: ReturnType<DatabaseSync["prepare"]>,
+  key: string,
+  entry: Checksums,
+): void {
+  stmt.run(
+    key,
+    entry.sha1 ?? null,
+    entry.md5 ?? null,
+    entry.verifiedSize ?? null,
+    entry.verifiedMtime ?? null,
+    entry.hashErrors ?? null,
+    entry.failedApiHash ?? null,
+    entry.acceptedApiMismatch === undefined
+      ? null
+      : entry.acceptedApiMismatch
+      ? 1
+      : 0,
+    entry.embeddedComicInfo === undefined
+      ? null
+      : entry.embeddedComicInfo
+      ? 1
+      : 0,
+    entry.originalApiHash ?? null,
+  );
+}
+
+const UPSERT_CHECKSUM_SQL = `
+  INSERT OR REPLACE INTO checksums
+    (cache_key, sha1, md5, verified_size, verified_mtime, hash_errors, failed_api_hash, accepted_api_mismatch, embedded_comic_info, original_api_hash)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`;
+
 function syncChecksumsInTx(
   db: DatabaseSync,
   checksums: Record<string, Checksums>,
   pruneMissing = true,
 ): number {
-  const raw = getRawChecksumCache(checksums);
+  const raw = unwrapChecksumsMap(checksums);
   const entries = Object.entries(raw);
-  const upsert = db.prepare(`
-    INSERT OR REPLACE INTO checksums
-      (cache_key, sha1, md5, verified_size, verified_mtime, hash_errors, failed_api_hash, accepted_api_mismatch, embedded_comic_info, original_api_hash)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  const upsert = db.prepare(UPSERT_CHECKSUM_SQL);
   const deleteKey = db.prepare("DELETE FROM checksums WHERE cache_key = ?");
 
   const liveKeys = new Set<string>();
   for (const [key, entry] of entries) {
     if (!entry) continue;
     liveKeys.add(key);
-    upsert.run(
-      key,
-      entry.sha1 ?? null,
-      entry.md5 ?? null,
-      entry.verifiedSize ?? null,
-      entry.verifiedMtime ?? null,
-      entry.hashErrors ?? null,
-      entry.failedApiHash ?? null,
-      entry.acceptedApiMismatch === undefined
-        ? null
-        : entry.acceptedApiMismatch
-        ? 1
-        : 0,
-      entry.embeddedComicInfo === undefined
-        ? null
-        : entry.embeddedComicInfo
-        ? 1
-        : 0,
-      entry.originalApiHash ?? null,
-    );
+    upsertChecksumEntry(upsert, key, entry);
   }
 
   if (pruneMissing) {
@@ -323,14 +488,21 @@ function syncChecksumsInTx(
   return liveKeys.size;
 }
 
-function syncTrovesInTx(db: DatabaseSync, troves: Trove[]): number {
+function syncTrovesInTx(
+  db: DatabaseSync,
+  troves: Trove[],
+  retiredTroves?: Trove[],
+): number {
   const upsert = db.prepare(`
-    INSERT OR REPLACE INTO troves (machine_name, human_name, publisher, date_added, platforms)
-    VALUES (?, ?, ?, ?, ?)
+    INSERT OR REPLACE INTO troves
+      (machine_name, human_name, publisher, date_added, platforms, retired, raw_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
   `);
   let count = 0;
+  const activeNames = new Set<string>();
   for (const t of troves) {
     if (!t?.machine_name) continue;
+    activeNames.add(t.machine_name);
     const platforms = Object.keys(t.downloads ?? {}).join(",");
     upsert.run(
       t.machine_name,
@@ -338,6 +510,53 @@ function syncTrovesInTx(db: DatabaseSync, troves: Trove[]): number {
       t.publishers?.[0]?.["publisher-name"] ?? "",
       Number(t["date-added"] ?? 0) || 0,
       platforms,
+      0,
+      JSON.stringify(t),
+    );
+    count++;
+  }
+  for (const t of retiredTroves ?? []) {
+    if (!t?.machine_name || activeNames.has(t.machine_name)) continue;
+    const platforms = Object.keys(t.downloads ?? {}).join(",");
+    upsert.run(
+      t.machine_name,
+      t["human-name"] ?? t.machine_name,
+      t.publishers?.[0]?.["publisher-name"] ?? "",
+      Number(t["date-added"] ?? 0) || 0,
+      platforms,
+      1,
+      JSON.stringify(t),
+    );
+    count++;
+  }
+  return count;
+}
+
+function saveFailedDownloadsInTx(
+  db: DatabaseSync,
+  entries: FailedDownload[],
+): number {
+  db.exec("DELETE FROM failed_downloads");
+  const insert = db.prepare(`
+    INSERT OR REPLACE INTO failed_downloads
+      (match_key, file_name, bundle, game_key, machine_name, file_path, error, last_failed_at, attempts, permanent, next_retry_after)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  let count = 0;
+  for (const f of entries) {
+    if (!f?.fileName) continue;
+    insert.run(
+      getFailedEntryMatchKey(f),
+      f.fileName,
+      f.bundle ?? "",
+      f.gameKey ?? null,
+      f.machineName ?? null,
+      f.filePath ?? null,
+      f.error ?? "Unknown error",
+      f.lastFailedAt ?? null,
+      f.attempts ?? 1,
+      f.permanent ? 1 : 0,
+      f.nextRetryAfter ?? null,
     );
     count++;
   }
@@ -345,8 +564,458 @@ function syncTrovesInTx(db: DatabaseSync, troves: Trove[]): number {
 }
 
 /**
- * Combined single-transaction sync for bundles, checksums, and troves into `<downloadFolder>/library.db`
- * (eliminates opening/closing SQLite multiple times per CLI run).
+ * Primary SQLite WAL + FTS5 library state store (`<downloadFolder>/library.db`).
+ * Manages bundles (including preserved unmigrated legacy orders), row-level dirty
+ * checksums, Vault/Trove items, failed downloads, and instant FTS5 search.
+ */
+export class LibraryStateStore {
+  readonly downloadFolder: string;
+  readonly dbPath: string;
+  private db: DatabaseSync;
+  private closed = false;
+
+  constructor(downloadFolder: string, db: DatabaseSync) {
+    this.downloadFolder = resolve(downloadFolder);
+    this.dbPath = resolve(this.downloadFolder, SQLITE_CATALOG_FILENAME);
+    this.db = db;
+  }
+
+  getMeta(key: string): string | undefined {
+    const row = this.db.prepare("SELECT value FROM meta WHERE key = ?").get(
+      key,
+    ) as { value?: string } | undefined;
+    return row?.value;
+  }
+
+  setMeta(key: string, value: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+      .run(key, value);
+  }
+
+  loadBundles(): Bundle[] {
+    const rows = this.db.prepare(
+      "SELECT raw_json FROM bundles ORDER BY created DESC, gamekey ASC",
+    ).all() as Array<{ raw_json: string }>;
+    const bundles: Bundle[] = [];
+    for (const r of rows) {
+      if (!r.raw_json || r.raw_json === "{}") continue;
+      try {
+        const parsed = JSON.parse(r.raw_json) as Bundle;
+        if (parsed?.gamekey) bundles.push(parsed);
+      } catch {
+        // skip corrupt row
+      }
+    }
+    return bundles;
+  }
+
+  loadLegacyBundles(): Bundle[] {
+    const rows = this.db.prepare(
+      "SELECT raw_json FROM bundles WHERE is_legacy = 1 ORDER BY created DESC, gamekey ASC",
+    ).all() as Array<{ raw_json: string }>;
+    const bundles: Bundle[] = [];
+    for (const r of rows) {
+      if (!r.raw_json || r.raw_json === "{}") continue;
+      try {
+        const parsed = JSON.parse(r.raw_json) as Bundle;
+        if (parsed?.gamekey) bundles.push(parsed);
+      } catch {
+        // skip
+      }
+    }
+    return bundles;
+  }
+
+  upsertBundle(bundle: Bundle): void {
+    if (!bundle?.gamekey) return;
+    this.db.exec("BEGIN");
+    try {
+      upsertSingleBundleInTx(this.db, bundle, new Date().toISOString());
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  syncBundles(
+    bundles: Bundle[],
+    opts?: { filteredItems?: DownloadInfo[]; pruneMissing?: boolean },
+  ): { bundlesSynced: number; bundlesSkipped: number; itemsSynced: number } {
+    this.db.exec("BEGIN");
+    try {
+      const res = syncBundlesInTx(
+        this.db,
+        bundles,
+        opts?.filteredItems,
+        opts?.pruneMissing ?? true,
+      );
+      this.setMeta("last_sync_at", new Date().toISOString());
+      this.db.exec("COMMIT");
+      return res;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  loadChecksums(): Record<string, Checksums> {
+    const rows = this.db.prepare(`
+      SELECT cache_key, sha1, md5, verified_size, verified_mtime,
+             hash_errors, failed_api_hash, accepted_api_mismatch,
+             embedded_comic_info, original_api_hash
+      FROM checksums
+    `).all() as Array<{
+      cache_key: string;
+      sha1: string | null;
+      md5: string | null;
+      verified_size: number | null;
+      verified_mtime: number | null;
+      hash_errors: number | null;
+      failed_api_hash: string | null;
+      accepted_api_mismatch: number | null;
+      embedded_comic_info: number | null;
+      original_api_hash: string | null;
+    }>;
+
+    const initial: Record<string, Checksums> = Object.create(null);
+    for (const r of rows) {
+      const entry: Checksums = {};
+      if (r.sha1 !== null) entry.sha1 = r.sha1;
+      if (r.md5 !== null) entry.md5 = r.md5;
+      if (r.verified_size !== null) entry.verifiedSize = r.verified_size;
+      if (r.verified_mtime !== null) entry.verifiedMtime = r.verified_mtime;
+      if (r.hash_errors !== null) entry.hashErrors = r.hash_errors;
+      if (r.failed_api_hash !== null) entry.failedApiHash = r.failed_api_hash;
+      if (r.accepted_api_mismatch !== null) {
+        entry.acceptedApiMismatch = r.accepted_api_mismatch !== 0;
+      }
+      if (r.embedded_comic_info !== null) {
+        entry.embeddedComicInfo = r.embedded_comic_info !== 0;
+      }
+      if (r.original_api_hash !== null) {
+        entry.originalApiHash = r.original_api_hash;
+      }
+      initial[r.cache_key] = entry;
+    }
+    return createTrackedChecksumMap(initial);
+  }
+
+  /**
+   * Flushes ONLY dirty/deleted keys from a tracked checksum map in a single
+   * atomic SQLite WAL transaction (~0.1ms per updated row, zero JSON rewrites).
+   */
+  flushDirtyChecksums(checksums: Record<string, Checksums>): number {
+    const changes = getDirtyChecksumChanges(checksums);
+    if (!changes) {
+      // Fallback for plain untracked object
+      this.db.exec("BEGIN");
+      try {
+        const count = syncChecksumsInTx(this.db, checksums, false);
+        this.db.exec("COMMIT");
+        return count;
+      } catch (err) {
+        this.db.exec("ROLLBACK");
+        throw err;
+      }
+    }
+    if (changes.dirty.size === 0 && changes.deleted.size === 0) return 0;
+
+    const raw = unwrapChecksumsMap(checksums);
+    const dirtySnapshot = [...changes.dirty];
+    const deletedSnapshot = [...changes.deleted];
+    const upsert = this.db.prepare(UPSERT_CHECKSUM_SQL);
+    const del = this.db.prepare("DELETE FROM checksums WHERE cache_key = ?");
+
+    this.db.exec("BEGIN");
+    try {
+      for (const k of dirtySnapshot) {
+        const entry = raw[k];
+        if (entry) {
+          upsertChecksumEntry(upsert, k, entry);
+        } else {
+          del.run(k);
+        }
+      }
+      for (const k of deletedSnapshot) {
+        del.run(k);
+      }
+      this.db.exec("COMMIT");
+      // Only clear keys that were flushed (preserve any keys dirtied concurrently)
+      for (const k of dirtySnapshot) changes.dirty.delete(k);
+      for (const k of deletedSnapshot) changes.deleted.delete(k);
+      return dirtySnapshot.length + deletedSnapshot.length;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  loadTroves(includeRetired = false): Trove[] {
+    const sql = includeRetired
+      ? "SELECT raw_json FROM troves ORDER BY date_added DESC"
+      : "SELECT raw_json FROM troves WHERE retired = 0 ORDER BY date_added DESC";
+    const rows = this.db.prepare(sql).all() as Array<{ raw_json: string }>;
+    const troves: Trove[] = [];
+    for (const r of rows) {
+      if (!r.raw_json || r.raw_json === "{}") continue;
+      try {
+        const parsed = JSON.parse(r.raw_json) as Trove;
+        if (parsed?.machine_name) troves.push(parsed);
+      } catch {
+        // skip
+      }
+    }
+    return troves;
+  }
+
+  saveTroves(active: Trove[], retired?: Trove[]): number {
+    this.db.exec("BEGIN");
+    try {
+      // Mark previously active troves not in `active` as retired instead of deleting them
+      if (active.length > 0) {
+        this.db.exec("UPDATE troves SET retired = 1 WHERE retired = 0");
+      }
+      const count = syncTrovesInTx(this.db, active, retired);
+      this.db.exec("COMMIT");
+      return count;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  loadFailedDownloads(): FailedDownload[] {
+    const rows = this.db.prepare(`
+      SELECT file_name, bundle, game_key, machine_name, file_path,
+             error, last_failed_at, attempts, permanent, next_retry_after
+      FROM failed_downloads
+    `).all() as Array<{
+      file_name: string;
+      bundle: string;
+      game_key: string | null;
+      machine_name: string | null;
+      file_path: string | null;
+      error: string;
+      last_failed_at: string | null;
+      attempts: number;
+      permanent: number;
+      next_retry_after: string | null;
+    }>;
+    return rows.map((r) => ({
+      fileName: r.file_name,
+      bundle: r.bundle,
+      ...(r.game_key ? { gameKey: r.game_key } : {}),
+      ...(r.machine_name ? { machineName: r.machine_name } : {}),
+      ...(r.file_path ? { filePath: r.file_path } : {}),
+      error: r.error,
+      ...(r.last_failed_at ? { lastFailedAt: r.last_failed_at } : {}),
+      attempts: r.attempts,
+      permanent: r.permanent !== 0,
+      ...(r.next_retry_after ? { nextRetryAfter: r.next_retry_after } : {}),
+    }));
+  }
+
+  saveFailedDownloads(entries: FailedDownload[]): number {
+    this.db.exec("BEGIN");
+    try {
+      const count = saveFailedDownloadsInTx(this.db, entries);
+      this.db.exec("COMMIT");
+      return count;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  clearFailedDownloads(): void {
+    this.db.exec("DELETE FROM failed_downloads");
+  }
+
+  searchItems(
+    query: string,
+    limitOrOptions: number | (Partial<Options> & { limit?: number }) = 100,
+  ): SqliteSearchHit[] {
+    return runSqliteSearch(this.db, query, limitOrOptions);
+  }
+
+  /**
+   * One-time automatic migration of existing JSON caches (`bundles.json`, `bundles.legacy.json`,
+   * `checksums.json`, `troves.json`, `troves.archive.json`, `failed.json`) into `library.db`.
+   * Preserves all unmigrated legacy Humble orders with `is_legacy = 1`.
+   */
+  async migrateFromLegacyJsonIfNeeded(): Promise<{
+    migrated: boolean;
+    bundles: number;
+    checksums: number;
+    troves: number;
+    failed: number;
+  }> {
+    if (this.getMeta("json_migrated_at")) {
+      return {
+        migrated: false,
+        bundles: 0,
+        checksums: 0,
+        troves: 0,
+        failed: 0,
+      };
+    }
+
+    const existingBundleCount = (this.db.prepare(
+      "SELECT COUNT(*) AS c FROM bundles",
+    ).get() as { c?: number })?.c ?? 0;
+    const existingChecksumCount = (this.db.prepare(
+      "SELECT COUNT(*) AS c FROM checksums",
+    ).get() as { c?: number })?.c ?? 0;
+    const existingFailedCount = (this.db.prepare(
+      "SELECT COUNT(*) AS c FROM failed_downloads",
+    ).get() as { c?: number })?.c ?? 0;
+
+    const [
+      jsonBundles,
+      jsonLegacyBundles,
+      jsonChecksums,
+      jsonTroves,
+      jsonRetiredTroves,
+      jsonFailed,
+    ] = await Promise.all([
+      existingBundleCount === 0
+        ? readJsonFile<Bundle[]>(this.downloadFolder, "bundles.json")
+        : Promise.resolve(undefined),
+      existingBundleCount === 0
+        ? readJsonFile<Bundle[]>(this.downloadFolder, "bundles.legacy.json")
+        : Promise.resolve(undefined),
+      existingChecksumCount === 0
+        ? readJsonFile<Record<string, Checksums>>(
+          this.downloadFolder,
+          "checksums.json",
+        )
+        : Promise.resolve(undefined),
+      readJsonFile<Trove[]>(this.downloadFolder, "troves.json"),
+      readJsonFile<Trove[]>(this.downloadFolder, "troves.archive.json"),
+      existingFailedCount === 0
+        ? readJsonFile<FailedDownload[]>(this.downloadFolder, "failed.json")
+        : Promise.resolve(undefined),
+    ]);
+
+    // Merge bundles.json + unmigrated legacy orders from bundles.legacy.json
+    const mergedBundles: Bundle[] = [];
+    const seenKeys = new Set<string>();
+    const migratedTitles = new Set<string>();
+    if (Array.isArray(jsonBundles)) {
+      for (const b of jsonBundles) {
+        if (!b?.gamekey || seenKeys.has(b.gamekey)) continue;
+        seenKeys.add(b.gamekey);
+        mergedBundles.push(b);
+        if (isMigratedPlatformKey(b.gamekey) && b.product?.human_name) {
+          migratedTitles.add(b.product.human_name.trim().toLowerCase());
+        }
+      }
+    }
+    if (Array.isArray(jsonLegacyBundles)) {
+      for (const leg of jsonLegacyBundles) {
+        if (!leg?.gamekey || seenKeys.has(leg.gamekey)) continue;
+        const titleKey = leg.product?.human_name?.trim().toLowerCase();
+        if (titleKey && migratedTitles.has(titleKey)) continue;
+        seenKeys.add(leg.gamekey);
+        mergedBundles.push(leg);
+      }
+    }
+
+    const hasChecksums = Boolean(
+      jsonChecksums &&
+        typeof jsonChecksums === "object" &&
+        !Array.isArray(jsonChecksums) &&
+        Object.keys(jsonChecksums).length > 0,
+    );
+    const activeTroves = Array.isArray(jsonTroves) ? jsonTroves : [];
+    const retiredTroves = Array.isArray(jsonRetiredTroves)
+      ? jsonRetiredTroves
+      : [];
+    const failedList = Array.isArray(jsonFailed) ? jsonFailed : [];
+
+    const hasAnyLegacyData = mergedBundles.length > 0 ||
+      hasChecksums ||
+      activeTroves.length > 0 ||
+      retiredTroves.length > 0 ||
+      failedList.length > 0;
+
+    if (!hasAnyLegacyData) {
+      return {
+        migrated: false,
+        bundles: 0,
+        checksums: 0,
+        troves: 0,
+        failed: 0,
+      };
+    }
+
+    let bundlesCount = 0;
+    let checksumsCount = 0;
+    let trovesCount = 0;
+    let failedCount = 0;
+
+    this.db.exec("BEGIN");
+    try {
+      if (mergedBundles.length > 0) {
+        const res = syncBundlesInTx(this.db, mergedBundles, undefined, false);
+        bundlesCount = res.bundlesSynced;
+      }
+      if (hasChecksums && jsonChecksums) {
+        checksumsCount = syncChecksumsInTx(this.db, jsonChecksums, false);
+      }
+      if (activeTroves.length > 0 || retiredTroves.length > 0) {
+        trovesCount = syncTrovesInTx(this.db, activeTroves, retiredTroves);
+      }
+      if (failedList.length > 0) {
+        failedCount = saveFailedDownloadsInTx(this.db, failedList);
+      }
+      this.setMeta("json_migrated_at", new Date().toISOString());
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+
+    return {
+      migrated: true,
+      bundles: bundlesCount,
+      checksums: checksumsCount,
+      troves: trovesCount,
+      failed: failedCount,
+    };
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.db.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+/**
+ * Opens `<downloadFolder>/library.db` as the primary SQLite WAL + FTS5 state store,
+ * automatically running a one-time lossless migration from any existing legacy JSON caches.
+ */
+export async function openLibraryStateStore(
+  downloadFolder: string,
+  opts?: { skipMigration?: boolean },
+): Promise<LibraryStateStore> {
+  await ensureDirCached(downloadFolder);
+  const db = openCatalogDb(downloadFolder);
+  const store = new LibraryStateStore(downloadFolder, db);
+  if (!opts?.skipMigration) {
+    await store.migrateFromLegacyJsonIfNeeded();
+  }
+  return store;
+}
+
+/**
+ * Combined single-transaction sync for bundles, checksums, and troves into `<downloadFolder>/library.db`.
  */
 export async function syncCatalogToSqlite(
   downloadFolder: string,
@@ -354,6 +1023,7 @@ export async function syncCatalogToSqlite(
     bundles?: Bundle[];
     checksums?: Record<string, Checksums>;
     troves?: Trove[];
+    retiredTroves?: Trove[];
     filteredItems?: DownloadInfo[];
     pruneMissing?: boolean;
   },
@@ -390,8 +1060,15 @@ export async function syncCatalogToSqlite(
       if (payload.checksums) {
         checksumsSynced = syncChecksumsInTx(db, payload.checksums, prune);
       }
-      if (payload.troves && payload.troves.length > 0) {
-        trovesSynced = syncTrovesInTx(db, payload.troves);
+      if (
+        (payload.troves && payload.troves.length > 0) ||
+        (payload.retiredTroves && payload.retiredTroves.length > 0)
+      ) {
+        trovesSynced = syncTrovesInTx(
+          db,
+          payload.troves ?? [],
+          payload.retiredTroves,
+        );
       }
       db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
         .run("last_sync_at", new Date().toISOString());
@@ -412,9 +1089,6 @@ export async function syncCatalogToSqlite(
   }
 }
 
-/**
- * Mirrors bundle & item metadata into `<downloadFolder>/library.db` (SQLite WAL + FTS5 index).
- */
 export async function syncBundlesToSqlite(
   downloadFolder: string,
   bundles: Bundle[],
@@ -433,10 +1107,6 @@ export async function syncBundlesToSqlite(
   };
 }
 
-/**
- * Mirrors `checksums` into `<downloadFolder>/library.db` in a single transaction,
- * pruning stale removed keys.
- */
 export async function syncChecksumsToSqlite(
   downloadFolder: string,
   checksums: Record<string, Checksums>,
@@ -461,12 +1131,8 @@ export interface SqliteSearchHit {
   localPath: string;
 }
 
-/**
- * Performs a fast FTS5 full-text search over `<downloadFolder>/library.db` with full
- * CLI filter parity (`--bundle-key`, `--publisher`, `--exclude`, `--since`, `--before`).
- */
-export function searchSqliteCatalog(
-  downloadFolder: string,
+function runSqliteSearch(
+  db: DatabaseSync,
   query: string,
   limitOrOptions: number | (Partial<Options> & { limit?: number }) = 100,
 ): SqliteSearchHit[] {
@@ -478,14 +1144,6 @@ export function searchSqliteCatalog(
   const limit = Math.max(1, opts.limit ?? 100);
   const filters = compileItemFilters(opts);
 
-  const dbPath = resolve(downloadFolder, SQLITE_CATALOG_FILENAME);
-  let db: DatabaseSync;
-  try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
-    db.exec("PRAGMA busy_timeout = 5000;");
-  } catch {
-    return [];
-  }
   try {
     const ftsQuery = trimmed
       .split(/\s+/)
@@ -500,7 +1158,6 @@ export function searchSqliteCatalog(
       ORDER BY rank
       LIMIT ?
     `);
-    // Over-fetch slightly when post-filters are active so `limit` still fills nicely
     const fetchCap = filters.hasSubsetFilter ? Math.max(limit * 5, 500) : limit;
     const rows = stmt.all(ftsQuery, fetchCap) as Array<{
       gamekey: string;
@@ -544,6 +1201,29 @@ export function searchSqliteCatalog(
     return results;
   } catch {
     return [];
+  }
+}
+
+/**
+ * Performs a fast FTS5 full-text search over `<downloadFolder>/library.db` with full
+ * CLI filter parity (`--bundle-key`, `--publisher`, `--exclude`, `--since`, `--before`).
+ */
+export function searchSqliteCatalog(
+  downloadFolder: string,
+  query: string,
+  limitOrOptions: number | (Partial<Options> & { limit?: number }) = 100,
+): SqliteSearchHit[] {
+  if (!query.trim()) return [];
+  const dbPath = resolve(downloadFolder, SQLITE_CATALOG_FILENAME);
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout = 5000;");
+  } catch {
+    return [];
+  }
+  try {
+    return runSqliteSearch(db, query, limitOrOptions);
   } finally {
     db.close();
   }
@@ -580,10 +1260,15 @@ export async function checkSqliteIntegrity(
       const iCount = (db.prepare("SELECT COUNT(*) AS c FROM items").get() as {
         c?: number;
       })?.c ?? 0;
+      const cCount =
+        (db.prepare("SELECT COUNT(*) AS c FROM checksums").get() as {
+          c?: number;
+        })?.c ?? 0;
       return {
         exists: true,
         ok: true,
-        detail: `Healthy (${bCount} bundles, ${iCount} items indexed)`,
+        detail:
+          `Healthy (${bCount} bundles, ${iCount} items, ${cCount} checksums)`,
       };
     }
     return {

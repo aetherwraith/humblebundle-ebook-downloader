@@ -111,6 +111,29 @@ export function buildWebhookRequest(
   return { body, headers };
 }
 
+async function isolatedWebhookFetch(
+  url: string,
+  init: RequestInit,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const reqInit: RequestInit = {
+    ...init,
+    signal: signal ?? AbortSignal.timeout(15_000),
+  };
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url, reqInit);
+      if (res.ok || res.status < 500) return res;
+      await res.body?.cancel().catch(() => {});
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (lastErr) throw lastErr;
+  return await fetch(url, reqInit);
+}
+
 /**
  * Posts a run-completion payload to `webhookUrl` (for triggering Komga/Kavita/Audiobookshelf
  * scans or Discord/Slack/ntfy/Gotify notifications). Never throws on network or HTTP errors.
@@ -125,7 +148,7 @@ export async function sendCompletionWebhook(
   fetchFn: (
     url: string,
     init: RequestInit,
-  ) => Promise<Response> = (url, init) => fetch(url, init),
+  ) => Promise<Response> = (url, init) => isolatedWebhookFetch(url, init),
 ): Promise<boolean> {
   try {
     const { body, headers } = buildWebhookRequest(

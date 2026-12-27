@@ -1,11 +1,6 @@
-import { green, yellow } from "@std/fmt/colors";
+import { yellow } from "@std/fmt/colors";
 import { dirname, resolve, SEPARATOR } from "@std/path";
-import { cacheFileName } from "./constants.ts";
 import { sanitizeFilename } from "./generic.ts";
-import { MultiBarWrapper } from "./progressWrapper.ts";
-
-import { Options } from "../types/general.ts";
-import { Checksums } from "../types/bundle.ts";
 
 export const IS_CASE_INSENSITIVE_FS = Deno.build.os === "windows" ||
   Deno.build.os === "darwin";
@@ -17,136 +12,6 @@ export function normalizeFsKey(pathStr: string): string {
 
 // Memoized set of directory paths already created during this process run
 const ensuredDirs = new Set<string>();
-
-// Per-file coalesced write queue: at most 1 write in flight + 1 pending coalesced snapshot
-interface CoalescedWriteState {
-  inFlight: Promise<void>;
-  pending?: {
-    file: string;
-    contents: unknown;
-    promise: Promise<void>;
-    resolve: () => void;
-    reject: (err: unknown) => void;
-  };
-}
-const fileWriteQueues = new Map<string, CoalescedWriteState>();
-
-interface ChecksumDirtyMeta {
-  raw: Record<string, Checksums>;
-  dirtyVersion: number;
-  persistedVersion: number;
-}
-
-// Tracks whether a loaded checksums dictionary has been modified since disk load/save
-const checksumDirtyState = new WeakMap<object, ChecksumDirtyMeta>();
-
-function wrapChecksumCache(
-  raw: Record<string, Checksums>,
-): Record<string, Checksums> {
-  const state: ChecksumDirtyMeta = {
-    raw,
-    dirtyVersion: 0,
-    persistedVersion: 0,
-  };
-  const entryProxyCache = new WeakMap<object, Checksums>();
-  const proxyToRaw = new WeakMap<object, Checksums>();
-
-  const wrapEntry = (entry: Checksums): Checksums => {
-    const rawEntry = proxyToRaw.get(entry) ?? entry;
-    const cached = entryProxyCache.get(rawEntry);
-    if (cached) return cached;
-    const proxied = new Proxy(rawEntry, {
-      set(target, prop, value, receiver) {
-        if (Reflect.get(target, prop, receiver) !== value) {
-          state.dirtyVersion++;
-        }
-        return Reflect.set(target, prop, value, receiver);
-      },
-      deleteProperty(target, prop) {
-        if (Reflect.has(target, prop)) {
-          state.dirtyVersion++;
-        }
-        return Reflect.deleteProperty(target, prop);
-      },
-    });
-    entryProxyCache.set(rawEntry, proxied);
-    proxyToRaw.set(proxied, rawEntry);
-    return proxied;
-  };
-
-  const proxy = new Proxy(raw, {
-    get(target, prop, receiver) {
-      if (typeof prop === "string" && !Object.hasOwn(target, prop)) {
-        return undefined;
-      }
-      const val = Reflect.get(target, prop, receiver);
-      if (val && typeof val === "object") {
-        return wrapEntry(val as Checksums);
-      }
-      return val;
-    },
-    set(target, prop, value, receiver) {
-      const unwrapped = value && typeof value === "object"
-        ? (proxyToRaw.get(value as object) ?? value)
-        : value;
-      const existing = typeof prop === "string" && !Object.hasOwn(target, prop)
-        ? undefined
-        : Reflect.get(target, prop, receiver);
-      if (existing !== unwrapped) {
-        state.dirtyVersion++;
-      }
-      return Reflect.set(target, prop, unwrapped, receiver);
-    },
-    deleteProperty(target, prop) {
-      if (
-        typeof prop === "string"
-          ? Object.hasOwn(target, prop)
-          : Reflect.has(target, prop)
-      ) {
-        state.dirtyVersion++;
-      }
-      return Reflect.deleteProperty(target, prop);
-    },
-  });
-
-  checksumDirtyState.set(proxy, state);
-  return proxy;
-}
-
-/**
- * Returns the underlying raw object behind a dirty-tracked checksum cache proxy
- * for fast read-only iteration and JSON serialization without allocating entry proxies.
- */
-export function getRawChecksumCache(
-  checksums: Record<string, Checksums>,
-): Record<string, Checksums> {
-  return checksumDirtyState.get(checksums)?.raw ?? checksums;
-}
-
-/**
- * Returns true if `checksums` has been modified since it was loaded or last saved.
- */
-export function isChecksumCacheDirty(
-  checksums: Record<string, Checksums>,
-): boolean {
-  const state = checksumDirtyState.get(checksums);
-  return state ? state.dirtyVersion !== state.persistedVersion : true;
-}
-
-/**
- * Marks `checksums` as clean after persisting to disk.
- */
-export function markChecksumCacheClean(
-  checksums: Record<string, Checksums>,
-  persistedVersion?: number,
-): void {
-  const state = checksumDirtyState.get(checksums);
-  if (state) {
-    state.persistedVersion = persistedVersion !== undefined
-      ? Math.max(state.persistedVersion, persistedVersion)
-      : state.dirtyVersion;
-  }
-}
 
 /**
  * Ensures a directory exists on disk, memoizing the resolved path in memory
@@ -283,44 +148,6 @@ export async function readJsonFile<T = Record<string, unknown>>(
   return result.data as T;
 }
 
-const COMPACT_JSON_FILES = new Set([
-  "bundles.json",
-  "bundles.legacy.json",
-  "checksums.json",
-  "filteredbundles.json",
-  "troves.json",
-  "troves.archive.json",
-]);
-
-function serializeJsonForFile(file: string, contents: unknown): string {
-  const state = contents && typeof contents === "object"
-    ? checksumDirtyState.get(contents)
-    : undefined;
-  const target = state ? state.raw : contents;
-  return COMPACT_JSON_FILES.has(file.toLowerCase())
-    ? JSON.stringify(target)
-    : JSON.stringify(target, null, 2);
-}
-
-async function flushJsonSnapshot(
-  filePath: string,
-  file: string,
-  contents: unknown,
-): Promise<void> {
-  const state = contents && typeof contents === "object"
-    ? checksumDirtyState.get(contents)
-    : undefined;
-  const writeVersion = state?.dirtyVersion;
-  const serialized = serializeJsonForFile(file, contents);
-  await writeFileAtomic(filePath, serialized);
-  if (contents && typeof contents === "object") {
-    markChecksumCacheClean(
-      contents as Record<string, Checksums>,
-      writeVersion,
-    );
-  }
-}
-
 /**
  * Writes the entire byte slice to an open `Deno.FsFile`, looping until all bytes are written.
  */
@@ -335,77 +162,15 @@ export async function writeAll(
 }
 
 /**
- * Serializes and writes an object as JSON atomically via temp file + rename,
- * coalescing concurrent bursts per file path so at most 1 write is in-flight + 1 queued.
+ * Serializes and writes an object as JSON atomically via temp file + rename.
  */
-export function writeJsonFile(
+export async function writeJsonFile(
   folder: string,
   file: string,
   contents: unknown,
 ): Promise<void> {
   const filePath = resolve(folder, sanitizeFilename(file));
-  const queueKey = normalizeFsKey(filePath);
-  const existing = fileWriteQueues.get(queueKey);
-
-  if (!existing) {
-    const entry: CoalescedWriteState = {
-      inFlight: Promise.resolve(),
-    };
-    const drain = async (firstFile: string, firstContents: unknown) => {
-      let firstErr: unknown;
-      let hasFirstErr = false;
-      try {
-        await flushJsonSnapshot(filePath, firstFile, firstContents);
-      } catch (err) {
-        firstErr = err;
-        hasFirstErr = true;
-      }
-      while (entry.pending) {
-        const next = entry.pending;
-        entry.pending = undefined;
-        try {
-          await flushJsonSnapshot(filePath, next.file, next.contents);
-          next.resolve();
-        } catch (err) {
-          next.reject(err);
-        }
-      }
-      if (hasFirstErr) {
-        throw firstErr;
-      }
-    };
-
-    const runPromise = drain(file, contents).finally(() => {
-      if (fileWriteQueues.get(queueKey) === entry && !entry.pending) {
-        fileWriteQueues.delete(queueKey);
-      }
-    });
-    entry.inFlight = runPromise;
-    fileWriteQueues.set(queueKey, entry);
-    return runPromise;
-  }
-
-  // Coalesce onto the single pending slot so rapid checkpoint flushes don't queue N full writes
-  if (existing.pending) {
-    existing.pending.file = file;
-    existing.pending.contents = contents;
-    return existing.pending.promise;
-  }
-
-  let resFn!: () => void;
-  let rejFn!: (err: unknown) => void;
-  const pendingPromise = new Promise<void>((res, rej) => {
-    resFn = res;
-    rejFn = rej;
-  });
-  existing.pending = {
-    file,
-    contents,
-    promise: pendingPromise,
-    resolve: resFn,
-    reject: rejFn,
-  };
-  return pendingPromise;
+  await writeFileAtomic(filePath, JSON.stringify(contents, null, 2));
 }
 
 /**
@@ -422,11 +187,8 @@ export function writeJsonFileSync(
   }.tmp`;
   try {
     Deno.mkdirSync(folder, { recursive: true });
-    Deno.writeTextFileSync(tmpPath, serializeJsonForFile(file, contents));
+    Deno.writeTextFileSync(tmpPath, JSON.stringify(contents, null, 2));
     Deno.renameSync(tmpPath, filePath);
-    if (contents && typeof contents === "object") {
-      markChecksumCacheClean(contents as Record<string, Checksums>);
-    }
   } catch (err) {
     try {
       Deno.removeSync(tmpPath);
@@ -435,37 +197,6 @@ export function writeJsonFileSync(
     }
     throw err;
   }
-}
-
-/**
- * Loads the checksum cache from disk wrapped in a dirty-tracking proxy so unchanged
- * caches avoid redundant serialization and disk writes on exit.
- */
-export async function loadChecksumCache(
-  options: Options,
-  progress?: MultiBarWrapper,
-): Promise<Record<string, Checksums>> {
-  const loaded: unknown = await readJsonFile(
-    options.downloadFolder,
-    cacheFileName,
-  );
-  const rawCache: Record<string, Checksums> = Object.assign(
-    Object.create(null) as Record<string, Checksums>,
-    loaded && typeof loaded === "object" && !Array.isArray(loaded)
-      ? (loaded as Record<string, Checksums>)
-      : {},
-  );
-  const checksumCache = wrapChecksumCache(rawCache);
-
-  const msg = `${
-    green(Object.keys(rawCache).length.toString())
-  } checksums loaded`;
-  if (progress) {
-    progress.log(msg);
-  } else {
-    console.log(msg);
-  }
-  return checksumCache;
 }
 
 export interface DownloadLockHandle {

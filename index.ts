@@ -4,78 +4,55 @@ import { parseArgs } from "@std/cli/parse-args";
 import { WalkEntry } from "@std/fs/walk";
 import { resolve } from "@std/path";
 
-import { MultiBarWrapper, writeRawStdout } from "./utils/progressWrapper.ts";
 import { readCookiesFromBrowser } from "./utils/browserCookies.ts";
 import {
   checksum,
   getChecksumCacheKey,
   pruneMissingChecksums,
 } from "./utils/checksums.ts";
-import { CryptoWorkerPool } from "./utils/workerPool.ts";
+import { generateShellCompletion } from "./utils/completions.ts";
 import {
   AuthError,
-  cacheFileName,
   COMMAND_SCHEMA,
   COMMANDS,
   CommandSchemaEntry,
   EXIT_CODES,
   logFileName,
-  optionsFileName,
   parseOptions,
 } from "./utils/constants.ts";
+import {
+  exportChecksumManifests,
+  findAndDedupDuplicates,
+} from "./utils/dedup.ts";
+import { MOUNT_SENTINEL_FILE, runDoctorDiagnostics } from "./utils/doctor.ts";
 import {
   cleanupActivePartFilesSync,
   clearExtractionQueue,
   createChecksumFlusher,
   downloadItems,
-  getActivePartFiles,
   recordEmbeddedCbzChecksum,
-  runShellHook,
   verifyItems,
-  waitForChecksumFlushes,
   waitForExtractions,
 } from "./utils/download.ts";
-import { CallbackEventSink } from "./utils/events.ts";
 import {
-  clean,
-  computeAndPrintDiff,
-  deleteEmptyFolders,
-  exportCatalog,
-  exportChecksumManifests,
-  findAndDedupDuplicates,
-  generateAudioPlaylists,
-  MOUNT_SENTINEL_FILE,
-  printBundleDetails,
-  printBundlesList,
-  printHumbleChoices,
-  printLibraryStats,
-  printRunSummary,
-  printSearchResults,
-  printUnclaimedReport,
-  pruneTrash,
-  restoreTrash,
-  runDoctorDiagnostics,
-  serveOpdsCatalog,
-  statFilesBatched,
-  walkExistingFiles,
-  writeExternalLinkSidecars,
-} from "./utils/fileUtils.ts";
-import { applyPostDownloadSidecars } from "./utils/hooks.ts";
-import {
-  searchSqliteCatalog,
-  syncCatalogToSqlite,
-} from "./utils/sqliteCatalog.ts";
+  CallbackEventSink,
+  createRunContext,
+  EventSink,
+  NullEventSink,
+  RunContext,
+} from "./utils/events.ts";
 import { formatWaitDuration } from "./utils/formatNumbers.ts";
 import {
   acquireDownloadLock,
   DownloadLockHandle,
   ensureDirCached,
-  isChecksumCacheDirty,
-  loadChecksumCache,
   readJsonFile,
-  writeJsonFile,
-  writeJsonFileSync,
 } from "./utils/fsStore.ts";
+import {
+  deleteEmptyFolders,
+  statFilesBatched,
+  walkExistingFiles,
+} from "./utils/fsWalk.ts";
 import {
   hasSubsetFilter,
   parseCookieExpiry,
@@ -83,9 +60,14 @@ import {
   parseDurationMs,
   parseItemIndexRanges,
 } from "./utils/generic.ts";
+import { applyPostDownloadSidecars, runShellHook } from "./utils/hooks.ts";
+import {
+  exportCatalog,
+  serveOpdsCatalog,
+  UiJobAction,
+} from "./utils/opdsServer.ts";
 import {
   checkOptions,
-  generateShellCompletion,
   getDetectedBrowserCookieError,
   getDetectedCookieExpiry,
   getDetectedCookieFilePath,
@@ -98,18 +80,45 @@ import {
   filterEbooks,
   filterVideos,
 } from "./utils/orders.ts";
-
+import { MultiBarWrapper, writeRawStdout } from "./utils/progressWrapper.ts";
+import {
+  computeAndPrintDiff,
+  printBundleDetails,
+  printBundlesList,
+  printHumbleChoices,
+  printLibraryStats,
+  printRunSummary,
+  printSearchResults,
+  printUnclaimedReport,
+} from "./utils/reports.ts";
+import {
+  generateAudioPlaylists,
+  writeExternalLinkSidecars,
+} from "./utils/sidecars.ts";
+import {
+  createTrackedChecksumMap,
+  getFailedEntryMatchKey,
+  LibraryStateStore,
+  openLibraryStateStore,
+  SQLITE_CATALOG_FILENAME,
+} from "./utils/sqliteCatalog.ts";
+import { clean, pruneTrash, restoreTrash } from "./utils/trashAndClean.ts";
+import { filterTroves } from "./utils/troves.ts";
 import {
   checkAuthStatus,
   fetchHumbleChoices,
   getAllBundles,
   getAllTroves,
-  sendAlertWebhook,
-  sendCompletionWebhook,
   setDefaultHttpRetries,
   setDefaultHttpTimeoutSeconds,
-  triggerMediaServerScans,
 } from "./utils/web.ts";
+import {
+  sendAlertWebhook,
+  sendCompletionWebhook,
+  triggerMediaServerScans,
+} from "./utils/webhooks.ts";
+import { CryptoWorkerPool } from "./utils/workerPool.ts";
+
 import {
   DownloadInfo,
   FailedDownload,
@@ -119,7 +128,6 @@ import {
 } from "./types/general.ts";
 import { Bundle, Checksums } from "./types/bundle.ts";
 import { Trove } from "./types/trove.ts";
-import { filterTroves } from "./utils/troves.ts";
 
 let activeProgress: MultiBarWrapper | undefined;
 let activeLock: DownloadLockHandle | undefined;
@@ -147,36 +155,22 @@ interface ActiveCycleState {
   canSaveChecksumCache?: boolean;
   totals?: Totals;
   workerPool?: CryptoWorkerPool;
-}
-
-function getFailedEntryMatchKey(
-  item: Pick<FailedDownload, "bundle" | "fileName" | "gameKey" | "machineName">,
-): string {
-  if (item.gameKey && item.machineName) {
-    return `${item.gameKey}::${item.machineName}::${item.fileName}`
-      .toLowerCase();
-  }
-  return `${item.bundle}::${item.fileName}`.toLowerCase();
-}
-
-function getFailedLegacyMatchKey(
-  item: Pick<FailedDownload, "bundle" | "fileName">,
-): string {
-  return `${item.bundle}::${item.fileName}`.toLowerCase();
+  stateStore?: LibraryStateStore;
+  ctx?: RunContext;
 }
 
 /**
- * Verifies that `<downloadFolder>` contains an existing cache or mount sentinel
- * (`.humble-dl.mount-id`, `bundles.json`, `checksums.json`, or `options.json`)
- * when `--require-existing-cache` is enabled, preventing accidental syncs or
- * cleanup runs against an unmounted USB/NAS directory.
+ * Verifies that `<downloadFolder>` contains an existing SQLite catalog, legacy
+ * JSON cache, or mount sentinel (`.humble-dl.mount-id`) when
+ * `--require-existing-cache` is enabled, preventing accidental syncs or cleanup
+ * runs against an unmounted USB/NAS directory.
  */
 async function checkMountGuard(downloadFolder: string): Promise<boolean> {
   const probes = [
     MOUNT_SENTINEL_FILE,
+    SQLITE_CATALOG_FILENAME,
     "bundles.json",
-    cacheFileName,
-    optionsFileName,
+    "checksums.json",
   ];
   for (const name of probes) {
     try {
@@ -203,8 +197,16 @@ async function ensureMountSentinel(downloadFolder: string): Promise<void> {
   }
 }
 
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    const st = await Deno.stat(path);
+    return st.isFile;
+  } catch {
+    return false;
+  }
+}
+
 async function main(): Promise<void> {
-  // Parse and check options
   const options: Options = parseArgs(Deno.args, {
     ...parseOptions,
     unknown: handleUnknownCliArg,
@@ -239,7 +241,6 @@ async function main(): Promise<void> {
   }
 
   const behavior = COMMAND_SCHEMA[command] ?? { description: "" };
-
   setDefaultHttpTimeoutSeconds(options.httpTimeout);
   setDefaultHttpRetries(options.retries);
 
@@ -364,7 +365,7 @@ async function main(): Promise<void> {
     if (!mounted) {
       const msg = `--require-existing-cache failed: "${
         resolve(options.downloadFolder)
-      }" has no existing cache or mount sentinel (${MOUNT_SENTINEL_FILE}). Is the external drive mounted?`;
+      }" has no existing library.db or mount sentinel (${MOUNT_SENTINEL_FILE}). Is the external drive mounted?`;
       if (options.json) {
         writeRawStdout(`${JSON.stringify({ error: msg }, null, 2)}\n`);
       } else {
@@ -395,7 +396,7 @@ async function main(): Promise<void> {
       for (const queue of Object.values(activeState.queues)) {
         try {
           queue.clear();
-        } catch (_err) {
+        } catch {
           // Ignore errors when clearing queues during shutdown
         }
       }
@@ -404,7 +405,7 @@ async function main(): Promise<void> {
     activeState.workerPool?.close();
     activeState.workerPool = undefined;
 
-    // Give aborted in-flight workers a brief window to close open file handles (important on Windows)
+    // Brief grace window for in-flight workers to close file handles (important on Windows)
     if (activeState.queues) {
       await Promise.race([
         activeState.queues.downloads.done().catch(() => {}),
@@ -412,22 +413,20 @@ async function main(): Promise<void> {
       ]);
     }
 
-    cleanupActivePartFilesSync();
+    cleanupActivePartFilesSync(activeState.ctx);
     if (
       activeState.canSaveChecksumCache &&
       activeState.checksums &&
-      isChecksumCacheDirty(activeState.checksums)
+      activeState.stateStore
     ) {
       try {
-        writeJsonFileSync(
-          options.downloadFolder,
-          cacheFileName,
-          activeState.checksums,
-        );
+        activeState.stateStore.flushDirtyChecksums(activeState.checksums);
       } catch {
         // Ignore emergency shutdown write errors
       }
     }
+    activeState.stateStore?.close();
+    activeState.stateStore = undefined;
     activeProgress?.stop();
     activeProgress = undefined;
     activeLock?.release();
@@ -468,8 +467,6 @@ async function main(): Promise<void> {
     let latestAuthToken = options.authToken;
 
     for (let cycle = 1; !abortController.signal.aborted; cycle++) {
-      // Refresh cookies on cycle 2+ from browser or cookie.txt (unless user passed an inline CLI -t token).
-      // Keep `latestAuthToken` across cycles so a transient reload error doesn't revert to stale cycle-1 cookies.
       let cycleAuthToken = latestAuthToken;
       if (cycle > 1) {
         if (options.cookiesFromBrowser && !explicitTokenCli) {
@@ -517,13 +514,11 @@ async function main(): Promise<void> {
               refreshedExpAt,
             );
           } catch {
-            // Keep `latestAuthToken` if cookie.txt is temporarily unreadable
+            // Keep latestAuthToken if cookie.txt is temporarily unreadable
           }
         }
       }
 
-      // Never repeat --force-update on cycle 2+; only force incremental --update
-      // for network-backed commands (never force full re-hashing on `checksums`).
       const shouldForceIncrementalUpdate = cycle > 1 &&
         command !== COMMANDS.checksums &&
         command !== COMMANDS.sidecars &&
@@ -535,7 +530,6 @@ async function main(): Promise<void> {
         forceUpdate: false,
       };
 
-      // Re-verify USB mount sentinel on each watch cycle if requested
       if (cycle > 1 && options.requireExistingCache && options.downloadFolder) {
         const mounted = await checkMountGuard(options.downloadFolder);
         if (!mounted) {
@@ -544,9 +538,11 @@ async function main(): Promise<void> {
               resolve(options.downloadFolder)
             }" is missing cache/mount sentinel (${MOUNT_SENTINEL_FILE}).`,
           );
-          const sleepMs = Math.max(1_000, watchIntervalMs);
           try {
-            await sleepAbortable(sleepMs, abortController.signal);
+            await sleepAbortable(
+              Math.max(1_000, watchIntervalMs),
+              abortController.signal,
+            );
           } catch {
             break;
           }
@@ -574,30 +570,11 @@ async function main(): Promise<void> {
       } catch (err) {
         if (abortController.signal.aborted) break;
         if (err instanceof AuthError) {
-          // Notify webhook before exiting watch mode so operators know cookies expired
           if (options.webhook && !options.dryRun) {
-            await sendCompletionWebhook(
+            await sendAlertWebhook(
               options.webhook,
-              `${command} (auth-expired)`,
-              {
-                bundles: 0,
-                checksums: 0,
-                checksumsLoaded: 0,
-                hashErrors: 0,
-                preFilteredDownloads: 0,
-                filteredDownloads: 0,
-                removedFiles: 0,
-                removedChecksums: 0,
-                downloads: 0,
-                doneDownloads: 0,
-                failedDownloads: [
-                  {
-                    fileName: "authentication",
-                    bundle: "Humble Bundle Session",
-                    error: err.message,
-                  },
-                ],
-              },
+              "Humble Bundle Session Expired",
+              err.message,
               undefined,
               options.webhookHeader,
               options.webhookFormat ?? "generic",
@@ -650,21 +627,22 @@ async function runCycle(
   signal: AbortSignal,
   activeState: ActiveCycleState,
   watchCycle = 1,
+  sink: EventSink = new NullEventSink(),
 ): Promise<number> {
-  // Initialize the queues (respect low --parallel values like --parallel 1)
   const queues: Queues = {
     fileCheck: newQueue(options.parallel),
     orderInfo: newQueue(Math.max(1, Math.min(options.parallel, 5))),
     downloads: newQueue(options.parallel),
   };
 
-  // Acquire advisory lockfile for mutating runs to prevent overlapping cron jobs from corrupting state
   const needsLock = !options.dryRun &&
     (Boolean(behavior.requiresLock) ||
       !behavior.readOnly ||
       (command === COMMANDS.duplicates && Boolean(options.dedupDisk)));
+  let cycleLock: DownloadLockHandle | undefined;
   if (needsLock && options.downloadFolder) {
-    activeLock = await acquireDownloadLock(options.downloadFolder, command);
+    cycleLock = await acquireDownloadLock(options.downloadFolder, command);
+    activeLock = cycleLock;
   }
 
   const totals: Totals = {
@@ -685,8 +663,6 @@ async function runCycle(
 
   const isMachineReadableFieldOutput = command === COMMANDS.bundles &&
     Boolean(options.field?.length);
-
-  // Setup progress bar and file logger
   const resolvedLogFile = options.logFile
     ? resolve(options.logFile)
     : resolve(options.downloadFolder, logFileName);
@@ -698,28 +674,43 @@ async function runCycle(
   });
   activeProgress = progress;
 
-  // Load checksum cache when needed by the command (or when --export-sums is requested)
+  sink.emit({ type: "cycle:start", command, cycle: watchCycle });
+
+  // Open SQLite-first primary state store (`<downloadFolder>/library.db`),
+  // avoiding creating `library.db` on disk during `--dry-run` against an untouched folder.
+  const dbExistsOnDisk = options.downloadFolder
+    ? await fileExists(resolve(options.downloadFolder, SQLITE_CATALOG_FILENAME))
+    : false;
+  const shouldOpenStateStore = Boolean(options.downloadFolder) &&
+    (!options.dryRun || dbExistsOnDisk);
+  const stateStore = shouldOpenStateStore
+    ? await openLibraryStateStore(options.downloadFolder)
+    : undefined;
+
   const shouldSkipChecksumLoad = Boolean(
     behavior.skipChecksumLoad && !options.exportSums,
   );
-  const checksums: Record<string, Checksums> = shouldSkipChecksumLoad
-    ? {}
-    : await loadChecksumCache(options, progress);
+  let checksums: Record<string, Checksums>;
+  if (shouldSkipChecksumLoad) {
+    checksums = createTrackedChecksumMap();
+  } else if (stateStore) {
+    checksums = stateStore.loadChecksums();
+    progress.log(`${Object.keys(checksums).length} checksums loaded`);
+  } else {
+    const legacy = await readJsonFile<Record<string, Checksums>>(
+      options.downloadFolder,
+      "checksums.json",
+    );
+    checksums = createTrackedChecksumMap(
+      legacy && typeof legacy === "object" && !Array.isArray(legacy)
+        ? legacy
+        : {},
+    );
+    progress.log(`${Object.keys(checksums).length} checksums loaded`);
+  }
   totals.checksumsLoaded = Object.keys(checksums).length;
 
   const canSaveChecksumCache = !options.dryRun && !behavior.skipChecksumSave;
-
-  activeState.queues = queues;
-  activeState.checksums = checksums;
-  activeState.canSaveChecksumCache = canSaveChecksumCache;
-  activeState.totals = totals;
-
-  let filteredBundles: DownloadInfo[] = [];
-  let allBundles: Bundle[] = [];
-  let allTroves: Trove[] = [];
-  let printedJson = false;
-  let loadedFailedEntries: FailedDownload[] = [];
-  const attemptedFailedKeys = new Set<string>();
   const hashConcurrency = options.hashParallel ?? (options.parallel || 4);
   const needsWorkerPool = command === COMMANDS.checksums ||
     command === COMMANDS.verify ||
@@ -728,7 +719,36 @@ async function runCycle(
   const workerPool = needsWorkerPool
     ? new CryptoWorkerPool(hashConcurrency)
     : undefined;
+
+  const ctx = createRunContext(options, signal, {
+    sink,
+    stateStore,
+    workerPool,
+  });
+
+  activeState.queues = queues;
+  activeState.checksums = checksums;
+  activeState.canSaveChecksumCache = canSaveChecksumCache;
+  activeState.totals = totals;
   activeState.workerPool = workerPool;
+  activeState.stateStore = stateStore;
+  activeState.ctx = ctx;
+
+  let filteredBundles: DownloadInfo[] = [];
+  let allBundles: Bundle[] = [];
+  let allTroves: Trove[] = [];
+  let printedJson = false;
+  let loadedFailedEntries: FailedDownload[] = [];
+  const attemptedFailedKeys = new Set<string>();
+
+  const loadStoredFailed = async (): Promise<FailedDownload[]> => {
+    if (stateStore) return stateStore.loadFailedDownloads();
+    const raw = await readJsonFile<FailedDownload[]>(
+      options.downloadFolder,
+      "failed.json",
+    );
+    return Array.isArray(raw) ? raw : [];
+  };
 
   try {
     if (command === COMMANDS.cleanupTrash) {
@@ -786,7 +806,11 @@ async function runCycle(
       const checksumProgress = progress.create(0, 0, {
         file: "File Hash Queue",
       });
-      const maybeFlushChecksums = createChecksumFlusher(options, checksums);
+      const maybeFlushChecksums = createChecksumFlusher(
+        options,
+        checksums,
+        stateStore,
+      );
 
       const seenCacheKeys = new Set<string>();
       const processFile = (file: WalkEntry) => {
@@ -799,7 +823,7 @@ async function runCycle(
         queues.fileCheck.add(async () => {
           try {
             if (signal.aborted) return;
-            const existing = checksums[cacheKey] ?? checksums[file.name];
+            const existing = checksums[cacheKey];
             const st = await Deno.stat(file.path);
             seenCacheKeys.add(cacheKey);
             if (
@@ -813,7 +837,6 @@ async function runCycle(
                 existing.verifiedMtime === st.mtime.getTime())
             ) {
               if (
-                (cacheKey !== file.name && !checksums[cacheKey]) ||
                 existing.verifiedSize === undefined ||
                 (existing.verifiedMtime === undefined && st.mtime)
               ) {
@@ -832,7 +855,6 @@ async function runCycle(
                 md5: true,
               })
               : await checksum(file.path, progress, st.size);
-            // Fresh hash from disk clears stale API error metadata
             checksums[cacheKey] = {
               sha1: computed.sha1,
               md5: computed.md5,
@@ -881,23 +903,22 @@ async function runCycle(
       let previousBundlesForDiff: Bundle[] = [];
 
       if (command === COMMANDS.trove || command === COMMANDS.cleanupTrove) {
-        const rawPrevTroves = !options.dryRun || options.diff
-          ? await readJsonFile<Trove[]>(options.downloadFolder, "troves.json")
-          : undefined;
-        const previousTroves = Array.isArray(rawPrevTroves)
-          ? rawPrevTroves
-          : [];
+        const previousTroves = stateStore
+          ? stateStore.loadTroves(false)
+          : ((await readJsonFile<Trove[]>(
+            options.downloadFolder,
+            "troves.json",
+          )) || []);
+        const prevList = Array.isArray(previousTroves) ? previousTroves : [];
         const troves = await getAllTroves(options);
         allTroves = troves;
         totals.bundles = troves.length;
 
         const currSet = new Set(troves.map((t) => t.machine_name));
-        const retired = previousTroves.filter(
-          (t) => !currSet.has(t.machine_name),
-        );
+        const retired = prevList.filter((t) => !currSet.has(t.machine_name));
 
         if (options.diff) {
-          const prevSet = new Set(previousTroves.map((t) => t.machine_name));
+          const prevSet = new Set(prevList.map((t) => t.machine_name));
           const added = troves.filter((t) => !prevSet.has(t.machine_name));
           if (options.json) {
             writeRawStdout(
@@ -925,48 +946,34 @@ async function runCycle(
         if (
           !options.dryRun &&
           command === COMMANDS.trove &&
-          troves.length > 0
+          troves.length > 0 &&
+          stateStore
         ) {
-          if (retired.length > 0) {
-            const existingArchive = await readJsonFile<Trove[]>(
-              options.downloadFolder,
-              "troves.archive.json",
-            );
-            const archiveMap = new Map<string, Trove>();
-            if (Array.isArray(existingArchive)) {
-              for (const item of existingArchive) {
-                archiveMap.set(item.machine_name, item);
-              }
-            }
-            for (const item of retired) {
-              archiveMap.set(item.machine_name, item);
-            }
-            await writeJsonFile(
-              options.downloadFolder,
-              "troves.archive.json",
-              Array.from(archiveMap.values()),
-            );
-          }
-          await writeJsonFile(options.downloadFolder, "troves.json", troves);
+          stateStore.saveTroves(troves, retired);
         }
-        filteredBundles = filterTroves(
-          troves,
-          options,
-          totals,
-          progress,
-        );
+        filteredBundles = filterTroves(troves, options, totals, progress);
       } else {
-        const rawPrevDiff = options.diff
-          ? await readJsonFile<Bundle[]>(options.downloadFolder, "bundles.json")
-          : undefined;
-        previousBundlesForDiff = Array.isArray(rawPrevDiff) ? rawPrevDiff : [];
+        // Load existing bundles from SQLite (or read-only JSON fallback during dry-run on unmigrated folder)
+        let preloadedBundles: Bundle[];
+        if (stateStore) {
+          preloadedBundles = stateStore.loadBundles();
+        } else {
+          const rawDisk = await readJsonFile<Bundle[]>(
+            options.downloadFolder,
+            "bundles.json",
+          );
+          preloadedBundles = Array.isArray(rawDisk) ? rawDisk : [];
+        }
+        previousBundlesForDiff = preloadedBundles;
+
         allBundles = await getAllBundles(
           options,
           totals,
           queues,
           progress,
-          Array.isArray(rawPrevDiff) ? rawPrevDiff : undefined,
+          preloadedBundles,
           signal,
+          stateStore,
         );
         const parsedItemIndices = parseItemIndexRanges(options.items).indices;
         const hasBundleKeyScope = Boolean(options.bundleKey?.length);
@@ -1038,49 +1045,38 @@ async function runCycle(
         }
       }
 
-      // Apply `--retry-failed` BEFORE `--diff` so `--diff --retry-failed` inspects the retry subset
       if (options.retryFailed) {
-        const rawFailed = await readJsonFile<FailedDownload[]>(
-          options.downloadFolder,
-          "failed.json",
-        );
-        if (Array.isArray(rawFailed) && rawFailed.length > 0) {
+        const rawFailed = await loadStoredFailed();
+        if (rawFailed.length > 0) {
           loadedFailedEntries = rawFailed;
           const strictKeys = new Set(
-            rawFailed
-              .filter((f) => f.gameKey && f.machineName)
-              .map((f) => getFailedEntryMatchKey(f)),
-          );
-          // Only entries lacking gameKey/machineName fall back to bundle::fileName matching
-          const legacyKeys = new Set(
-            rawFailed
-              .filter((f) => !f.gameKey || !f.machineName)
-              .map((f) => getFailedLegacyMatchKey(f)),
+            rawFailed.map((f) => getFailedEntryMatchKey(f)),
           );
           filteredBundles = filteredBundles.filter((d) => {
-            const strict = getFailedEntryMatchKey(d);
-            const legacy = getFailedLegacyMatchKey(d);
-            if (strictKeys.has(strict) || legacyKeys.has(legacy)) {
-              attemptedFailedKeys.add(strict);
-              if (legacyKeys.has(legacy)) attemptedFailedKeys.add(legacy);
+            const key = getFailedEntryMatchKey(d);
+            if (strictKeys.has(key)) {
+              attemptedFailedKeys.add(key);
+              return true;
+            }
+            // Fallback for pre-v5 failed entries lacking gameKey/machineName
+            const legacyKey = `${d.bundle}::${d.fileName}`.toLowerCase();
+            if (strictKeys.has(legacyKey)) {
+              attemptedFailedKeys.add(legacyKey);
               return true;
             }
             return false;
           });
           totals.filteredDownloads = filteredBundles.length;
           progress.log(
-            `Retrying ${filteredBundles.length} previously failed item(s) from failed.json`,
+            `Retrying ${filteredBundles.length} previously failed item(s)`,
           );
         } else {
           filteredBundles = [];
           totals.filteredDownloads = 0;
-          progress.log("No failed items recorded in failed.json");
+          progress.log("No failed items recorded in library.db");
         }
       }
 
-      // In `--watch --watch-retry-failed` cycle 2+, respect `permanent` and `nextRetryAfter`
-      // backoff in `failed.json` so dead 404 URLs aren't hammered every cycle while due
-      // transient failures are automatically retried.
       if (
         watchCycle > 1 &&
         options.watchRetryFailed &&
@@ -1088,11 +1084,8 @@ async function runCycle(
         !behavior.readOnly &&
         !behavior.cleanupOnly
       ) {
-        const rawFailed = await readJsonFile<FailedDownload[]>(
-          options.downloadFolder,
-          "failed.json",
-        );
-        if (Array.isArray(rawFailed) && rawFailed.length > 0) {
+        const rawFailed = await loadStoredFailed();
+        if (rawFailed.length > 0) {
           const nowMs = Date.now();
           const skipKeys = new Set<string>();
           let dueTransientCount = 0;
@@ -1102,29 +1095,25 @@ async function runCycle(
             );
             if (f.permanent || isCoolingDown) {
               skipKeys.add(getFailedEntryMatchKey(f));
-              if (!f.gameKey || !f.machineName) {
-                skipKeys.add(getFailedLegacyMatchKey(f));
-              }
             } else {
               dueTransientCount++;
             }
           }
           if (dueTransientCount > 0) {
             progress.log(
-              `[Watch] ${dueTransientCount} due transient failure(s) from failed.json eligible for retry`,
+              `[Watch] ${dueTransientCount} due transient failure(s) eligible for retry`,
             );
           }
           if (skipKeys.size > 0) {
             const beforeCount = filteredBundles.length;
             filteredBundles = filteredBundles.filter((d) =>
-              !skipKeys.has(getFailedEntryMatchKey(d)) &&
-              !skipKeys.has(getFailedLegacyMatchKey(d))
+              !skipKeys.has(getFailedEntryMatchKey(d))
             );
             const skippedBackoff = beforeCount - filteredBundles.length;
             if (skippedBackoff > 0) {
               totals.filteredDownloads = filteredBundles.length;
               progress.debug(
-                `[Watch] Deferring ${skippedBackoff} permanent/cooling-down failure(s) from failed.json`,
+                `[Watch] Deferring ${skippedBackoff} permanent/cooling-down failure(s)`,
               );
             }
           }
@@ -1171,7 +1160,86 @@ async function runCycle(
         }
       } else if (command === COMMANDS.serve) {
         progress.stop();
+        // Close read store before serving so UI-triggered jobs can acquire write lock cleanly
+        stateStore?.close();
+        activeState.stateStore = undefined;
+
         const eventSink = new CallbackEventSink();
+        let activeJobCtrl: AbortController | undefined;
+        let activeJobAction: UiJobAction | undefined;
+
+        const startUiJob = (
+          action: UiJobAction,
+        ): Promise<{ ok: boolean; message: string }> => {
+          if (activeJobCtrl && !activeJobCtrl.signal.aborted) {
+            return Promise.resolve({
+              ok: false,
+              message: `Job "${activeJobAction}" is already running`,
+            });
+          }
+          const mappedCmd = action === "sync" ? COMMANDS.ebooks : action;
+          const mappedBehavior = COMMAND_SCHEMA[mappedCmd] ??
+            { description: "" };
+          const jobCtrl = new AbortController();
+          const combinedSignal = AbortSignal.any([signal, jobCtrl.signal]);
+          activeJobCtrl = jobCtrl;
+          activeJobAction = action;
+
+          // Reload cookie.txt if user updated cookies via Web UI before starting sync
+          const runJob = async () => {
+            let jobOptions = { ...options, command: mappedCmd };
+            try {
+              const uiCookie = await Deno.readTextFile(
+                resolve(options.downloadFolder, "cookie.txt"),
+              );
+              const header = parseCookieInput(uiCookie);
+              if (header) jobOptions = { ...jobOptions, authToken: header };
+            } catch {
+              // keep existing token
+            }
+            if (action === "sync") {
+              jobOptions = { ...jobOptions, update: true };
+            }
+            const jobState: ActiveCycleState = {};
+            try {
+              const exitCode = await runCycle(
+                jobOptions,
+                mappedCmd,
+                mappedBehavior,
+                combinedSignal,
+                jobState,
+                1,
+                eventSink,
+              );
+              eventSink.emit({
+                type: "cycle:complete",
+                command: mappedCmd,
+                totals: jobState.totals ?? totals,
+                exitCode,
+              });
+            } catch (err) {
+              eventSink.emit({
+                type: "log",
+                level: "error",
+                message: `Job ${action} failed: ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
+              });
+            } finally {
+              if (activeJobCtrl === jobCtrl) {
+                activeJobCtrl = undefined;
+                activeJobAction = undefined;
+              }
+            }
+          };
+
+          void runJob();
+          return Promise.resolve({
+            ok: true,
+            message: `Started ${action} job`,
+          });
+        };
+
         await serveOpdsCatalog(
           filteredBundles,
           options.downloadFolder,
@@ -1186,6 +1254,19 @@ async function runCycle(
                 message: `Cookies updated via Web UI (${cookiePath})`,
               });
             },
+            onStartJob: startUiJob,
+            onCancelJob: () => {
+              if (!activeJobCtrl) {
+                return { ok: false, message: "No active job to cancel" };
+              }
+              const name = activeJobAction ?? "job";
+              activeJobCtrl.abort(new Error("Cancelled from Web UI"));
+              return { ok: true, message: `Cancelling ${name}...` };
+            },
+            getActiveJob: () => ({
+              running: Boolean(activeJobCtrl && !activeJobCtrl.signal.aborted),
+              ...(activeJobAction ? { action: activeJobAction } : {}),
+            }),
           },
         );
         return EXIT_CODES.OK;
@@ -1224,6 +1305,7 @@ async function runCycle(
             const maybeFlushChecksums = createChecksumFlusher(
               options,
               checksums,
+              stateStore,
             );
             const overwriteSidecars = Boolean(
               options.overwrite || options.update,
@@ -1283,7 +1365,7 @@ async function runCycle(
             }
           }
         }
-      } else if (command === COMMANDS.stats || command === COMMANDS.list) {
+      } else if (command === COMMANDS.stats) {
         progress.stop();
         if (!printedDiffJson) {
           await printLibraryStats(
@@ -1330,54 +1412,13 @@ async function runCycle(
           const positionalQuery = options._?.slice(1).map(String).join(" ") ??
             "";
           const query = positionalQuery || options.filter || "";
-          if (options.sqlite && query) {
-            if (!options.dryRun && allBundles.length > 0) {
-              await syncCatalogToSqlite(options.downloadFolder, {
-                bundles: allBundles,
-              }).catch(() => {});
-            }
-            const hits = searchSqliteCatalog(
-              options.downloadFolder,
-              query,
-              options,
-            );
-            if (options.json) {
-              writeRawStdout(
-                `${
-                  JSON.stringify(
-                    {
-                      query,
-                      backend: "sqlite-fts5",
-                      count: hits.length,
-                      results: hits,
-                    },
-                    null,
-                    2,
-                  )
-                }\n`,
-              );
-              printedJson = true;
-            } else {
-              console.log(
-                `SQLite FTS5 Search for "${query}": ${hits.length} match(es)`,
-              );
-              for (const h of hits) {
-                console.log(
-                  `  ${h.name} — ${h.bundleTitle}${
-                    h.publisher ? ` (${h.publisher})` : ""
-                  }${h.formats ? ` [${h.formats}]` : ""}`,
-                );
-              }
-            }
-          } else {
-            printSearchResults(
-              allBundles,
-              query,
-              Boolean(options.json),
-              options,
-            );
-            if (options.json) printedJson = true;
-          }
+          printSearchResults(
+            allBundles,
+            query,
+            Boolean(options.json),
+            options,
+          );
+          if (options.json) printedJson = true;
         }
       } else if (command === COMMANDS.unclaimed) {
         progress.stop();
@@ -1396,6 +1437,7 @@ async function runCycle(
           options,
           command === COMMANDS.repair,
           workerPool,
+          ctx,
         );
       } else if (!behavior.cleanupOnly) {
         downloadItems(
@@ -1407,20 +1449,16 @@ async function runCycle(
           signal,
           options,
           workerPool,
+          ctx,
         );
       }
     }
 
-    // Wait for queues sequentially: fileCheck enqueues tasks into downloads,
-    // so fileCheck must drain completely before awaiting downloads.done()
     await queues.orderInfo.done();
     await queues.fileCheck.done();
     await queues.downloads.done();
     await waitForExtractions();
-    await waitForChecksumFlushes();
 
-    // CRITICAL: Stop immediately if aborted by SIGINT/SIGTERM so clean(), hooks,
-    // webhooks, and failed.json mutations NEVER race with signal shutdown.
     if (signal.aborted) {
       return EXIT_CODES.SIGINT;
     }
@@ -1459,14 +1497,6 @@ async function runCycle(
           );
         }
       }
-      if (!options.dryRun && !subsetFilterActive) {
-        await writeJsonFile(
-          options.downloadFolder,
-          "filteredBundles.json",
-          filteredBundles,
-        );
-      }
-      // Preserve archived Trove/Vault titles that Humble rotated out of the active Vault unless `cleanuptrove` was explicitly requested
       if (command !== COMMANDS.trove) {
         await clean(
           filteredBundles,
@@ -1474,45 +1504,23 @@ async function runCycle(
           options,
           totals,
           progress,
-          getActivePartFiles(),
+          ctx.activePartFiles,
         );
       }
     }
 
-    if (canSaveChecksumCache) {
-      if (isChecksumCacheDirty(checksums)) {
-        await writeJsonFile(options.downloadFolder, cacheFileName, checksums);
-      }
-
+    if (canSaveChecksumCache && stateStore) {
+      stateStore.flushDirtyChecksums(checksums);
       if (!behavior.readOnly && !options.dryRun) {
-        // Clean up empty folders
         await deleteEmptyFolders(options.downloadFolder);
       }
     }
 
-    // Mirror catalog, checksums, and troves into SQLite WAL + FTS5 (`library.db`) in a single atomic transaction
-    if (options.sqlite && !options.dryRun && options.downloadFolder) {
-      const hasPayload = allBundles.length > 0 ||
-        Object.keys(checksums).length > 0 ||
-        allTroves.length > 0;
-      if (hasPayload) {
-        await syncCatalogToSqlite(options.downloadFolder, {
-          bundles: allBundles.length > 0 ? allBundles : undefined,
-          checksums: Object.keys(checksums).length > 0 ? checksums : undefined,
-          troves: allTroves.length > 0 ? allTroves : undefined,
-          filteredItems: filteredBundles.length > 0
-            ? filteredBundles
-            : undefined,
-          pruneMissing: !subsetFilterActive,
-        }).catch(() => {});
-      }
-    }
-
-    // Write mount sentinel `.humble-dl.mount-id` after successful mutating runs
     if (
       !options.dryRun &&
       options.downloadFolder &&
-      (!behavior.readOnly || command === COMMANDS.repair ||
+      (!behavior.readOnly ||
+        command === COMMANDS.repair ||
         command === COMMANDS.sidecars)
     ) {
       await ensureMountSentinel(options.downloadFolder);
@@ -1532,25 +1540,24 @@ async function runCycle(
       );
     }
 
-    // Persist or clear failed.json without dropping un-attempted / budget-skipped failures
+    // Persist or clear failed downloads in SQLite (`failed_downloads`)
     if (
       !options.dryRun &&
+      stateStore &&
       (!behavior.readOnly ||
         command === COMMANDS.verify ||
         command === COMMANDS.repair)
     ) {
       const currentFailed = totals.failedDownloads ?? [];
       if (options.retryFailed) {
-        // Retain any entries from loadedFailedEntries that were NOT attempted (e.g. filtered out)
-        // or if budget-skipped during retry, merge them with the new failures.
         const hadSkipped = (totals.skippedDownloads ?? 0) > 0;
         const retained = hadSkipped
           ? loadedFailedEntries
           : loadedFailedEntries.filter((f) => {
-            const strict = getFailedEntryMatchKey(f);
-            const legacy = getFailedLegacyMatchKey(f);
-            return !attemptedFailedKeys.has(strict) &&
-              !attemptedFailedKeys.has(legacy);
+            const key = getFailedEntryMatchKey(f);
+            const legacyKey = `${f.bundle}::${f.fileName}`.toLowerCase();
+            return !attemptedFailedKeys.has(key) &&
+              !attemptedFailedKeys.has(legacyKey);
           });
         const mergedMap = new Map<string, FailedDownload>();
         for (const f of retained) mergedMap.set(getFailedEntryMatchKey(f), f);
@@ -1559,29 +1566,32 @@ async function runCycle(
         }
         const mergedFailed = [...mergedMap.values()];
         if (mergedFailed.length > 0) {
-          await writeJsonFile(
-            options.downloadFolder,
-            "failed.json",
-            mergedFailed,
-          ).catch(() => {});
+          stateStore.saveFailedDownloads(mergedFailed);
         } else {
-          await Deno.remove(
-            resolve(options.downloadFolder, "failed.json"),
-          ).catch(() => {});
+          stateStore.clearFailedDownloads();
         }
       } else if (currentFailed.length > 0) {
-        await writeJsonFile(
-          options.downloadFolder,
-          "failed.json",
-          currentFailed,
-        ).catch(() => {});
+        stateStore.saveFailedDownloads(currentFailed);
       } else if (!subsetFilterActive && (totals.skippedDownloads ?? 0) === 0) {
-        // Clean up stale failed.json after a full, clean run
-        await Deno.remove(
-          resolve(options.downloadFolder, "failed.json"),
-        ).catch(() => {});
+        stateStore.clearFailedDownloads();
       }
     }
+
+    // Also update local_path links in SQLite items table after mutating runs
+    if (
+      stateStore &&
+      !options.dryRun &&
+      !behavior.readOnly &&
+      allBundles.length > 0 &&
+      filteredBundles.length > 0 &&
+      !subsetFilterActive
+    ) {
+      stateStore.syncBundles(allBundles, {
+        filteredItems: filteredBundles,
+        pruneMissing: false,
+      });
+    }
+    void allTroves;
 
     if (
       options.webhook &&
@@ -1641,27 +1651,35 @@ async function runCycle(
       );
     }
 
-    if (
-      !isMachineReadableFieldOutput && (!options.json || !printedJson)
-    ) {
+    if (!isMachineReadableFieldOutput && (!options.json || !printedJson)) {
       printRunSummary(totals, Boolean(options.json));
     }
 
-    if ((totals.failedDownloads?.length ?? 0) > 0) {
-      return EXIT_CODES.PARTIAL_FAILURE;
-    }
-    return EXIT_CODES.OK;
+    const exitCode = (totals.failedDownloads?.length ?? 0) > 0
+      ? EXIT_CODES.PARTIAL_FAILURE
+      : EXIT_CODES.OK;
+    sink.emit({ type: "cycle:complete", command, totals, exitCode });
+    return exitCode;
   } finally {
     workerPool?.close();
-    activeState.workerPool = undefined;
+    if (activeState.workerPool === workerPool) {
+      activeState.workerPool = undefined;
+    }
+    stateStore?.close();
+    if (activeState.stateStore === stateStore) {
+      activeState.stateStore = undefined;
+    }
     progress.stop();
-    activeProgress = undefined;
-    activeLock?.release();
-    activeLock = undefined;
-    activeState.queues = undefined;
-    activeState.checksums = undefined;
-    activeState.canSaveChecksumCache = false;
-    activeState.totals = undefined;
+    if (activeProgress === progress) activeProgress = undefined;
+    cycleLock?.release();
+    if (activeLock === cycleLock) activeLock = undefined;
+    if (activeState.queues === queues) {
+      activeState.queues = undefined;
+      activeState.checksums = undefined;
+      activeState.canSaveChecksumCache = false;
+      activeState.totals = undefined;
+      activeState.ctx = undefined;
+    }
   }
 }
 

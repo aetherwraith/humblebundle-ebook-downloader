@@ -2,40 +2,42 @@ import { assert, assertEquals } from "@std/assert";
 import { exists } from "@std/fs";
 import { join } from "@std/path";
 import {
-  buildOpdsFeedXml,
-  buildUnclaimedReport,
-  bundleMatchesFilters,
-  clean,
-  computeAndPrintDiff,
-  deleteEmptyFolders,
-  exportCatalog,
+  getExtractedDirPath,
+  isExtractableArchive,
+} from "../../utils/archives.ts";
+import {
   exportChecksumManifests,
   findAndDedupDuplicates,
-  generateAudioPlaylists,
-  getExtractedDirPath,
-  isChecksumCacheDirty,
-  isExtractableArchive,
-  isUnmigratedLegacyBundle,
-  loadChecksumCache,
-  pruneTrash,
+} from "../../utils/dedup.ts";
+import { runDoctorDiagnostics } from "../../utils/doctor.ts";
+import {
+  LOCK_FILE_NAME,
   readJsonFile,
-  restoreTrash,
-  runDoctorDiagnostics,
-  walkExistingFiles,
-  writeComicInfoSidecar,
-  writeExternalLinkSidecars,
   writeJsonFile,
   writeJsonFileSync,
+} from "../../utils/fsStore.ts";
+import { deleteEmptyFolders, walkExistingFiles } from "../../utils/fsWalk.ts";
+import { buildOpdsFeedXml, exportCatalog } from "../../utils/opdsServer.ts";
+import {
+  buildUnclaimedReport,
+  bundleMatchesFilters,
+  computeAndPrintDiff,
+  isUnmigratedLegacyBundle,
+} from "../../utils/reports.ts";
+import {
+  generateAudioPlaylists,
+  writeComicInfoSidecar,
+  writeExternalLinkSidecars,
   writeNfoSidecar,
   writeOpfSidecar,
   writeSeriesJsonSidecar,
-} from "../../utils/fileUtils.ts";
+} from "../../utils/sidecars.ts";
+import { clean, pruneTrash, restoreTrash } from "../../utils/trashAndClean.ts";
 import {
   crc32,
   verifyZipArchiveIntegrity,
   withZipArchive,
 } from "../../utils/zipReader.ts";
-import { LOCK_FILE_NAME } from "../../utils/fsStore.ts";
 import { compileItemFilters } from "../../utils/generic.ts";
 import { DownloadInfo, Options, Totals } from "../../types/general.ts";
 import { Bundle, Checksums } from "../../types/bundle.ts";
@@ -368,37 +370,6 @@ Deno.test("generateAudioPlaylists & clean - generates M3U8 playlists and preserv
   });
 });
 
-Deno.test("loadChecksumCache & isChecksumCacheDirty - tracks nested & top-level mutations and resets on writeJsonFile", async () => {
-  await withTempDir(async (dir) => {
-    await writeJsonFile(dir, "checksums.json", {
-      "book.epub": { sha1: "abc" },
-    });
-
-    const options = { downloadFolder: dir } as Options;
-    const silentProgress = { log: () => {} } as unknown;
-    const cache = await loadChecksumCache(
-      options,
-      silentProgress as Parameters<typeof loadChecksumCache>[1],
-    );
-
-    // Reading does not mark dirty
-    assertEquals(cache["book.epub"]?.sha1, "abc");
-    assertEquals(isChecksumCacheDirty(cache), false);
-
-    // Nested mutation marks dirty
-    cache["book.epub"].verifiedSize = 1024;
-    assertEquals(isChecksumCacheDirty(cache), true);
-
-    // Saving resets dirty flag
-    await writeJsonFile(dir, "checksums.json", cache);
-    assertEquals(isChecksumCacheDirty(cache), false);
-
-    // Deleting a key marks dirty
-    delete cache["book.epub"];
-    assertEquals(isChecksumCacheDirty(cache), true);
-  });
-});
-
 Deno.test("buildUnclaimedReport - detects unclaimed Choice picks, unredeemed keys, and external links", () => {
   const bundles = [
     {
@@ -448,22 +419,6 @@ Deno.test("buildUnclaimedReport - detects unclaimed Choice picks, unredeemed key
   );
   assertEquals(report.unmigratedLegacy.length, 1);
   assertEquals(report.unmigratedLegacy[0].gameKey, "choice_key_1");
-});
-
-Deno.test("writeJsonFile - writes compact JSON for large caches and pretty JSON for config files", async () => {
-  await withTempDir(async (dir) => {
-    await writeJsonFile(dir, "bundles.json", [{ gamekey: "k1" }]);
-    await writeJsonFile(dir, "options.json", { parallel: 5 });
-
-    const bundlesRaw = await Deno.readTextFile(join(dir, "bundles.json"));
-    const optionsRaw = await Deno.readTextFile(join(dir, "options.json"));
-
-    assertEquals(bundlesRaw, '[{"gamekey":"k1"}]');
-    assert(
-      optionsRaw.includes("\n"),
-      "options.json should remain pretty-printed",
-    );
-  });
 });
 
 Deno.test("writeNfoSidecar - writes album and movie .nfo XML sidecars", async () => {

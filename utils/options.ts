@@ -21,7 +21,6 @@ import {
   argBooleans,
   argDefaults,
   argDescriptions,
-  argNoSave,
   argRequired,
   AuthError,
   COMMAND_ALIASES,
@@ -33,7 +32,6 @@ import {
   MISSING_AUTH_TOKEN_ERROR,
   MISSING_DOWNLOAD_FOLDER_ERROR,
   OPTION_SCHEMA,
-  optionsFileName,
   SUPPORTED_AUDIO_FORMATS,
   SUPPORTED_BUNDLE_FIELDS,
   SUPPORTED_EXPORT_SUMS,
@@ -42,12 +40,11 @@ import {
   SUPPORTED_WEBHOOK_FORMATS,
   version,
 } from "./constants.ts";
-import { readJsonFile, readJsonFileStrict, writeJsonFile } from "./fsStore.ts";
+import { readJsonFileStrict } from "./fsStore.ts";
+import { SQLITE_CATALOG_FILENAME } from "./sqliteCatalog.ts";
 
 import { BundleRule, Options } from "../types/general.ts";
 import { Platform } from "../types/bundle.ts";
-import { generateShellCompletion } from "./completions.ts";
-export { generateShellCompletion };
 import { parseBandwidthSchedule } from "./streamProgress.ts";
 import { TrovePlatform } from "../types/trove.ts";
 
@@ -753,21 +750,7 @@ export async function checkOptions(options: Options): Promise<void> {
   }
 
   validateInitialOptions(options);
-
-  const savedOptions: Partial<Options> = options.downloadFolder
-    ? await readJsonFile<Partial<Options>>(
-      options.downloadFolder,
-      optionsFileName,
-    )
-    : {};
-  const optionsToSave = initializeOptionsToSave();
-  processOptions(
-    options,
-    savedOptions as Options,
-    optionsToSave,
-    configuredKeys,
-    passedFlags,
-  );
+  processOptions(options, configuredKeys, passedFlags);
 
   if (options.showConfig) {
     const canonical: Record<string, unknown> = {
@@ -783,7 +766,7 @@ export async function checkOptions(options: Options): Promise<void> {
         typeof options[key] === "string"
       ) {
         try {
-          const u = new URL(options[key] as string);
+          const u = new URL((options[key] as string).split("|")[0]);
           canonical[key] = `${u.protocol}//${u.host}/[REDACTED]`;
         } catch {
           canonical[key] = "[REDACTED]";
@@ -816,21 +799,6 @@ export async function checkOptions(options: Options): Promise<void> {
     }
     Deno.exit(0);
   }
-
-  const hasSavedDiff = Object.keys(optionsToSave).some(
-    (k) => !isOptionValueEqual(savedOptions[k], optionsToSave[k]),
-  );
-  const cmdSchema = COMMAND_SCHEMA[options.command ?? ""];
-  if (
-    options.downloadFolder &&
-    !options.checkAuth &&
-    !options.profile &&
-    hasSavedDiff &&
-    !options.dryRun &&
-    !cmdSchema?.readOnly
-  ) {
-    await writeJsonFile(options.downloadFolder, optionsFileName, optionsToSave);
-  }
 }
 
 /**
@@ -859,15 +827,20 @@ export function validateInitialOptions(options: Options): void {
   const cmdSchema = COMMAND_SCHEMA[commandArg];
   let hasCachedCatalog = false;
   if (options.downloadFolder && !options.update) {
-    const cacheFile = commandArg === COMMANDS.trove ||
+    const legacyCacheFile = commandArg === COMMANDS.trove ||
         commandArg === COMMANDS.cleanupTrove
       ? "troves.json"
       : "bundles.json";
-    try {
-      const st = Deno.statSync(resolve(options.downloadFolder, cacheFile));
-      hasCachedCatalog = st.isFile && st.size > 2;
-    } catch {
-      hasCachedCatalog = false;
+    for (const candidate of [SQLITE_CATALOG_FILENAME, legacyCacheFile]) {
+      try {
+        const st = Deno.statSync(resolve(options.downloadFolder, candidate));
+        if (st.isFile && st.size > 2) {
+          hasCachedCatalog = true;
+          break;
+        }
+      } catch {
+        // keep checking
+      }
     }
   }
   const canRunWithoutToken = Boolean(options.showConfig) ||
@@ -912,19 +885,6 @@ export function validateInitialOptions(options: Options): void {
   } else {
     options.command = commandArg;
   }
-}
-
-/**
- * Initializes a clean template object containing only persisted option keys (excluding `argNoSave`).
- */
-export function initializeOptionsToSave(): Partial<Options> {
-  const saved: Partial<Options> = {};
-  for (const [key, defaultVal] of Object.entries(argDefaults)) {
-    if (!argNoSave.includes(key)) {
-      saved[key] = Array.isArray(defaultVal) ? [...defaultVal] : defaultVal;
-    }
-  }
-  return saved;
 }
 
 function splitCommaValues(values?: unknown): string[] {
@@ -989,8 +949,6 @@ const VALID_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9a-zA-Z]+$/;
  */
 export function processOptions(
   options: Options,
-  savedOptions: Options,
-  optionsToSave: Partial<Options>,
   configuredKeys?: ReadonlySet<string>,
   existingPassedFlags?: ReadonlySet<string>,
 ): void {
@@ -1211,22 +1169,6 @@ export function processOptions(
   }
 
   for (const key of Object.keys(OPTION_SCHEMA)) {
-    // Normalize current CLI/env values before diffing against options.json
-    if (normalizedArrayKeys.has(key)) {
-      options[key] = normalizeArrayOption(key, options[key]);
-    }
-
-    if (!OPTION_SCHEMA[key].noSave && !(key === "platform" && isTroveCmd)) {
-      handleOptionDifferences(
-        key,
-        options,
-        savedOptions,
-        optionsToSave,
-        passedFlags,
-        configuredKeys,
-      );
-    }
-
     if (normalizedArrayKeys.has(key)) {
       options[key] = normalizeArrayOption(key, options[key]);
     }
@@ -1266,18 +1208,6 @@ export function processOptions(
         }
         break;
     }
-    if (!OPTION_SCHEMA[key].noSave && !(key === "platform" && isTroveCmd)) {
-      if (options[key] !== undefined) {
-        optionsToSave[key] = options[key];
-      }
-    } else if (
-      key === "platform" &&
-      isTroveCmd &&
-      Array.isArray(savedOptions.platform) &&
-      savedOptions.platform.length > 0
-    ) {
-      optionsToSave.platform = savedOptions.platform;
-    }
   }
 }
 
@@ -1316,96 +1246,6 @@ export function isOptionExplicitlySet(
     candidates.push(a.length === 1 ? `-${a}` : `--${a}`);
   }
   return candidates.some((flag) => flagSet.has(flag));
-}
-
-/**
- * Manages differences between CLI-provided options and previously saved options.
- */
-function handleOptionDifferences(
-  key: string,
-  options: Options,
-  savedOptions: Options,
-  optionsToSave: Partial<Options>,
-  passedFlags?: ReadonlySet<string>,
-  configuredKeys?: ReadonlySet<string>,
-): void {
-  if (options[key] !== undefined) {
-    optionsToSave[key] = options[key];
-  }
-  const isArrayKey = key === "format" ||
-    key === "audioFormat" ||
-    key === "videoQuality" ||
-    key === "platform";
-  const normalizedSaved = Object.hasOwn(savedOptions, key)
-    ? (isArrayKey && Array.isArray(savedOptions[key])
-      ? normalizeArrayOption(key, savedOptions[key])
-      : savedOptions[key])
-    : undefined;
-
-  if (
-    Object.hasOwn(savedOptions, key) &&
-    !isOptionValueEqual(normalizedSaved, options[key])
-  ) {
-    const isExplicitCli = isOptionExplicitlySet(key, Deno.args, passedFlags);
-    const isConfigured = Boolean(configuredKeys?.has(key));
-    if (!isExplicitCli && !isConfigured) {
-      // If not explicitly passed on CLI or via env/.humblerc.json, use the previously saved option
-      if (isArrayKey && Array.isArray(savedOptions[key])) {
-        const normalized = normalizedSaved as string[];
-        if (normalized.length > 0) {
-          options[key] = normalized;
-          optionsToSave[key] = normalized;
-        }
-      } else if (
-        key === "parallel" &&
-        (typeof normalizedSaved !== "number" ||
-          !Number.isFinite(normalizedSaved) ||
-          !Number.isInteger(normalizedSaved) ||
-          normalizedSaved < 1)
-      ) {
-        // Ignore corrupt saved parallel value
-      } else {
-        options[key] = normalizedSaved;
-        optionsToSave[key] = normalizedSaved;
-      }
-    } else if (
-      isExplicitCli &&
-      !options.yes &&
-      !options.dryRun &&
-      !options.json &&
-      !options.showConfig &&
-      !options.checkAuth &&
-      !COMMAND_SCHEMA[options.command ?? ""]?.readOnly &&
-      Deno.stdin.isTerminal()
-    ) {
-      // Explicitly passed on CLI in interactive terminal, prompt to confirm override
-      const useNewValue = promptOptionChange(
-        key,
-        normalizedSaved,
-        options[key],
-      );
-      if (!useNewValue?.toLowerCase()?.includes("y")) {
-        options[key] = normalizedSaved;
-        optionsToSave[key] = normalizedSaved;
-      }
-    }
-  }
-}
-
-/**
- * Prompts user for interactive confirmation when an option differs from saved configuration.
- */
-function promptOptionChange(
-  key: string,
-  original: unknown,
-  newValue: unknown,
-): string | null {
-  return prompt(
-    `${key} differs from saved.\n\toriginal: ${
-      JSON.stringify(original)
-    }\n\tnew: ${JSON.stringify(newValue)}\nUse new value (y/N)?`,
-    "N",
-  );
 }
 
 /**

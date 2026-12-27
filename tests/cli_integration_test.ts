@@ -116,7 +116,7 @@ Deno.test("CLI integration - --retry-failed skips clean() and preserves existing
     await Deno.writeTextFile(existingBookPath, "Hello World");
     await Deno.writeTextFile(join(dir, "failed.json"), JSON.stringify([]));
 
-    // Run ebooks --retry-failed against empty failed.json with a dummy token
+    // Run ebooks --retry-failed against empty failed store with a dummy token
     const res = await runCli([
       "ebooks",
       "-d",
@@ -124,7 +124,6 @@ Deno.test("CLI integration - --retry-failed skips clean() and preserves existing
       "-t",
       "dummy_token",
       "--retry-failed",
-      "--yes",
     ]);
     assertEquals(res.code, 0, res.stderr);
     // Existing library file MUST NOT have been deleted by clean()!
@@ -476,20 +475,21 @@ Deno.test("CLI integration - doctor --fix, restore-trash, --publisher, and --sql
     const docJson = JSON.parse(docRes.stdout);
     assert(docJson.fixesApplied.length >= 1);
 
-    // 2. search --sqlite --json builds library.db and returns FTS5 hits
+    // 2. search --json automatically migrates bundles.json into library.db and returns matches
     const searchRes = await runCli([
       "search",
       "Quantum",
       "-d",
       dir,
-      "--sqlite",
       "--json",
     ]);
     assertEquals(searchRes.code, 0, searchRes.stderr);
     const searchJson = JSON.parse(searchRes.stdout);
-    assertEquals(searchJson.backend, "sqlite-fts5");
-    assertEquals(searchJson.count, 1);
-    assertEquals(searchJson.results[0].name, "Quantum Computing Essentials");
+    assertEquals(searchJson.length, 1);
+    assertEquals(searchJson[0].product, "Quantum Computing Essentials");
+    // Verify library.db was created automatically by SQLite-first migration
+    const dbStat = await Deno.stat(join(dir, "library.db"));
+    assert(dbStat.isFile && dbStat.size > 0);
 
     // 3. restore-trash restores a trashed file via CLI
     await Deno.mkdir(join(dir, ".trash"), { recursive: true });

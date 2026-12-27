@@ -78,8 +78,6 @@ export const SUPPORTED_BROWSERS = [
   "opera",
 ] as const;
 
-export const optionsFileName = "options.json";
-export const cacheFileName = "checksums.json";
 export const logFileName = "humblebundle.log";
 
 export const version = packageInfo.version;
@@ -132,7 +130,6 @@ export const COMMANDS = {
   duplicates: "duplicates",
   ebooks: "ebooks",
   export: "export",
-  list: "list",
   repair: "repair",
   restoreTrash: "restoretrash",
   search: "search",
@@ -196,6 +193,7 @@ export const COMMAND_ALIASES: Record<string, string> = {
   detail: COMMANDS.details,
   info: COMMANDS.details,
   find: COMMANDS.search,
+  list: COMMANDS.stats,
   diag: COMMANDS.doctor,
   diagnose: COMMANDS.doctor,
   dupes: COMMANDS.duplicates,
@@ -327,16 +325,6 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
   [COMMANDS.stats]: {
     description:
       "Display library breakdown, format statistics, and top publishers",
-    readOnly: true,
-    skipChecksumSave: true,
-    printsJsonDirectly: true,
-    offlineCacheable: true,
-    allowWithoutTokenWithCache: true,
-    supportsWatch: false,
-    authMode: "withoutCache",
-  },
-  [COMMANDS.list]: {
-    description: "Alias for stats",
     readOnly: true,
     skipChecksumSave: true,
     printsJsonDirectly: true,
@@ -546,7 +534,7 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     default: false,
     noSave: true,
     description:
-      "Discard local bundles.json cache and re-fetch all bundle details from the API",
+      "Discard cached bundle details in library.db and re-fetch all bundle details from the API",
   },
   dryRun: {
     type: "boolean",
@@ -555,14 +543,6 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     noSave: true,
     description:
       "Preview downloads and cleanups without modifying files on disk",
-  },
-  yes: {
-    type: "boolean",
-    default: false,
-    alias: "y",
-    noSave: true,
-    description:
-      "Non-interactive mode: accept CLI flag overrides over saved options.json without prompting",
   },
   showConfig: {
     type: "boolean",
@@ -604,7 +584,7 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     default: false,
     noSave: true,
     description:
-      "Remove stale checksums.json entries whose files no longer exist on disk (during checksums)",
+      "Remove stale checksum entries from library.db whose files no longer exist on disk (during checksums)",
   },
   opf: {
     type: "boolean",
@@ -925,7 +905,7 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     default: false,
     noSave: true,
     description:
-      "Only process items recorded in <downloadFolder>/failed.json from a previous failed run",
+      "Only process failed items recorded in library.db from a previous failed run",
   },
   comicInfo: {
     type: "boolean",
@@ -1014,13 +994,6 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     description:
       "Bind address for the built-in OPDS/library HTTP server (`serve`, default 127.0.0.1)",
   },
-  sqlite: {
-    type: "boolean",
-    default: false,
-    noSave: true,
-    description:
-      "Sync and query a local SQLite FTS5 catalog database (<downloadFolder>/library.db)",
-  },
   hashParallel: {
     type: "number",
     noSave: true,
@@ -1032,7 +1005,7 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     default: false,
     noSave: true,
     description:
-      "USB/NAS mount guard: abort if downloadFolder lacks an existing bundles.json / checksums.json / .humble-dl.mount-id sentinel",
+      "USB/NAS mount guard: abort if downloadFolder lacks an existing library.db / .humble-dl.mount-id sentinel",
   },
   serveAuth: {
     type: "string",
@@ -1065,25 +1038,25 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     default: false,
     noSave: true,
     description:
-      "In --watch mode, automatically retry transient failed.json items once their exponential cooldown expires",
+      "In --watch mode, automatically retry transient failed items once their exponential cooldown expires",
   },
   notifyKomga: {
     type: "string",
     noSave: true,
     description:
-      "Trigger a Komga library scan on new downloads (format: http://host:port:<libraryId>; auth via --webhook-header)",
+      "Trigger a Komga library scan on new downloads (format: url|libraryId|apiKey or url:libraryId)",
   },
   notifyKavita: {
     type: "string",
     noSave: true,
     description:
-      "Trigger a Kavita library scan on new downloads (format: http://host:port:<libraryId>; auth via --webhook-header)",
+      "Trigger a Kavita library scan on new downloads (format: url|libraryId|apiKey or url:libraryId)",
   },
   notifyAbs: {
     type: "string",
     noSave: true,
     description:
-      "Trigger an Audiobookshelf library scan on new downloads (format: http://host:port:<libraryId>; auth via --webhook-header)",
+      "Trigger an Audiobookshelf library scan on new downloads (format: url|libraryId|token or url:libraryId)",
   },
 };
 
