@@ -759,64 +759,98 @@ async function moveFileCrossDevice(src: string, dst: string): Promise<void> {
 
 const SIDECAR_EXT_SET = new Set(SIDECAR_EXTENSIONS);
 
-async function hasSiblingMediaForStem(
-  candidatePath: string,
-  candidateStemLower: string,
-): Promise<boolean> {
-  const dir = dirname(candidatePath);
-  const candidateLower = candidatePath.toLowerCase();
-  try {
-    for await (const entry of Deno.readDir(dir)) {
-      if (!entry.isFile) continue;
-      const fullPath = resolve(dir, entry.name);
-      const lower = fullPath.toLowerCase();
-      if (lower === candidateLower) continue;
-      if (stripFileExtension(lower) !== candidateStemLower) continue;
-      const dotIdx = lower.lastIndexOf(".");
-      const ext = dotIdx !== -1 ? lower.slice(dotIdx) : "";
-      if (!SIDECAR_EXT_SET.has(ext)) {
-        return true;
+/**
+ * Per-directory cached index built via a single `Deno.readDir()` pass during bulk
+ * relocations/hardlinks, eliminating O(N^2) directory scans and per-sidecar `stat()`
+ * probes when reorganizing flat libraries with tens of thousands of files.
+ */
+export interface DirMediaIndex {
+  mediaByStem: Map<string, Set<string>>;
+  sidecarByStemExt: Map<string, string>;
+}
+
+function getDirMediaIndex(
+  dir: string,
+  cache?: Map<string, Promise<DirMediaIndex>>,
+): Promise<DirMediaIndex> {
+  const dirKey = normalizeFsKey(dir);
+  const existing = cache?.get(dirKey);
+  if (existing) return existing;
+
+  const load = (async (): Promise<DirMediaIndex> => {
+    const mediaByStem = new Map<string, Set<string>>();
+    const sidecarByStemExt = new Map<string, string>();
+    try {
+      for await (const entry of Deno.readDir(dir)) {
+        if (!entry.isFile) continue;
+        const fullPath = resolve(dir, entry.name);
+        const lower = fullPath.toLowerCase();
+        const dotIdx = lower.lastIndexOf(".");
+        const ext = dotIdx !== -1 ? lower.slice(dotIdx) : "";
+        if (SIDECAR_EXT_SET.has(ext)) {
+          sidecarByStemExt.set(lower, fullPath);
+        } else {
+          const stem = stripFileExtension(lower);
+          let set = mediaByStem.get(stem);
+          if (!set) {
+            set = new Set<string>();
+            mediaByStem.set(stem, set);
+          }
+          set.add(lower);
+        }
       }
+    } catch {
+      // Directory unreadable
     }
-  } catch {
-    return false;
-  }
-  return false;
+    return { mediaByStem, sidecarByStemExt };
+  })();
+
+  cache?.set(dirKey, load);
+  return load;
 }
 
 async function transferSidecars(
   candidatePath: string,
   targetPath: string,
   mode: "relocate" | "hardlink",
+  dirIndexCache?: Map<string, Promise<DirMediaIndex>>,
 ): Promise<void> {
   const candidateStem = stripFileExtension(candidatePath);
   const targetStem = stripFileExtension(targetPath);
+  const candidateStemLower = candidateStem.toLowerCase();
+  const candidateLower = candidatePath.toLowerCase();
+  const dir = dirname(candidatePath);
 
-  // Check which sidecars actually exist before spending a Deno.readDir on sibling checks
-  const existingExts: string[] = [];
-  await Promise.all(
-    SIDECAR_EXTENSIONS.map(async (ext) => {
-      const oldSidecar = `${candidateStem}${ext}`;
-      const newSidecar = `${targetStem}${ext}`;
-      if (normalizeFsKey(oldSidecar) === normalizeFsKey(newSidecar)) return;
-      try {
-        const st = await Deno.stat(oldSidecar);
-        if (st.isFile) existingExts.push(ext);
-      } catch {
-        // Sidecar not present
-      }
-    }),
+  const idx = await getDirMediaIndex(dir, dirIndexCache);
+  if (mode === "relocate") {
+    idx.mediaByStem.get(candidateStemLower)?.delete(candidateLower);
+  }
+
+  const existingPairs: Array<{ ext: string; oldSidecar: string; key: string }> =
+    [];
+  for (const ext of SIDECAR_EXTENSIONS) {
+    const lookupKey = `${candidateStemLower}${ext}`;
+    const actualOld = idx.sidecarByStemExt.get(lookupKey);
+    if (!actualOld) continue;
+    const newSidecar = `${targetStem}${ext}`;
+    if (normalizeFsKey(actualOld) === normalizeFsKey(newSidecar)) continue;
+    existingPairs.push({ ext, oldSidecar: actualOld, key: lookupKey });
+  }
+  if (existingPairs.length === 0) return;
+
+  const siblings = idx.mediaByStem.get(candidateStemLower);
+  const hasOtherMedia = Boolean(
+    siblings &&
+      (siblings.size > 1 ||
+        (siblings.size === 1 && !siblings.has(candidateLower))),
   );
-  if (existingExts.length === 0) return;
-
-  const copyInsteadOfMove = mode === "relocate" &&
-    await hasSiblingMediaForStem(candidatePath, candidateStem.toLowerCase());
+  const copyInsteadOfMove = mode === "relocate" && hasOtherMedia;
 
   await Promise.all(
-    existingExts.map(async (ext) => {
-      const oldSidecar = `${candidateStem}${ext}`;
+    existingPairs.map(async ({ ext, oldSidecar, key }) => {
       const newSidecar = `${targetStem}${ext}`;
       if (mode === "relocate" && !copyInsteadOfMove) {
+        idx.sidecarByStemExt.delete(key);
         await moveFileCrossDevice(oldSidecar, newSidecar).catch(() => {});
       } else if (copyInsteadOfMove) {
         await Deno.copyFile(oldSidecar, newSidecar).catch(() => {});
@@ -847,6 +881,7 @@ async function applyExistingCandidate(
   hashIndex?: Map<string, Set<string>>,
   activeTargetPaths?: ReadonlySet<string>,
   dryRunRelocated?: Set<string>,
+  dirIndexCache?: Map<string, Promise<DirMediaIndex>>,
 ): Promise<boolean> {
   if (!downloadFolder || !hasExpectedHash(download)) return false;
 
@@ -931,7 +966,7 @@ async function applyExistingCandidate(
         }
       }
 
-      await transferSidecars(candidatePath, targetPath, mode);
+      await transferSidecars(candidatePath, targetPath, mode, dirIndexCache);
 
       const newKey = getChecksumCacheKey(
         download.filePath,
@@ -997,6 +1032,7 @@ export function tryRelocateExistingFile(
   hashIndex?: Map<string, Set<string>>,
   activeTargetPaths?: ReadonlySet<string>,
   dryRunRelocated?: Set<string>,
+  dirIndexCache?: Map<string, Promise<DirMediaIndex>>,
 ): Promise<boolean> {
   return applyExistingCandidate(
     "relocate",
@@ -1009,6 +1045,7 @@ export function tryRelocateExistingFile(
     hashIndex,
     activeTargetPaths,
     dryRunRelocated,
+    dirIndexCache,
   );
 }
 
@@ -1025,6 +1062,7 @@ export function tryHardlinkExistingFile(
   downloadFolder?: string,
   dryRun = false,
   hashIndex?: Map<string, Set<string>>,
+  dirIndexCache?: Map<string, Promise<DirMediaIndex>>,
 ): Promise<boolean> {
   return applyExistingCandidate(
     "hardlink",
@@ -1035,6 +1073,9 @@ export function tryHardlinkExistingFile(
     downloadFolder,
     dryRun,
     hashIndex,
+    undefined,
+    undefined,
+    dirIndexCache,
   );
 }
 

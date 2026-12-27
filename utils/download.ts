@@ -16,6 +16,7 @@ import {
   buildChecksumHashIndex,
   checkSignatureMatch,
   checksum,
+  DirMediaIndex,
   getChecksumCacheKey,
   getChecksumEntry,
   getExpectedApiHashFingerprint,
@@ -1203,6 +1204,7 @@ export function downloadItems(
     filteredBundles.map((d) => normalizeFsKey(d.filePath)),
   );
   const dryRunRelocated = new Set<string>();
+  const dirIndexCache = new Map<string, Promise<DirMediaIndex>>();
   const maybeFlushChecksums = createChecksumFlusher(
     options,
     checksums,
@@ -1284,7 +1286,11 @@ export function downloadItems(
             hashIndex,
             activeTargetPaths,
             dryRunRelocated,
+            dirIndexCache,
           );
+          if (match) {
+            await maybeFlushChecksums();
+          }
         }
 
         if (!match && options?.linkDuplicates) {
@@ -1337,6 +1343,7 @@ export function downloadItems(
             options?.downloadFolder,
             options?.dryRun,
             hashIndex,
+            dirIndexCache,
           );
           if (match) {
             releaseHashReservation();
