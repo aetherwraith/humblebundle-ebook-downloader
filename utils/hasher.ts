@@ -368,3 +368,50 @@ export function createStreamHasher(
     },
   };
 }
+
+export const ONE_SHOT_HASH_MAX_BYTES = 16 * 1024 * 1024;
+const DIRECT_FILE_READ_BUFFER_SIZE = 1024 * 1024; // 1 MiB reusable buffer
+
+/**
+ * Hashes a file directly from disk using:
+ * - Single `Deno.readFile` + `hashBuffer` for files <= 16 MiB
+ * - Reusable 1 MiB `file.read()` loop + `createStreamHasher` for larger files
+ *   (avoids 16 KiB `FsFile.readable` / Web Stream chunking overhead).
+ */
+export async function hashFileDirect(
+  filePath: string,
+  knownSize?: number,
+  options: HasherOptions = { sha1: true, md5: true },
+  onBytesRead?: (bytesDelta: number, totalRead: number) => void,
+): Promise<Checksums> {
+  const size = knownSize ?? (await Deno.stat(filePath)).size;
+  if (size <= ONE_SHOT_HASH_MAX_BYTES) {
+    const bytes = await Deno.readFile(filePath);
+    onBytesRead?.(bytes.byteLength, bytes.byteLength);
+    return await hashBuffer(bytes, options);
+  }
+
+  const file = await Deno.open(filePath, { read: true });
+  const hasher = createStreamHasher(options);
+  const buf = new Uint8Array(DIRECT_FILE_READ_BUFFER_SIZE);
+  let totalRead = 0;
+  try {
+    while (true) {
+      const n = await file.read(buf);
+      if (n === null) break;
+      if (n > 0) {
+        hasher.update(buf.subarray(0, n));
+        totalRead += n;
+        onBytesRead?.(n, totalRead);
+      }
+    }
+    return await hasher.digest();
+  } finally {
+    hasher.dispose();
+    try {
+      file.close();
+    } catch {
+      // ignore
+    }
+  }
+}

@@ -12,9 +12,12 @@ const INTERNAL_SQLITE_FILES = new Set([
   "library.db-shm",
 ]);
 
+const WALK_DIR_CONCURRENCY = 8;
+
 /**
  * Async generator yielding all existing non-JSON, non-log, non-internal files in `downloadFolder`.
- * Uses OS-aware case-sensitivity matching (`normalizeFsKey`) for `skipDirPaths`.
+ * Scans up to 8 subdirectories concurrently (significantly faster on USB/NAS/SMB trees)
+ * and uses OS-aware case-sensitivity matching (`normalizeFsKey`) for `skipDirPaths`.
  */
 export async function* walkExistingFiles(
   options: Options,
@@ -26,53 +29,56 @@ export async function* walkExistingFiles(
     : SKIP_FILE_WITH_PART_EXT_RE;
   const rootDir = resolve(options.downloadFolder);
 
-  async function* walkDir(dir: string): AsyncGenerator<WalkEntry> {
-    let iter: AsyncIterator<Deno.DirEntry>;
+  const scanOneDir = async (
+    dir: string,
+  ): Promise<{ files: WalkEntry[]; subDirs: string[] }> => {
+    const files: WalkEntry[] = [];
+    const subDirs: string[] = [];
     try {
-      iter = Deno.readDir(dir)[Symbol.asyncIterator]();
+      for await (const entry of Deno.readDir(dir)) {
+        if (entry.isSymlink) continue;
+        const fullPath = resolve(dir, entry.name);
+        if (entry.isDirectory) {
+          if (entry.name.toLowerCase() === ".trash") continue;
+          if (skipDirPaths && skipDirPaths.has(normalizeFsKey(fullPath))) {
+            continue;
+          }
+          subDirs.push(fullPath);
+        } else if (entry.isFile) {
+          const lowerName = entry.name.toLowerCase();
+          if (
+            entry.name === LOCK_FILE_NAME ||
+            extSkipRe.test(entry.name) ||
+            (dir === rootDir &&
+              (CHECKSUM_MANIFEST_FILES.has(entry.name.toUpperCase()) ||
+                INTERNAL_SQLITE_FILES.has(lowerName)))
+          ) {
+            continue;
+          }
+          files.push({
+            path: fullPath,
+            name: entry.name,
+            isFile: true,
+            isDirectory: false,
+            isSymlink: false,
+          });
+        }
+      }
     } catch {
-      return;
+      // Directory missing or unreadable
     }
-    while (true) {
-      let step: IteratorResult<Deno.DirEntry>;
-      try {
-        step = await iter.next();
-      } catch {
-        return;
-      }
-      if (step.done) break;
-      const entry = step.value;
-      if (entry.isSymlink) continue;
-      const fullPath = resolve(dir, entry.name);
-      if (entry.isDirectory) {
-        if (entry.name.toLowerCase() === ".trash") continue;
-        if (skipDirPaths && skipDirPaths.has(normalizeFsKey(fullPath))) {
-          continue;
-        }
-        yield* walkDir(fullPath);
-      } else if (entry.isFile) {
-        const lowerName = entry.name.toLowerCase();
-        if (
-          entry.name === LOCK_FILE_NAME ||
-          extSkipRe.test(entry.name) ||
-          (dir === rootDir &&
-            (CHECKSUM_MANIFEST_FILES.has(entry.name.toUpperCase()) ||
-              INTERNAL_SQLITE_FILES.has(lowerName)))
-        ) {
-          continue;
-        }
-        yield {
-          path: fullPath,
-          name: entry.name,
-          isFile: true,
-          isDirectory: false,
-          isSymlink: false,
-        };
-      }
+    return { files, subDirs };
+  };
+
+  const pendingDirs: string[] = [rootDir];
+  while (pendingDirs.length > 0) {
+    const batch = pendingDirs.splice(0, WALK_DIR_CONCURRENCY);
+    const results = await Promise.all(batch.map(scanOneDir));
+    for (const { files, subDirs } of results) {
+      for (const d of subDirs) pendingDirs.push(d);
+      for (const f of files) yield f;
     }
   }
-
-  yield* walkDir(rootDir);
 }
 
 /**

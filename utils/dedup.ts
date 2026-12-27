@@ -1,13 +1,11 @@
 import { cyan, green, red, yellow } from "@std/fmt/colors";
 import { extname, relative, resolve } from "@std/path";
-import {
-  computeFileHash,
-  getChecksumCacheKey,
-  SIDECAR_EXTENSIONS,
-} from "./checksums.ts";
+import { getChecksumCacheKey, SIDECAR_EXTENSIONS } from "./checksums.ts";
 import { formatBytes } from "./formatNumbers.ts";
 import { writeFileAtomic } from "./fsStore.ts";
 import { statFilesBatched, walkExistingFiles } from "./fsWalk.ts";
+import { hashFileDirect } from "./hasher.ts";
+import { CryptoWorkerPool } from "./workerPool.ts";
 import {
   MultiBarWrapper,
   progressLog,
@@ -260,30 +258,30 @@ export async function findAndDedupDuplicates(
   );
 
   const HASH_BATCH = Math.max(1, Math.min(options.parallel || 4, 8));
-  for (let i = 0; i < toHash.length; i += HASH_BATCH) {
-    const batch = toHash.slice(i, i + HASH_BATCH);
-    await Promise.all(
-      batch.map(async (f) => {
-        try {
-          const handle = await Deno.open(f.path, { read: true });
+  const pool = toHash.length >= 2
+    ? new CryptoWorkerPool(HASH_BATCH)
+    : undefined;
+  try {
+    for (let i = 0; i < toHash.length; i += HASH_BATCH) {
+      const batch = toHash.slice(i, i + HASH_BATCH);
+      await Promise.all(
+        batch.map(async (f) => {
           try {
-            const digest = await computeFileHash(handle.readable, {
-              sha1: true,
-              md5: false,
-            });
+            const digest = pool
+              ? await pool.hashFile(f.path, f.size, { sha1: true, md5: false })
+              : await hashFileDirect(f.path, f.size, {
+                sha1: true,
+                md5: false,
+              });
             if (digest.sha1) f.sha1 = digest.sha1.toLowerCase();
-          } finally {
-            try {
-              handle.close();
-            } catch {
-              // Readable stream already closed handle
-            }
+          } catch {
+            // Ignore unreadable file
           }
-        } catch {
-          // Ignore unreadable file
-        }
-      }),
-    );
+        }),
+      );
+    }
+  } finally {
+    pool?.close();
   }
 
   // Always include `f.size` in the grouping key so hash collisions/mismatched sizes can never pair

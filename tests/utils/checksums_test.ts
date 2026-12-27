@@ -4,6 +4,7 @@ import {
   checkSignatureMatch,
   computeFileHash,
   getChecksumCacheKey,
+  getRequiredHashOptions,
   isHashVerified,
   pruneMissingChecksums,
   tryHardlinkExistingFile,
@@ -684,5 +685,59 @@ Deno.test("verifyItems - initializes checksums[cacheKey] on legacy key hash mism
     assertEquals(checksums[cacheKey]?.hashErrors, 1);
   } finally {
     await Deno.remove(tempDir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("getRequiredHashOptions & checkSignatureMatch - SHA-1 fast path with lazy MD5 fallback when Humble SHA-1 is stale", async () => {
+  // When both SHA-1 and MD5 exist, hot path computes SHA-1 only
+  assertEquals(
+    getRequiredHashOptions({
+      sha1: "0a4d55a8d778e5022fab701977c5d840bbc486d0",
+      md5: "b10a8db164e0754105b7a99be72e3fe5",
+    }),
+    { sha1: true, md5: false },
+  );
+  // When only MD5 exists, hot path computes MD5 only
+  assertEquals(
+    getRequiredHashOptions({
+      md5: "b10a8db164e0754105b7a99be72e3fe5",
+    }),
+    { sha1: false, md5: true },
+  );
+
+  // Stale SHA-1 + valid MD5 on disk must still verify via lazy MD5 fallback
+  const dir = await Deno.makeTempDir();
+  try {
+    const filePath = `${dir}/stale_sha1.epub`;
+    await Deno.writeTextFile(filePath, "Hello World");
+    const checksums: Record<string, Checksums> = {};
+    const totals = { checksums: 0, hashErrors: 0 } as Totals;
+    const download = {
+      fileName: "stale_sha1.epub",
+      filePath,
+      // Deliberately wrong SHA-1, correct MD5 for "Hello World"
+      sha1: "ffffffffffffffffffffffffffffffffffffffff",
+      md5: "b10a8db164e0754105b7a99be72e3fe5",
+    } as DownloadInfo;
+
+    const ok = await checkSignatureMatch(
+      download,
+      checksums,
+      new MultiBarWrapper({ quietTerminal: true }),
+      totals,
+      dir,
+    );
+    assertEquals(ok, true);
+    assertEquals(totals.hashErrors, 0);
+    assertEquals(
+      checksums["stale_sha1.epub"]?.sha1,
+      "0a4d55a8d778e5022fab701977c5d840bbc486d0",
+    );
+    assertEquals(
+      checksums["stale_sha1.epub"]?.md5,
+      "b10a8db164e0754105b7a99be72e3fe5",
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
 });

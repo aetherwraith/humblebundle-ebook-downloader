@@ -9,15 +9,19 @@ import {
   renameWithWindowsRetry,
 } from "./fsStore.ts";
 import { stripFileExtension } from "./generic.ts";
-import { createStreamHasher, hashBuffer } from "./hasher.ts";
+import {
+  createStreamHasher,
+  hashFileDirect,
+  ONE_SHOT_HASH_MAX_BYTES,
+} from "./hasher.ts";
 import { MultiBarWrapper, progressDebug } from "./progressWrapper.ts";
-import { StreamProgress } from "./streamProgress.ts";
 import {
   findZipEocd,
   hasZipEntry,
   readFileRange,
   verifyZipArchiveIntegrity,
 } from "./zipReader.ts";
+import type { CryptoWorkerPool } from "./workerPool.ts";
 
 import { DownloadInfo, Totals } from "../types/general.ts";
 import { Checksums } from "../types/bundle.ts";
@@ -60,22 +64,74 @@ function resolveDownloadFolderFast(downloadFolder: string): string {
 }
 
 /**
- * Determines which hash algorithm(s) are needed to verify `download`
- * (accounting for swapped SHA-1/MD5 fields in the Humble Bundle API),
- * avoiding `stream.tee()` when only a single algorithm is needed.
+ * Determines which hash algorithm(s) to compute on the hot path for `download`.
+ * When a 40-char SHA-1 is present (even alongside a 32-char MD5), hashes SHA-1 ONLY
+ * first to maximize hardware SHA-1 throughput (~4x faster than dual SHA-1+MD5);
+ * callers invoke `verifyHashWithLazyMd5Fallback` if SHA-1 mismatches so Humble's
+ * occasional stale-SHA1 / valid-MD5 entries still verify cleanly.
  */
 export function getRequiredHashOptions(
   download: Pick<DownloadInfo, "sha1" | "md5">,
 ): HashOptions {
   const expSha1Len = download.sha1?.trim().length ?? 0;
   const expMd5Len = download.md5?.trim().length ?? 0;
-  const hasAnyExpected = expSha1Len > 0 || expMd5Len > 0;
-  return {
-    sha1: !hasAnyExpected || expSha1Len === 40 || expMd5Len === 40 ||
-      (expSha1Len > 0 && expSha1Len !== 32),
-    md5: !hasAnyExpected || expMd5Len === 32 || expSha1Len === 32 ||
-      (expMd5Len > 0 && expMd5Len !== 40),
-  };
+  const has40CharSha1 = expSha1Len === 40 || expMd5Len === 40;
+  const has32CharMd5 = expMd5Len === 32 || expSha1Len === 32;
+
+  if (has40CharSha1) {
+    return { sha1: true, md5: false };
+  }
+  if (has32CharMd5) {
+    return { sha1: false, md5: true };
+  }
+  // No expected hashes (or unusual lengths): default to fast hardware SHA-1
+  return { sha1: true, md5: false };
+}
+
+/**
+ * Checks whether `download` has an expected 32-char MD5 hash that could still
+ * satisfy verification if a SHA-1-only hot-path check did not match.
+ */
+export function hasExpectedMd5(
+  download: Pick<DownloadInfo, "sha1" | "md5">,
+): boolean {
+  const expSha1Len = download.sha1?.trim().length ?? 0;
+  const expMd5Len = download.md5?.trim().length ?? 0;
+  return expMd5Len === 32 || expSha1Len === 32;
+}
+
+/**
+ * Verifies `hash` against `download`, lazily computing MD5 from `filePath` when
+ * a SHA-1-only check failed AND Humble also provided an expected MD5 hash
+ * (handles Humble's occasional stale-SHA1 / valid-MD5 entries without paying
+ * software MD5 cost on the 99%+ of files where SHA-1 matches).
+ */
+export async function verifyHashWithLazyMd5Fallback(
+  download: Pick<DownloadInfo, "sha1" | "md5" | "fileName">,
+  filePath: string,
+  fileSize: number,
+  hash: Checksums,
+  progress: MultiBarWrapper,
+  totals?: Totals,
+): Promise<{ verified: boolean; hash: Checksums }> {
+  if (!hasExpectedHash(download)) return { verified: true, hash };
+  if (isHashVerified(download, hash)) return { verified: true, hash };
+
+  if (!hash.md5 && hasExpectedMd5(download)) {
+    progressDebug(
+      progress,
+      `SHA-1 did not match for ${download.fileName}; computing fallback MD5 check`,
+    );
+    const md5Res = await checksum(filePath, progress, fileSize, {
+      sha1: false,
+      md5: true,
+    });
+    if (totals) totals.checksums++;
+    const merged: Checksums = { ...hash, md5: md5Res.md5 };
+    return { verified: isHashVerified(download, merged), hash: merged };
+  }
+
+  return { verified: false, hash };
 }
 
 /**
@@ -111,8 +167,6 @@ export function getChecksumEntry(
 ): Checksums | undefined {
   return checksums[cacheKey] ?? checksums[fileName];
 }
-
-const ONE_SHOT_HASH_MAX_BYTES = 16 * 1024 * 1024;
 
 /**
  * Computes SHA-1 and/or MD5 hashes from a readable byte stream in a single pass
@@ -151,7 +205,7 @@ export async function computeFileHash(
 /**
  * Calculates the checksum of a file on disk while displaying progress.
  * Uses a fast single-read hardware WebCrypto/OpenSSL path for files <= 16 MiB
- * and constant-memory streaming for larger files.
+ * and a direct 1 MiB reusable-buffer read loop for larger files.
  *
  * @param file Absolute or relative path to the file
  * @param progress MultiBarWrapper instance to display hashing progress
@@ -169,21 +223,27 @@ export async function checksum(
   const size = knownSize ?? (await Deno.stat(filePath)).size;
 
   if (size <= ONE_SHOT_HASH_MAX_BYTES) {
-    const bytes = await Deno.readFile(filePath);
-    return await hashBuffer(bytes, hashOptions);
+    return await hashFileDirect(filePath, size, hashOptions);
   }
 
-  const fileStream = await Deno.open(filePath, { read: true });
+  const bar = progress?.create
+    ? progress.create(size, 0, {
+      file: `${yellow("Hashing")} ${file}`,
+      type: "bytes",
+    })
+    : undefined;
   try {
-    const pipedStreams = fileStream.readable.pipeThrough(
-      new StreamProgress(size, file, progress, "Hashing", yellow),
+    return await hashFileDirect(
+      filePath,
+      size,
+      hashOptions,
+      (_delta, total) => {
+        bar?.update(total);
+      },
     );
-    return await computeFileHash(pipedStreams, hashOptions);
   } finally {
-    try {
-      fileStream.close();
-    } catch {
-      // Already closed when stream completes
+    if (bar && progress?.remove) {
+      progress.remove(bar);
     }
   }
 }
@@ -224,7 +284,7 @@ export async function checkSignatureMatch(
   );
   const previousEntry = checksums[cacheKey] ?? checksums[download.fileName];
 
-  const { entry: hash, fromDisk } = await getOrComputeChecksum(
+  const { entry: initialHash, fromDisk } = await getOrComputeChecksum(
     download,
     stat.size,
     stat.mtime?.getTime(),
@@ -235,8 +295,24 @@ export async function checkSignatureMatch(
     previousEntry,
   );
   if (!hasExpectedHash(download)) return true;
-  const verified = isHashVerified(download, hash);
-  if (verified) return true;
+  const lazyCheck = await verifyHashWithLazyMd5Fallback(
+    download,
+    download.filePath,
+    stat.size,
+    initialHash,
+    progress,
+    totals,
+  );
+  const hash = lazyCheck.hash;
+  if (hash !== initialHash) {
+    checksums[cacheKey] = {
+      ...checksums[cacheKey],
+      ...hash,
+      verifiedSize: stat.size,
+      ...(stat.mtime ? { verifiedMtime: stat.mtime.getTime() } : {}),
+    };
+  }
+  if (lazyCheck.verified) return true;
 
   const logRecordedMismatchSkip = (count: number) => {
     progressDebug(
@@ -1006,6 +1082,7 @@ async function testArchiveIntegrity(
 export async function validateFileStructure(
   filePath: string,
   deepArchiveCheck = false,
+  workerPool?: CryptoWorkerPool,
 ): Promise<{ valid: boolean; reason?: string }> {
   let file: Deno.FsFile;
   let size: number;
@@ -1336,7 +1413,9 @@ export async function validateFileStructure(
       }
     }
     if (!pendingDeepCheck.isEmptyArchive) {
-      const pureZip = await verifyZipArchiveIntegrity(filePath);
+      const pureZip = workerPool
+        ? await workerPool.verifyZip(filePath)
+        : await verifyZipArchiveIntegrity(filePath);
       if (!pureZip.unsupported) {
         return { valid: pureZip.valid, reason: pureZip.reason };
       }
@@ -1356,7 +1435,7 @@ export async function validateFileStructure(
  * an outdated sha1 while md5 matches (or vice versa).
  */
 export function isHashVerified(
-  download: DownloadInfo,
+  download: Pick<DownloadInfo, "sha1" | "md5">,
   hash: Checksums,
 ): boolean {
   const expSha1 = download.sha1?.trim().toLowerCase();

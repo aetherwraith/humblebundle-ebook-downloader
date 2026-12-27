@@ -11,6 +11,7 @@ import {
   getChecksumCacheKey,
   pruneMissingChecksums,
 } from "./utils/checksums.ts";
+import { CryptoWorkerPool } from "./utils/workerPool.ts";
 import {
   AuthError,
   cacheFileName,
@@ -136,6 +137,7 @@ interface ActiveCycleState {
   checksums?: Record<string, Checksums>;
   canSaveChecksumCache?: boolean;
   totals?: Totals;
+  workerPool?: CryptoWorkerPool;
 }
 
 function getFailedEntryMatchKey(
@@ -301,6 +303,8 @@ async function main(): Promise<void> {
       }
     }
     clearExtractionQueue();
+    activeState.workerPool?.close();
+    activeState.workerPool = undefined;
 
     // Give aborted in-flight workers a brief window to close open file handles (important on Windows)
     if (activeState.queues) {
@@ -569,6 +573,13 @@ async function runCycle(
   let printedJson = false;
   let loadedFailedEntries: FailedDownload[] = [];
   const attemptedFailedKeys = new Set<string>();
+  const needsWorkerPool = command === COMMANDS.checksums ||
+    command === COMMANDS.verify ||
+    command === COMMANDS.repair;
+  const workerPool = needsWorkerPool
+    ? new CryptoWorkerPool(options.parallel || 4)
+    : undefined;
+  activeState.workerPool = workerPool;
 
   try {
     if (command === COMMANDS.cleanupTrash) {
@@ -666,7 +677,12 @@ async function runCycle(
               return;
             }
 
-            const computed = await checksum(file.path, progress, st.size);
+            const computed = workerPool
+              ? await workerPool.hashFile(file.path, st.size, {
+                sha1: true,
+                md5: true,
+              })
+              : await checksum(file.path, progress, st.size);
             // Fresh hash from disk clears stale API error metadata
             checksums[cacheKey] = {
               sha1: computed.sha1,
@@ -1059,6 +1075,7 @@ async function runCycle(
           signal,
           options,
           command === COMMANDS.repair,
+          workerPool,
         );
       } else if (!behavior.cleanupOnly) {
         downloadItems(
@@ -1275,6 +1292,8 @@ async function runCycle(
     }
     return EXIT_CODES.OK;
   } finally {
+    workerPool?.close();
+    activeState.workerPool = undefined;
     progress.stop();
     activeProgress = undefined;
     activeLock?.release();

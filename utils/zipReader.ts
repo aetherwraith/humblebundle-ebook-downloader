@@ -1,3 +1,4 @@
+import { inflateRawSync } from "node:zlib";
 import { dirname, isAbsolute, relative, resolve } from "@std/path";
 import { renameWithWindowsRetry } from "./fsStore.ts";
 import { crc32, crc32Update } from "./hasher.ts";
@@ -51,7 +52,8 @@ const ZIP64_EOCD_SIG = 0x06064b50;
 const CD_SIG = 0x02014b50;
 const LFH_SIG = 0x04034b50;
 const MAX_CENTRAL_DIR_BYTES = 64 * 1024 * 1024;
-const STREAM_CHUNK_SIZE = 64 * 1024;
+const STREAM_CHUNK_SIZE = 256 * 1024;
+const NATIVE_INFLATE_FAST_PATH_MAX_BYTES = 8 * 1024 * 1024;
 
 const utf8Decoder = new TextDecoder("utf-8");
 const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
@@ -372,47 +374,22 @@ async function readCentralDirectory(
   return { entries, eocdOffset: eocdAbsOffset, cdOffset, cdSize };
 }
 
-async function decompressDeflateRaw(
+function isZlibMaxOutputError(err: unknown): boolean {
+  const code = (err as { code?: string })?.code;
+  const msg = err instanceof Error ? err.message : String(err);
+  return code === "ERR_BUFFER_TOO_LARGE" ||
+    /Cannot create a Buffer larger than|maxOutputLength/i.test(msg);
+}
+
+function decompressDeflateRaw(
   compressed: Uint8Array<ArrayBuffer>,
   maxBytes: number,
-): Promise<Uint8Array | undefined> {
-  const ds = new DecompressionStream("deflate-raw");
-  const writer = ds.writable.getWriter();
-  const reader = ds.readable.getReader();
-
-  const writePromise = writer.write(compressed)
-    .then(() => writer.close())
-    .catch((err) => writer.abort(err).catch(() => {}));
-
+): Uint8Array | undefined {
   try {
-    const chunks: Uint8Array[] = [];
-    let totalLen = 0;
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (value) {
-        totalLen += value.byteLength;
-        if (totalLen > maxBytes) {
-          await reader.cancel().catch(() => {});
-          await writer.abort().catch(() => {});
-          await writePromise;
-          return undefined;
-        }
-        chunks.push(value);
-      }
-    }
-    await writePromise;
-    const out = new Uint8Array(totalLen);
-    let offset = 0;
-    for (const c of chunks) {
-      out.set(c, offset);
-      offset += c.byteLength;
-    }
+    const out = inflateRawSync(compressed, { maxOutputLength: maxBytes });
+    if (out.byteLength > maxBytes) return undefined;
     return out;
   } catch {
-    await reader.cancel().catch(() => {});
-    await writer.abort().catch(() => {});
-    await writePromise;
     return undefined;
   }
 }
@@ -456,7 +433,7 @@ async function extractEntryFromFile(
     return raw;
   }
   if (entry.compressionMethod === 8) {
-    return await decompressDeflateRaw(raw, maxBytes);
+    return decompressDeflateRaw(raw, maxBytes);
   }
   return undefined;
 }
@@ -599,53 +576,76 @@ async function streamZipEntry(
       remaining -= n;
     }
   } else if (entry.compressionMethod === 8) {
-    const ds = new DecompressionStream("deflate-raw");
-    const writer = ds.writable.getWriter();
-    const reader = ds.readable.getReader();
-
-    await file.seek(dataOffset, Deno.SeekMode.Start);
-    const feedPromise = (async () => {
+    const budget = Math.min(maxEntryBytes, remainingTotalBudget);
+    if (
+      entry.compressedSize <= NATIVE_INFLATE_FAST_PATH_MAX_BYTES &&
+      entry.uncompressedSize <= NATIVE_INFLATE_FAST_PATH_MAX_BYTES &&
+      entry.uncompressedSize <= budget
+    ) {
+      // Native node:zlib SIMD fast path (avoids Web DecompressionStream setup per entry)
+      const raw = await readFileRange(file, dataOffset, entry.compressedSize);
+      if (raw.byteLength < entry.compressedSize) return { status: "failed" };
+      let out: Uint8Array;
       try {
-        let remaining = entry.compressedSize;
-        while (remaining > 0) {
-          const toRead = Math.min(remaining, STREAM_CHUNK_SIZE);
-          const buf = new Uint8Array(new ArrayBuffer(toRead));
-          const n = await readExactInto(file, buf, toRead);
-          if (n === 0) {
-            throw new Error("Truncated ZIP stream");
-          }
-          await writer.write(buf.subarray(0, n));
-          remaining -= n;
-        }
-        await writer.close();
+        out = inflateRawSync(raw, { maxOutputLength: budget });
       } catch (err) {
-        // Always abort writable side on read/write error so reader.read() never deadlocks
-        await writer.abort(err).catch(() => {});
+        return { status: isZlibMaxOutputError(err) ? "unsafe" : "failed" };
       }
-    })();
+      entryBytes = out.byteLength;
+      if (entryBytes > budget) return { status: "unsafe" };
+      computedCrc = crc32Update(0, out);
+      if (onChunk && out.byteLength > 0) await onChunk(out);
+    } else {
+      const ds = new DecompressionStream("deflate-raw");
+      const writer = ds.writable.getWriter();
+      const reader = ds.readable.getReader();
 
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value) {
-          entryBytes += value.byteLength;
-          if (entryBytes > maxEntryBytes || entryBytes > remainingTotalBudget) {
-            await reader.cancel().catch(() => {});
-            await writer.abort().catch(() => {});
-            await feedPromise;
-            return { status: "unsafe" };
+      await file.seek(dataOffset, Deno.SeekMode.Start);
+      const feedPromise = (async () => {
+        try {
+          let remaining = entry.compressedSize;
+          while (remaining > 0) {
+            const toRead = Math.min(remaining, STREAM_CHUNK_SIZE);
+            const buf = new Uint8Array(new ArrayBuffer(toRead));
+            const n = await readExactInto(file, buf, toRead);
+            if (n === 0) {
+              throw new Error("Truncated ZIP stream");
+            }
+            await writer.write(buf.subarray(0, n));
+            remaining -= n;
           }
-          computedCrc = crc32Update(computedCrc, value);
-          if (onChunk) await onChunk(value);
+          await writer.close();
+        } catch (err) {
+          // Always abort writable side on read/write error so reader.read() never deadlocks
+          await writer.abort(err).catch(() => {});
         }
+      })();
+
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value) {
+            entryBytes += value.byteLength;
+            if (
+              entryBytes > maxEntryBytes || entryBytes > remainingTotalBudget
+            ) {
+              await reader.cancel().catch(() => {});
+              await writer.abort().catch(() => {});
+              await feedPromise;
+              return { status: "unsafe" };
+            }
+            computedCrc = crc32Update(computedCrc, value);
+            if (onChunk) await onChunk(value);
+          }
+        }
+        await feedPromise;
+      } catch {
+        await reader.cancel().catch(() => {});
+        await writer.abort().catch(() => {});
+        await feedPromise;
+        return { status: "failed" };
       }
-      await feedPromise;
-    } catch {
-      await reader.cancel().catch(() => {});
-      await writer.abort().catch(() => {});
-      await feedPromise;
-      return { status: "failed" };
     }
   } else {
     return { status: "failed" };
