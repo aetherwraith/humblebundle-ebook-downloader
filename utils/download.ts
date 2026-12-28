@@ -28,7 +28,12 @@ import {
   verifyHashWithLazyMd5Fallback,
 } from "./checksums.ts";
 import { validateFileStructure } from "./fileValidator.ts";
-import { AuthError, createRetryOptions, retryOptions } from "./constants.ts";
+import {
+  AuthError,
+  createRetryOptions,
+  LegacyUnmigratedError,
+  retryOptions,
+} from "./constants.ts";
 import type { RunContext } from "./events.ts";
 import {
   getAvailableDiskSpaceBytes,
@@ -128,12 +133,17 @@ async function createMountGuard(
  * vs transient (5xx, timeouts, stalls, TCP resets).
  */
 export function isPermanentDownloadError(err: unknown): boolean {
-  if (err instanceof AuthError || err instanceof StorageDisconnectError) {
+  if (
+    err instanceof AuthError ||
+    err instanceof StorageDisconnectError ||
+    err instanceof LegacyUnmigratedError
+  ) {
     return true;
   }
   if (isStorageDisconnectError(err)) return true;
   const msg = err instanceof Error ? err.message : String(err);
   return (
+    /has not been migrated to Humble's new library yet/i.test(msg) ||
     /Strict checksum mismatch/i.test(msg) ||
     /^(?:Failed to download after refresh:\s*)?HTTP\s*(404|410)\b/i.test(msg) ||
     /Failed to download after refresh:\s*HTTP\s*(403|401)\b/i.test(msg) ||

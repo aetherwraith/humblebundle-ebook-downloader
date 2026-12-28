@@ -11,6 +11,7 @@ import {
   extractLastPathSegment,
   formatHumanFilename,
   getVideoQualityScore,
+  isMigratedPlatformKey,
   normalizeAudioFormat,
   normalizeFormat,
   normalizeVideoQuality,
@@ -324,6 +325,239 @@ const EBOOK_EXTENSIONS = new Set([
 
 const EBOOK_MULTIPART_RE =
   /(?:^|[_.\s-])(part|disc|disk|book|chapter|vol(?:ume)?)\s*0*\d+(?:[_.\s.-]|$)/i;
+
+const GENERIC_NON_DEDUP_TITLE_RE =
+  /\b(sampler|preview|catalog(?:ue)?|teaser|excerpt|bonus\s+content|extras?)\b/i;
+
+const PUBLISHER_ALIASES: Record<string, string> = {
+  "black library": "games workshop",
+  "top cow": "image",
+  "skybound": "image",
+  "vertigo": "dc",
+  "o reilly": "oreilly",
+  "tordotcom": "tor",
+};
+
+const PUBLISHER_SUFFIX_RE =
+  /\s+(?:entertainment|comics|publishing|publications|publishers|publisher|books|book|press|media|group|encore|productions|inc|llc|ltd|corp|co)$/;
+
+/**
+ * Normalizes a book/comic/media display title for cross-bundle deduplication while
+ * preserving meaningful programming symbols (`C#`, `C++`, `F#`, `.NET`) and
+ * unifying volume/issue/part numbering (`Vol. 01` == `Volume 1`, `#1` == `Issue 1`).
+ */
+export function normalizeCanonicalTitle(title?: string | null): string {
+  if (!title) return "";
+  let s = title.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  s = s.replace(/[\u2018\u2019'`]/g, "");
+  // Preserve programming language symbols before stripping punctuation
+  s = s.replace(/\bc\+\+(?=\W|$)/g, "cplusplus");
+  s = s.replace(/\bc#(?=\W|$)/g, "csharp");
+  s = s.replace(/\bf#(?=\W|$)/g, "fsharp");
+  s = s.replace(/(?:^|\W)\.net(?=\W|$)/g, " dotnet ");
+  s = s.replace(/\ba\+(?=\W|$)/g, "aplus");
+  s = s.replace(/&/g, " and ");
+  // Unify volume/issue/part/book numbering and strip leading zeros
+  s = s.replace(/\bvol(?:ume)?\.?\s*0*(\d+)\b/g, "vol $1");
+  s = s.replace(/(?:\bissue\s*|\bno\.?\s*|#)0*(\d+)\b/g, "issue $1");
+  s = s.replace(/\bpart\.?\s*0*(\d+)\b/g, "part $1");
+  s = s.replace(/\bbook\.?\s*0*(\d+)\b/g, "book $1");
+  return s.replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+/**
+ * Normalizes a publisher name for cross-bundle deduplication by stripping
+ * bundle-inferred prefixes (`... by Dark Horse` / `... from Dark Horse`),
+ * corporate/imprint suffixes (`Image Comics` -> `image`, `Titan Publishing Group` -> `titan`),
+ * and mapping known Humble imprint aliases (`Black Library` -> `games workshop`, `Top Cow` -> `image`).
+ */
+export function normalizeCanonicalPublisher(publisher?: string | null): string {
+  if (!publisher) return "";
+  let s = publisher
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  const byFromMatch = s.match(/\b(?:by|from)\s+(.+)$/);
+  if (byFromMatch?.[1]) {
+    s = byFromMatch[1];
+  }
+  s = s.replace(/[\u2018\u2019'`]/g, "");
+  s = s.replace(/[^a-z0-9]+/g, " ").trim();
+  s = s.replace(/^the\s+/, "");
+  while (PUBLISHER_SUFFIX_RE.test(s)) {
+    s = s.replace(PUBLISHER_SUFFIX_RE, "").trim();
+  }
+  return PUBLISHER_ALIASES[s] ?? s;
+}
+
+/**
+ * Extracts an explicit volume/issue/part/book/chapter sequence tag from a `machine_name`
+ * (e.g. `judgeanderson_thepsifiles_vol4` -> `vol:4`) so multi-volume subproducts that share
+ * a single omnibus display title are never merged.
+ */
+export function extractMachineSequenceTag(
+  machineName?: string,
+): string | undefined {
+  if (!machineName) return undefined;
+  const m = machineName
+    .toLowerCase()
+    .match(
+      /(?:^|[_-])(vol(?:ume)?|issues?|part|book|disc|disk|ch(?:apter)?)[_-]?0*(\d+)(?:$|[_-])/,
+    );
+  if (!m) return undefined;
+  const kind = m[1].startsWith("vol")
+    ? "vol"
+    : m[1].startsWith("issue")
+    ? "issue"
+    : m[1].startsWith("ch")
+    ? "ch"
+    : m[1];
+  return `${kind}:${m[2]}`;
+}
+
+function extractMachineYearTag(machineName?: string): string | undefined {
+  if (!machineName) return undefined;
+  const m = machineName.match(/(?:^|[_-])((?:19|20)\d{2})(?:$|[_-])/);
+  return m?.[1];
+}
+
+function formatSubproductDisambiguator(machineName?: string): string {
+  const seq = extractMachineSequenceTag(machineName);
+  if (seq) {
+    const [kind, num] = seq.split(":");
+    const label = kind === "vol"
+      ? "Vol"
+      : kind === "issue"
+      ? "Issue"
+      : kind === "part"
+      ? "Part"
+      : kind === "book"
+      ? "Book"
+      : kind === "disc"
+      ? "Disc"
+      : kind === "disk"
+      ? "Disk"
+      : kind === "ch"
+      ? "Ch"
+      : kind;
+    return `${label} ${num}`;
+  }
+  return sanitizeFilename(machineName || "") || "variant";
+}
+
+function collectDuplicateHumanTitlesInBundle(
+  subproducts: SubProduct[],
+): Set<string> {
+  const machinesByTitle = new Map<string, Set<string>>();
+  for (const sp of subproducts) {
+    const titleKey = sanitizeFilename(sp.human_name || "").toLowerCase();
+    const machKey = (sp.machine_name || "").toLowerCase();
+    if (!titleKey || !machKey) continue;
+    let set = machinesByTitle.get(titleKey);
+    if (!set) {
+      set = new Set<string>();
+      machinesByTitle.set(titleKey, set);
+    }
+    set.add(machKey);
+  }
+  const dupTitles = new Set<string>();
+  for (const [titleKey, set] of machinesByTitle) {
+    if (set.size > 1) dupTitles.add(titleKey);
+  }
+  return dupTitles;
+}
+
+function stripNonAlnumLower(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+export interface CanonicalIdentityCandidate {
+  gameKey: string;
+  bundleTitle: string;
+  machineName: string;
+  rawPublisher: string;
+  canonicalPublisher: string;
+  canonicalTitle: string;
+  machineSeq?: string;
+  machineYear?: string;
+  platform?: string;
+}
+
+/**
+ * Determines whether two items from different bundles with different `machine_name`s
+ * represent the same canonical work (e.g., re-issued editions, publisher/imprint renames,
+ * or legacy author-as-publisher entries), while guarding against unrelated books that
+ * merely share a title, programming language variants (`C` vs `C#`), generic samplers,
+ * and multi-volume subproducts sharing an omnibus display title.
+ */
+export function isCanonicalDuplicateCandidate(
+  a: CanonicalIdentityCandidate,
+  b: CanonicalIdentityCandidate,
+): boolean {
+  if (a.gameKey === b.gameKey) return false;
+  if (a.platform && b.platform && a.platform !== b.platform) return false;
+  if (!a.canonicalTitle || a.canonicalTitle.length < 3) return false;
+  if (a.canonicalTitle !== b.canonicalTitle) return false;
+  if (GENERIC_NON_DEDUP_TITLE_RE.test(a.canonicalTitle)) return false;
+
+  if (a.machineSeq && b.machineSeq && a.machineSeq !== b.machineSeq) {
+    return false;
+  }
+  if (a.machineYear && b.machineYear && a.machineYear !== b.machineYear) {
+    return false;
+  }
+
+  // Signal 1: Same normalized publisher / known imprint alias
+  if (
+    a.canonicalPublisher &&
+    b.canonicalPublisher &&
+    a.canonicalPublisher === b.canonicalPublisher
+  ) {
+    return true;
+  }
+
+  // Signal 2: Author-as-publisher cross-reference (common in 2012-2013 legacy orders where
+  // Humble stored the author's name in `payee`, e.g. `John Scalzi` / `Cory Doctorow`).
+  const machA = stripNonAlnumLower(a.machineName);
+  const machB = stripNonAlnumLower(b.machineName);
+  const machOverlap = machA.length >= 4 &&
+    machB.length >= 4 &&
+    (machA.includes(machB) || machB.includes(machA));
+  if (machOverlap) {
+    const pubWordsA = a.rawPublisher
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+    const pubWordsB = b.rawPublisher
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+    const ctxB = `${b.bundleTitle} ${b.machineName}`
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ");
+    const ctxA = `${a.bundleTitle} ${a.machineName}`
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ");
+    if (
+      pubWordsA.length >= 6 &&
+      pubWordsA.includes(" ") &&
+      (ctxB.includes(pubWordsA) ||
+        machB.includes(stripNonAlnumLower(pubWordsA)))
+    ) {
+      return true;
+    }
+    if (
+      pubWordsB.length >= 6 &&
+      pubWordsB.includes(" ") &&
+      (ctxA.includes(pubWordsB) ||
+        machA.includes(stripNonAlnumLower(pubWordsB)))
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
 
 function selectBestDedupEbookStructs(
   structs: DownloadStruct[],
@@ -664,6 +898,10 @@ export function filterBundles(
   const byFilePath = new Map<string, DownloadInfo>();
   const byFileName = new Map<string, DownloadInfo>();
   const byHash = new Map<string, DownloadInfo>();
+  const byCanonicalMedia = new Map<
+    string,
+    Array<CanonicalIdentityCandidate & { item: DownloadInfo }>
+  >();
 
   const formats = expandFormatPreferences(options.format ?? []);
   const defaultFormatRankMap = new Map<string, number>();
@@ -684,6 +922,9 @@ export function filterBundles(
     const bundleDate = new Date(bundle.created);
     const sanitizedBundleName = !options.outputTemplate && options.bundleFolders
       ? sanitizeFilename(bundle.product.human_name)
+      : undefined;
+    const dupHumanTitlesInBundle = options.humanFileNames
+      ? collectDuplicateHumanTitlesInBundle(bundle.subproducts)
       : undefined;
     for (const subProduct of bundle.subproducts) {
       if (
@@ -823,6 +1064,11 @@ export function filterBundles(
           structsToAdd = sizeFilteredStructs;
         }
 
+        const subproductSuffix = dupHumanTitlesInBundle?.has(
+            sanitizeFilename(subProduct.human_name || "").toLowerCase(),
+          )
+          ? formatSubproductDisambiguator(subProduct.machine_name)
+          : undefined;
         const { items: builtItems } = buildSelectedDownloadInfos(
           bundle,
           subProduct,
@@ -839,13 +1085,46 @@ export function filterBundles(
           crossPlatformSharedExts.size > 0
             ? crossPlatformSharedExts
             : undefined,
+          subproductSuffix,
         );
+
+        const isCanonicalMediaPlatform = download.platform === Platform.Ebook ||
+          download.platform === Platform.Audio ||
+          download.platform === Platform.Video;
+        const canonicalCandidate: CanonicalIdentityCandidate | undefined =
+          effectiveDedup && isCanonicalMediaPlatform
+            ? {
+              gameKey: bundle.gamekey,
+              bundleTitle: bundle.product.human_name,
+              machineName: subProduct.machine_name || "",
+              rawPublisher: subProduct.payee?.human_name || "",
+              canonicalPublisher: normalizeCanonicalPublisher(
+                subProduct.payee?.human_name,
+              ),
+              canonicalTitle: normalizeCanonicalTitle(subProduct.human_name),
+              machineSeq: extractMachineSequenceTag(subProduct.machine_name),
+              machineYear: extractMachineYearTag(subProduct.machine_name),
+              platform: download.platform,
+            }
+            : undefined;
+        let canonicalDup: DownloadInfo | undefined;
+        if (canonicalCandidate?.canonicalTitle) {
+          const bucket = byCanonicalMedia.get(
+            canonicalCandidate.canonicalTitle,
+          );
+          if (bucket) {
+            const match = bucket.find((entry) =>
+              isCanonicalDuplicateCandidate(entry, canonicalCandidate)
+            );
+            canonicalDup = match?.item;
+          }
+        }
 
         for (const downloadInfo of builtItems) {
           // Check for duplicates using Maps (supports single-hash items as well as dual-hash)
-          let duplicateSource: DownloadInfo | undefined;
+          let duplicateSource: DownloadInfo | undefined = canonicalDup;
           if (effectiveDedup) {
-            if (!options.humanFileNames) {
+            if (!duplicateSource && !options.humanFileNames) {
               duplicateSource = byFileName.get(
                 downloadInfo.fileName.toLowerCase(),
               );
@@ -890,6 +1169,28 @@ export function filterBundles(
                     `md5:${downloadInfo.md5.toLowerCase()}`,
                     downloadInfo,
                   );
+                }
+                if (canonicalCandidate?.canonicalTitle) {
+                  let bucket = byCanonicalMedia.get(
+                    canonicalCandidate.canonicalTitle,
+                  );
+                  if (!bucket) {
+                    bucket = [];
+                    byCanonicalMedia.set(
+                      canonicalCandidate.canonicalTitle,
+                      bucket,
+                    );
+                  }
+                  if (
+                    !bucket.some(
+                      (e) =>
+                        e.gameKey === canonicalCandidate.gameKey &&
+                        e.machineName === canonicalCandidate.machineName &&
+                        e.platform === canonicalCandidate.platform,
+                    )
+                  ) {
+                    bucket.push({ ...canonicalCandidate, item: downloadInfo });
+                  }
                 }
               }
             } else {
@@ -985,11 +1286,12 @@ export function filterEbooks(
   });
 }
 
-interface SubproductGroupEntry {
-  gameKey: string;
+interface SubproductGroupEntry extends CanonicalIdentityCandidate {
+  machineKey: string;
   rank: number;
   score: number;
   date: Date;
+  migrated: boolean;
   items: DownloadInfo[];
 }
 
@@ -1007,6 +1309,7 @@ function buildSelectedDownloadInfos(
   rule?: BundleRule,
   resolvedDownloadFolder?: string,
   crossPlatformSharedExts?: ReadonlySet<string>,
+  subproductSuffix?: string,
 ): { items: DownloadInfo[]; keptStructs: DownloadStruct[]; maxDate: Date } {
   // Pre-compute extension & filename segment once per struct when --human-file-names is enabled
   const structMeta = options.humanFileNames
@@ -1089,7 +1392,11 @@ function buildSelectedDownloadInfos(
       const meta = structMeta.get(struct);
       if (meta) {
         if (crossPlatformSharedExts?.has(meta.ext)) {
-          crossPlatformSuffix = download.platform;
+          crossPlatformSuffix = subproductSuffix
+            ? `${subproductSuffix} - ${download.platform}`
+            : download.platform;
+        } else if (subproductSuffix) {
+          crossPlatformSuffix = subproductSuffix;
         }
         if (sharedExts && sharedExts.has(meta.ext)) {
           disambiguate = true;
@@ -1165,6 +1472,7 @@ function filterMediaByPriority(
 ): DownloadInfo[] {
   const activeDownloads = new Set<DownloadInfo>();
   const byMachineName = new Map<string, SubproductGroupEntry>();
+  const byCanonicalTitle = new Map<string, SubproductGroupEntry[]>();
   const byFilePath = new Map<string, DownloadInfo>();
   const byContentHash = new Map<string, DownloadInfo>();
   const filters = compileItemFilters(options);
@@ -1179,6 +1487,13 @@ function filterMediaByPriority(
     const bundleDate = new Date(bundle.created);
     const sanitizedBundleName = !options.outputTemplate && options.bundleFolders
       ? sanitizeFilename(bundle.product.human_name)
+      : undefined;
+    const dupHumanTitlesInBundle = options.humanFileNames
+      ? collectDuplicateHumanTitlesInBundle(
+        bundle.subproducts.filter((sp) =>
+          sp.downloads.some(config.isMatchingDownload)
+        ),
+      )
       : undefined;
 
     for (const subProduct of bundle.subproducts) {
@@ -1219,6 +1534,11 @@ function filterMediaByPriority(
         );
         if (selectedStructs.length === 0) continue;
 
+        const subproductSuffix = dupHumanTitlesInBundle?.has(
+            sanitizeFilename(subProduct.human_name || "").toLowerCase(),
+          )
+          ? formatSubproductDisambiguator(subProduct.machine_name)
+          : undefined;
         const { items, keptStructs, maxDate } = buildSelectedDownloadInfos(
           bundle,
           subProduct,
@@ -1232,6 +1552,8 @@ function filterMediaByPriority(
           totals,
           rule,
           resolvedDownloadFolder,
+          undefined,
+          subproductSuffix,
         );
         if (items.length === 0) continue;
 
@@ -1247,11 +1569,43 @@ function filterMediaByPriority(
           subProduct.human_name ||
           ""
         ).toLowerCase();
-        const existing = effectiveDedup
+        const canonicalTitle = normalizeCanonicalTitle(subProduct.human_name);
+        const rawPublisher = subProduct.payee?.human_name || "";
+        const canonicalPublisher = normalizeCanonicalPublisher(rawPublisher);
+        const machineSeq = extractMachineSequenceTag(subProduct.machine_name);
+        const machineYear = extractMachineYearTag(subProduct.machine_name);
+        const candidateIdentity: CanonicalIdentityCandidate = {
+          gameKey: bundle.gamekey,
+          bundleTitle: bundle.product.human_name,
+          machineName: subProduct.machine_name || "",
+          rawPublisher,
+          canonicalPublisher,
+          canonicalTitle,
+          machineSeq,
+          machineYear,
+        };
+        const candidateMigrated = isMigratedPlatformKey(bundle.gamekey);
+
+        let existing = effectiveDedup
           ? byMachineName.get(machineKey)
           : undefined;
+        let matchedViaCanonical = false;
+        if (effectiveDedup && !existing && canonicalTitle) {
+          const bucket = byCanonicalTitle.get(canonicalTitle);
+          if (bucket) {
+            const match = bucket.find((entry) =>
+              isCanonicalDuplicateCandidate(entry, candidateIdentity)
+            );
+            if (match) {
+              existing = match;
+              matchedViaCanonical = true;
+            }
+          }
+        }
+
         const sameBundleSameRank = Boolean(
           existing &&
+            !matchedViaCanonical &&
             existing.gameKey === bundle.gamekey &&
             rank === existing.rank,
         );
@@ -1261,13 +1615,33 @@ function filterMediaByPriority(
           (isNaN(maxMs) && isNaN(existingMs));
         const isNewerDate = !isNaN(maxMs) &&
           (isNaN(existingMs) || maxMs > existingMs);
+        const isBetterMigration = Boolean(
+          existing && candidateMigrated && !existing.migrated,
+        );
+        const isWorseMigration = Boolean(
+          existing && !candidateMigrated && existing.migrated,
+        );
         const shouldUse = !existing ||
           sameBundleSameRank ||
           rank < existing.rank ||
-          (rank === existing.rank && isNewerDate) ||
-          (rank === existing.rank && datesEqual && score > existing.score);
+          (rank === existing.rank && isBetterMigration) ||
+          (rank === existing.rank && !isWorseMigration && isNewerDate) ||
+          (rank === existing.rank &&
+            !isWorseMigration &&
+            datesEqual &&
+            score > existing.score);
 
-        if (!shouldUse) continue;
+        if (!shouldUse) {
+          if (matchedViaCanonical && existing) {
+            progressDebug(
+              progress,
+              `Deduplicated re-issued edition "${subProduct.human_name}" (${bundle.product.human_name}) against "${
+                existing.items[0]?.name ?? subProduct.human_name
+              }" (${existing.bundleTitle})`,
+            );
+          }
+          continue;
+        }
 
         if (existing && !sameBundleSameRank) {
           const existingPaths = new Set(
@@ -1304,7 +1678,25 @@ function filterMediaByPriority(
               byContentHash.delete(`md5:${oldItem.md5.toLowerCase()}`);
             }
           }
-          byMachineName.delete(machineKey);
+          byMachineName.delete(existing.machineKey);
+          if (existing.canonicalTitle) {
+            const oldBucket = byCanonicalTitle.get(existing.canonicalTitle);
+            if (oldBucket) {
+              const idx = oldBucket.indexOf(existing);
+              if (idx !== -1) oldBucket.splice(idx, 1);
+              if (oldBucket.length === 0) {
+                byCanonicalTitle.delete(existing.canonicalTitle);
+              }
+            }
+          }
+          if (matchedViaCanonical) {
+            progressDebug(
+              progress,
+              `Replaced earlier/lower-priority edition "${
+                existing.items[0]?.name ?? subProduct.human_name
+              }" (${existing.bundleTitle}) with "${subProduct.human_name}" (${bundle.product.human_name})`,
+            );
+          }
         }
 
         const keptItems: DownloadInfo[] = [];
@@ -1339,13 +1731,24 @@ function filterMediaByPriority(
             if (maxDate > existing.date) existing.date = maxDate;
             if (score > existing.score) existing.score = score;
           } else {
-            byMachineName.set(machineKey, {
-              gameKey: bundle.gamekey,
+            const newEntry: SubproductGroupEntry = {
+              ...candidateIdentity,
+              machineKey,
               rank,
               score,
               date: maxDate,
+              migrated: candidateMigrated,
               items: keptItems,
-            });
+            };
+            byMachineName.set(machineKey, newEntry);
+            if (canonicalTitle) {
+              let bucket = byCanonicalTitle.get(canonicalTitle);
+              if (!bucket) {
+                bucket = [];
+                byCanonicalTitle.set(canonicalTitle, bucket);
+              }
+              bucket.push(newEntry);
+            }
           }
         }
       }

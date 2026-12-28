@@ -6,6 +6,7 @@ import {
   fetchBundleDetails,
   fetchHumbleChoices,
   getRequestHeaders,
+  isNextJsSoft404,
   mergeUnmigratedLegacyBundles,
   refreshDownloadUrl,
 } from "../../utils/web.ts";
@@ -26,7 +27,7 @@ import {
 } from "../../utils/generic.ts";
 import { DownloadInfo, Options } from "../../types/general.ts";
 import { Bundle } from "../../types/bundle.ts";
-import { userAgent } from "../../utils/constants.ts";
+import { LegacyUnmigratedError, userAgent } from "../../utils/constants.ts";
 
 Deno.test("getRequestHeaders - correctly strips quotes and sets cookie & user-agent", () => {
   const options: Options = {
@@ -597,4 +598,83 @@ Deno.test("webhooks - sendAlertWebhook & triggerMediaServerScans post formatted 
     "http://abs.local:13378/api/libraries/abs-lib/scan",
   );
   assertEquals(calls[3].headers.get("Authorization"), "Bearer abs-token");
+});
+
+Deno.test("fetchBundleDetails & refreshDownloadUrl - fails fast on Next.js soft-404 for unmigrated legacy bundles", async () => {
+  const origFetch = globalThis.fetch;
+  let fetchCount = 0;
+  try {
+    const soft404Rsc =
+      `0:{"P":null}\n1e:E{"digest":"NEXT_HTTP_ERROR_FALLBACK;404"}\n`;
+    assertEquals(
+      isNextJsSoft404(parseRscStream(new TextEncoder().encode(soft404Rsc))),
+      true,
+    );
+
+    globalThis.fetch = () => {
+      fetchCount++;
+      return Promise.resolve(
+        new Response(soft404Rsc, {
+          status: 200,
+          headers: { "content-type": "text/x-component" },
+        }),
+      );
+    };
+
+    // 1. Direct fetchBundleDetails fails on attempt 1 with HTTP 404 (no 4x parse retry)
+    await assertRejects(
+      () =>
+        fetchBundleDetails(
+          "https://www.humblebundle.com",
+          "DNabs77e4yba",
+          new Headers(),
+        ),
+      Error,
+      "HTTP 404 Not Found",
+    );
+    assertEquals(fetchCount, 1);
+
+    // 2. refreshDownloadUrl converts legacy soft-404 into LegacyUnmigratedError and caches the gameKey
+    fetchCount = 0;
+    const opts = {
+      authToken: "soft404_test_session_token",
+      downloadFolder: "/tmp",
+    } as Options;
+    const legacyItem1: DownloadInfo = {
+      bundle: "Humble eBook Bundle 2",
+      gameKey: "DNabs77e4yba",
+      name: "xkcd: volume 0",
+      machineName: "xkcdvolume0",
+      fileName: "xkcd volume 0.hd.pdf",
+      downloadPath: "/tmp",
+      filePath: "/tmp/xkcd volume 0.hd.pdf",
+      url: new URL("https://cdn.humble.com/xkcd-volume0-high.pdf"),
+      structName: "PDF (HD)",
+      date: new Date("2013-07-06T00:00:00Z"),
+    };
+    const legacyItem2: DownloadInfo = {
+      ...legacyItem1,
+      name: "Little Brother",
+      machineName: "littlebrother",
+      fileName: "Little Brother.epub",
+      filePath: "/tmp/Little Brother.epub",
+    };
+
+    await assertRejects(
+      () => refreshDownloadUrl(legacyItem1, opts, true),
+      LegacyUnmigratedError,
+      "has not been migrated to Humble's new library yet",
+    );
+    assertEquals(fetchCount, 1);
+
+    // Sibling item in the same unmigrated legacy bundle must fail immediately with 0 extra fetches
+    await assertRejects(
+      () => refreshDownloadUrl(legacyItem2, opts, true),
+      LegacyUnmigratedError,
+      "has not been migrated to Humble's new library yet",
+    );
+    assertEquals(fetchCount, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

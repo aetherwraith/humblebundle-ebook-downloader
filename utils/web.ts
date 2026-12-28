@@ -10,6 +10,7 @@ import {
   AuthError,
   COMMAND_SCHEMA,
   COMMANDS,
+  LegacyUnmigratedError,
   retryOptions,
   userAgent,
 } from "./constants.ts";
@@ -48,6 +49,8 @@ const LIBRARY_PATH = "/home/library";
 
 // Cache of in-flight or completed bundle detail refreshes keyed by gameKey
 const refreshedBundlesCache = new Map<string, Promise<Bundle>>();
+// Legacy gamekeys confirmed unmigrated (404 / Next.js soft-404) during this session
+const unmigratedLegacyKeys = new Set<string>();
 
 // Cache of discovered Next.js Server Action hashes & chunk JS contents
 const nextActionIdCache = new Map<string, string>();
@@ -74,6 +77,7 @@ function ensureSignedCachesForToken(authToken: string): void {
     entitlementSignedUrlsCache.clear();
     vaultSignedUrlsCache.clear();
     refreshedBundlesCache.clear();
+    unmigratedLegacyKeys.clear();
   }
   lastSignedCacheAuthToken = authToken;
 }
@@ -1080,6 +1084,34 @@ export function convertLibraryItemToBundle(
  * @param headers HTTP headers with auth session
  * @returns Bundle order details
  */
+/**
+ * Detects Next.js App Router soft-404 RSC Flight rows (e.g.
+ * `E{"digest":"NEXT_HTTP_ERROR_FALLBACK;404"}` or `NEXT_NOT_FOUND`)
+ * returned with HTTP 200 on `/home/library/<missing-or-legacy-key>`.
+ */
+export function isNextJsSoft404(rows: Map<string, unknown>): boolean {
+  for (const [, val] of rows) {
+    if (typeof val === "string") {
+      if (
+        val.includes("NEXT_HTTP_ERROR_FALLBACK;404") ||
+        val.includes("NEXT_NOT_FOUND")
+      ) {
+        return true;
+      }
+    } else if (val && typeof val === "object") {
+      const digest = (val as { digest?: unknown }).digest;
+      if (
+        typeof digest === "string" &&
+        (digest.includes("NEXT_HTTP_ERROR_FALLBACK;404") ||
+          digest.includes("NEXT_NOT_FOUND"))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export async function fetchBundleDetails(
   baseUrl: string,
   gameKey: string,
@@ -1144,6 +1176,13 @@ export async function fetchBundleDetails(
           return convertLibraryItemToBundle(gameKey, resolvedItem);
         }
       }
+    }
+
+    // Fail fast on Next.js soft-404 instead of burning 4 retries with backoff
+    if (isNextJsSoft404(rows)) {
+      throw new Error(
+        `Failed to fetch bundle details for ${gameKey}: HTTP 404 Not Found`,
+      );
     }
 
     if (attempt < maxParseAttempts) {
@@ -1484,6 +1523,11 @@ export async function refreshDownloadUrl(
     }
   }
 
+  const isLegacyKey = !isMigratedPlatformKey(download.gameKey);
+  if (isLegacyKey && unmigratedLegacyKeys.has(download.gameKey)) {
+    throw new LegacyUnmigratedError(download.bundle, download.gameKey);
+  }
+
   let bundlePromise = refreshedBundlesCache.get(download.gameKey);
   if (!bundlePromise || forceRefresh) {
     const created = fetchBundleDetails(
@@ -1496,13 +1540,13 @@ export async function refreshDownloadUrl(
         refreshedBundlesCache.delete(download.gameKey);
       }
       if (
-        !isMigratedPlatformKey(download.gameKey) &&
+        isLegacyKey &&
         err instanceof Error &&
-        err.message.includes("HTTP 404")
+        (err.message.includes("HTTP 404") ||
+          err.message.includes("Could not parse bundle details"))
       ) {
-        throw new Error(
-          `Legacy bundle "${download.bundle}" (${download.gameKey}) has not been migrated to Humble's new library yet`,
-        );
+        unmigratedLegacyKeys.add(download.gameKey);
+        throw new LegacyUnmigratedError(download.bundle, download.gameKey);
       }
       throw err;
     });
