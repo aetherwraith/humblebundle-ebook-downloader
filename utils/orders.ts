@@ -319,7 +319,36 @@ const EBOOK_EXTENSIONS = new Set([
   ".pdf",
   ".mobi",
   ".prc",
+  ".azw3",
 ]);
+
+const EBOOK_MULTIPART_RE =
+  /(?:^|[_.\s-])(part|disc|disk|book|chapter|vol(?:ume)?)\s*0*\d+(?:[_.\s.-]|$)/i;
+
+function selectBestDedupEbookStructs(
+  structs: DownloadStruct[],
+  getRank: (s: DownloadStruct) => number,
+): DownloadStruct[] {
+  let bestStructs: DownloadStruct[] = [];
+  let minRank = Infinity;
+  for (const s of structs) {
+    const rank = getRank(s);
+    if (rank < minRank) {
+      minRank = rank;
+      bestStructs = [s];
+    } else if (rank === minRank && minRank !== Infinity) {
+      bestStructs.push(s);
+    }
+  }
+  if (bestStructs.length <= 1) return bestStructs;
+  // Keep all siblings only when every struct is explicitly a multi-part volume/part/book;
+  // duplicate mirror structs (e.g. `.cbz` + `CBZ` of the same issue) collapse to one.
+  const allMultipart = bestStructs.every((s) => {
+    const fileBase = s.url?.web ? extractLastPathSegment(s.url.web) : "";
+    return EBOOK_MULTIPART_RE.test(`${s.name ?? ""} ${fileBase}`);
+  });
+  return allMultipart ? bestStructs : [bestStructs[0]];
+}
 
 function resolveEbookStructFormat(struct: DownloadStruct): string | undefined {
   if (!struct.name || !struct.url?.web) return undefined;
@@ -738,18 +767,15 @@ export function filterBundles(
 
         if (download.platform === Platform.Ebook) {
           if (effectiveDedup) {
-            let bestStruct: DownloadStruct | undefined;
-            let bestRank = Infinity;
-            for (const s of sizeFilteredStructs) {
-              const fmt = resolveEbookStructFormat(s);
-              if (!fmt) continue;
-              const rank = effectiveFormatRankMap.get(fmt);
-              if (rank !== undefined && rank < bestRank) {
-                bestRank = rank;
-                bestStruct = s;
-              }
-            }
-            if (bestStruct) structsToAdd = [bestStruct];
+            structsToAdd = selectBestDedupEbookStructs(
+              sizeFilteredStructs,
+              (s) => {
+                const fmt = resolveEbookStructFormat(s);
+                return fmt
+                  ? (effectiveFormatRankMap.get(fmt) ?? Infinity)
+                  : Infinity;
+              },
+            );
           } else {
             const matched: Array<{ struct: DownloadStruct; rank: number }> = [];
             for (const s of sizeFilteredStructs) {
@@ -938,16 +964,10 @@ export function filterEbooks(
     isMatchingDownload: (d) => d.platform === Platform.Ebook,
     selectStructs: (structs, dedup, rule) => {
       if (dedup) {
-        let bestStruct: DownloadStruct | undefined;
-        let minRank = Infinity;
-        for (const s of structs) {
-          const rank = getStructRank(s, rule);
-          if (rank < minRank) {
-            minRank = rank;
-            bestStruct = s;
-          }
-        }
-        return bestStruct ? [bestStruct] : [];
+        return selectBestDedupEbookStructs(
+          structs,
+          (s) => getStructRank(s, rule),
+        );
       }
       const matched: { struct: DownloadStruct; rank: number }[] = [];
       for (const s of structs) {
@@ -1253,9 +1273,25 @@ function filterMediaByPriority(
           const existingPaths = new Set(
             existing.items.map((o) => o.filePath.toLowerCase()),
           );
+          const existingHashes = new Set<string>();
+          for (const o of existing.items) {
+            if (o.sha1) existingHashes.add(`sha1:${o.sha1.toLowerCase()}`);
+            if (o.md5) existingHashes.add(`md5:${o.md5.toLowerCase()}`);
+          }
           const hasNonCollidingReplacement = items.some((item) => {
             const p = item.filePath.toLowerCase();
-            return existingPaths.has(p) || !byFilePath.has(p);
+            if (!existingPaths.has(p) && byFilePath.has(p)) return false;
+            if (effectiveDedup) {
+              const s1 = item.sha1 ? `sha1:${item.sha1.toLowerCase()}` : "";
+              const m5 = item.md5 ? `md5:${item.md5.toLowerCase()}` : "";
+              if (s1 && !existingHashes.has(s1) && byContentHash.has(s1)) {
+                return false;
+              }
+              if (m5 && !existingHashes.has(m5) && byContentHash.has(m5)) {
+                return false;
+              }
+            }
+            return true;
           });
           if (!hasNonCollidingReplacement) continue;
           for (const oldItem of existing.items) {

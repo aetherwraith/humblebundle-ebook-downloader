@@ -133,10 +133,14 @@ export class MultiBarWrapper {
       this.logFilePath = resolve(options.logFilePath);
     }
 
-    // Patch console methods to route through this.log
+    // Patch console methods to route through this.log (preserving stderr for console.error)
     const patch = (method: "log" | "warn" | "error" | "info") => {
       console[method] = (...args: unknown[]) => {
-        this.log(...args);
+        if (method === "error") {
+          this.error(...args);
+        } else {
+          this.log(...args);
+        }
       };
     };
 
@@ -278,11 +282,18 @@ export class MultiBarWrapper {
     this.render();
   }
 
-  private printTerminalLine(joined: string) {
+  private printTerminalLine(
+    joined: string,
+    stream: "stdout" | "stderr" = "stdout",
+  ) {
     if (!this.stopped) {
       this.clearBars();
     }
-    this.originalConsole.log(joined);
+    if (stream === "stderr") {
+      this.originalConsole.error(joined);
+    } else {
+      this.originalConsole.log(joined);
+    }
     if (!this.stopped) {
       this.lastLineCount = 0;
       this.render();
@@ -299,7 +310,14 @@ export class MultiBarWrapper {
     const joined = this.formatMessages(messages);
     this.writeToFile("INFO", joined);
     if (this.quietTerminal) return;
-    this.printTerminalLine(joined);
+    this.printTerminalLine(joined, "stdout");
+  }
+
+  error(...messages: unknown[]) {
+    const joined = this.formatMessages(messages);
+    this.writeToFile("INFO", joined);
+    if (this.quietTerminal) return;
+    this.printTerminalLine(joined, "stderr");
   }
 
   /**

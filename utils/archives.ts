@@ -3,6 +3,7 @@ import {
   ensureDirCached,
   forgetEnsuredDir,
   IS_CASE_INSENSITIVE_FS,
+  renameWithWindowsRetry,
 } from "./fsStore.ts";
 import { MultiBarWrapper } from "./progressWrapper.ts";
 import {
@@ -55,6 +56,15 @@ const TAR_TVF_ENTRY_RE =
 
 const FORBIDDEN_TAR_MODE_PREFIXES = new Set(["l", "h", "c", "b", "p"]);
 
+function getCLocaleEnv(): Record<string, string> | undefined {
+  if (Deno.build.os === "windows") return undefined;
+  try {
+    return { ...Deno.env.toObject(), LC_ALL: "C" };
+  } catch {
+    return undefined;
+  }
+}
+
 async function validateTarEntries(
   archivePath: string,
   destDir: string,
@@ -63,6 +73,7 @@ async function validateTarEntries(
   try {
     const listCmd = new Deno.Command("tar", {
       args: ["-tvf", archivePath],
+      env: getCLocaleEnv(),
       stdin: "null",
       stdout: "piped",
       stderr: "null",
@@ -281,24 +292,27 @@ async function runArchiveExtraction(
 
     if (dirExistedBefore) {
       const backupDir = `${destDir}.${crypto.randomUUID().slice(0, 8)}.old.tmp`;
+      activeStagingDirs.add(backupDir);
       try {
-        await Deno.rename(destDir, backupDir);
-        await Deno.rename(stagingDir, destDir);
+        forgetEnsuredDir(destDir);
+        await renameWithWindowsRetry(destDir, backupDir);
+        await renameWithWindowsRetry(stagingDir, destDir);
         await Deno.remove(backupDir, { recursive: true }).catch(() => {});
       } catch {
-        await Deno.rename(backupDir, destDir).catch(() => {});
+        await renameWithWindowsRetry(backupDir, destDir).catch(() => {});
         await Deno.remove(stagingDir, { recursive: true }).catch(() => {});
         return "failed";
+      } finally {
+        activeStagingDirs.delete(backupDir);
       }
     } else {
-      await Deno.rename(stagingDir, destDir);
+      await renameWithWindowsRetry(stagingDir, destDir);
     }
 
     await ensureDirCached(destDir);
     progress?.debug?.(`Extracted archive: ${filePath} -> ${destDir}`);
     return "extracted";
   } catch {
-    forgetEnsuredDir(stagingDir);
     await Deno.remove(stagingDir, { recursive: true }).catch(() => {});
     return "failed";
   } finally {
@@ -323,7 +337,12 @@ export async function extractArchiveDetailed(
   while (inFlightExtractions.has(lockKey)) {
     const existing = inFlightExtractions.get(lockKey)!;
     const prevResult = await existing;
-    if (!overwrite || prevResult === "extracted") {
+    if (signal?.aborted) return "failed";
+    // If Caller A was aborted/failed, let a live Caller B attempt extraction itself
+    if (
+      prevResult === "extracted" ||
+      (!overwrite && prevResult === "already_exists")
+    ) {
       return prevResult;
     }
   }

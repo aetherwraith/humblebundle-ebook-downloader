@@ -9,6 +9,17 @@ import { Totals } from "../types/general.ts";
 
 export type WebhookFormat = "generic" | "discord" | "slack" | "ntfy" | "gotify";
 
+function applyCustomHeaders(headers: Headers, customHeaders?: string[]): void {
+  for (const raw of customHeaders ?? []) {
+    const idx = raw.indexOf(":");
+    if (idx > 0) {
+      const name = raw.slice(0, idx).trim();
+      const val = raw.slice(idx + 1).trim();
+      if (name) headers.set(name, val);
+    }
+  }
+}
+
 /**
  * Formats a completion webhook payload & headers for generic JSON, Discord, Slack, ntfy, or Gotify.
  */
@@ -99,14 +110,7 @@ export function buildWebhookRequest(
       break;
   }
 
-  for (const raw of customHeaders ?? []) {
-    const idx = raw.indexOf(":");
-    if (idx > 0) {
-      const name = raw.slice(0, idx).trim();
-      const val = raw.slice(idx + 1).trim();
-      if (name) headers.set(name, val);
-    }
-  }
+  applyCustomHeaders(headers, customHeaders);
 
   return { body, headers };
 }
@@ -116,22 +120,27 @@ async function isolatedWebhookFetch(
   init: RequestInit,
   signal?: AbortSignal,
 ): Promise<Response> {
-  const reqInit: RequestInit = {
-    ...init,
-    signal: signal ?? AbortSignal.timeout(15_000),
-  };
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await fetch(url, reqInit);
+      const res = await fetch(url, {
+        ...init,
+        signal: signal ?? AbortSignal.timeout(15_000),
+      });
       if (res.ok || res.status < 500) return res;
       await res.body?.cancel().catch(() => {});
     } catch (err) {
       lastErr = err;
     }
+    if (attempt === 0) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
   }
   if (lastErr) throw lastErr;
-  return await fetch(url, reqInit);
+  return await fetch(url, {
+    ...init,
+    signal: signal ?? AbortSignal.timeout(15_000),
+  });
 }
 
 /**
@@ -198,7 +207,7 @@ export async function sendAlertWebhook(
   fetchFn: (url: string, init: RequestInit) => Promise<Response> = (
     url,
     init,
-  ) => fetch(url, init),
+  ) => isolatedWebhookFetch(url, init),
 ): Promise<boolean> {
   try {
     const headers = new Headers();
@@ -241,19 +250,11 @@ export async function sendAlertWebhook(
         });
         break;
     }
-    for (const raw of customHeaders ?? []) {
-      const idx = raw.indexOf(":");
-      if (idx > 0) {
-        const name = raw.slice(0, idx).trim();
-        const val = raw.slice(idx + 1).trim();
-        if (name) headers.set(name, val);
-      }
-    }
+    applyCustomHeaders(headers, customHeaders);
     const resp = await fetchFn(webhookUrl, {
       method: "POST",
       headers,
       body,
-      signal: AbortSignal.timeout(15_000),
     });
     await resp.body?.cancel().catch(() => {});
     return resp.ok;
@@ -283,22 +284,15 @@ export async function triggerMediaServerScans(
   fetchFn: (url: string, init: RequestInit) => Promise<Response> = (
     url,
     init,
-  ) => fetch(url, init),
+  ) => isolatedWebhookFetch(url, init),
 ): Promise<number> {
   const buildHeaders = (extra?: Record<string, string>) => {
     const h = new Headers({ "User-Agent": userAgent, ...(extra ?? {}) });
-    for (const raw of specs.customHeaders ?? []) {
-      const idx = raw.indexOf(":");
-      if (idx > 0) {
-        const name = raw.slice(0, idx).trim();
-        const val = raw.slice(idx + 1).trim();
-        if (name) h.set(name, val);
-      }
-    }
+    applyCustomHeaders(h, specs.customHeaders);
     return h;
   };
 
-  // Parse either `<url>|<libraryId>[|<apiKey>]` or `<url>:<libraryId>` (preserving `http://host:port`)
+  // Parse either `<url>|<libraryId>[|<apiKey>]` or `<url>:<libraryId>` (rejecting bare `http://host:port`)
   const parseTarget = (
     raw: string,
   ): { baseUrl: string; libraryId: string; apiKey?: string } | undefined => {
@@ -316,6 +310,18 @@ export async function triggerMediaServerScans(
     const baseUrl = trimmed.slice(0, lastColon).replace(/\/+$/, "");
     const libraryId = trimmed.slice(lastColon + 1).trim();
     if (!/^https?:\/\//i.test(baseUrl) || !libraryId) return undefined;
+    // Reject bare URLs like `http://localhost:8080` where the final `:8080` is the URL port, not a library ID
+    try {
+      const fullParsed = new URL(trimmed);
+      if (
+        fullParsed.port === libraryId &&
+        (fullParsed.pathname === "/" || fullParsed.pathname === "")
+      ) {
+        return undefined;
+      }
+    } catch {
+      // Expected for `http://localhost:8080:lib123` (two colons -> not a bare URL)
+    }
     return { baseUrl, libraryId };
   };
 
@@ -333,7 +339,6 @@ export async function triggerMediaServerScans(
           headers: buildHeaders(
             t.apiKey ? { "X-API-Key": t.apiKey } : undefined,
           ),
-          signal: AbortSignal.timeout(15_000),
         });
         await res.body?.cancel().catch(() => {});
         if (res.ok) {
@@ -371,7 +376,6 @@ export async function triggerMediaServerScans(
           headers: buildHeaders(
             t.apiKey ? { "X-API-Key": t.apiKey } : undefined,
           ),
-          signal: AbortSignal.timeout(15_000),
         });
         await res.body?.cancel().catch(() => {});
         if (res.ok) {
@@ -409,7 +413,6 @@ export async function triggerMediaServerScans(
           headers: buildHeaders(
             t.apiKey ? { Authorization: `Bearer ${t.apiKey}` } : undefined,
           ),
-          signal: AbortSignal.timeout(15_000),
         });
         await res.body?.cancel().catch(() => {});
         if (res.ok) {

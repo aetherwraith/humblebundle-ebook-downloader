@@ -138,7 +138,11 @@ function getOpenSslLibCandidates(): string[] {
     ];
   }
   if (Deno.build.os === "windows") {
-    return ["libcrypto-3-x64.dll", "libcrypto-1_1-x64.dll"];
+    return [
+      "libcrypto-3-x64.dll",
+      "libcrypto-3-arm64.dll",
+      "libcrypto-1_1-x64.dll",
+    ];
   }
   return [];
 }
@@ -266,19 +270,21 @@ export async function hashBuffer(
           null,
         ) === 1
       ) {
+        let updateOk = true;
         if (bytes.byteLength > 0) {
-          ossl.lib.symbols.EVP_DigestUpdate(
+          updateOk = ossl.lib.symbols.EVP_DigestUpdate(
             ossl.sharedOneShotCtx,
             bytes as Uint8Array<ArrayBuffer>,
             BigInt(bytes.byteLength),
-          );
+          ) === 1;
         }
         if (
+          updateOk &&
           ossl.lib.symbols.EVP_DigestFinal_ex(
-            ossl.sharedOneShotCtx,
-            ossl.sharedOutBuf,
-            null,
-          ) === 1
+              ossl.sharedOneShotCtx,
+              ossl.sharedOutBuf,
+              null,
+            ) === 1
         ) {
           result.sha1 = encodeHex(ossl.sharedOutBuf);
         }
@@ -525,13 +531,17 @@ export async function hashFileDirect(
   let bufA = acquireReadBuffer();
   let bufB = acquireReadBuffer();
   let totalRead = 0;
+  let inFlightRead: Promise<number | null> | undefined;
   try {
     let pendingRead = file.read(bufA);
+    inFlightRead = pendingRead;
     while (true) {
       const n = await pendingRead;
+      inFlightRead = undefined;
       if (n === null) break;
       // Kick off the next 1 MiB OS read into bufB BEFORE hashing bufA synchronously
       const nextRead = file.read(bufB);
+      inFlightRead = nextRead;
       if (n > 0) {
         hasher.update(bufA.subarray(0, n));
         totalRead += n;
@@ -544,6 +554,10 @@ export async function hashFileDirect(
     }
     return await hasher.digest();
   } finally {
+    // Wait for any in-flight OS read into bufB/bufA to settle before closing the file or returning buffers to the pool
+    if (inFlightRead) {
+      await inFlightRead.catch(() => {});
+    }
     hasher.dispose();
     releaseReadBuffer(bufA);
     releaseReadBuffer(bufB);

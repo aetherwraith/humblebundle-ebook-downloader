@@ -3,6 +3,7 @@ import { COVER_EXTENSIONS } from "./checksums.ts";
 import {
   extractEmbeddedCoverFromArchive,
   readAudioEmbeddedTags,
+  readCbzComicInfo,
   readEpubEmbeddedInfo,
   readPdfEmbeddedInfo,
 } from "./embeddedMetadata.ts";
@@ -42,6 +43,8 @@ export async function fileExistsAndNonEmpty(path: string): Promise<boolean> {
   }
 }
 
+const utf8Decoder = new TextDecoder("utf-8");
+
 export function getCoverSidecarPath(
   download: DownloadInfo,
 ): string | undefined {
@@ -57,6 +60,16 @@ export function getCoverSidecarPath(
     // Default to .jpg
   }
   return resolve(replaceFileExtension(download.filePath, ext));
+}
+
+function hasExplicitImageExt(urlStr: string): boolean {
+  try {
+    const iconUrl = new URL(urlStr);
+    const parsedExt = extname(basename(iconUrl.pathname)).toLowerCase();
+    return COVER_EXTENSIONS.includes(parsedExt);
+  } catch {
+    return false;
+  }
 }
 
 async function findExistingCoverSidecar(
@@ -80,23 +93,72 @@ const IMAGE_MIME_TO_EXT: Record<string, string> = {
   "image/avif": ".avif",
 };
 
+const EXT_TO_IMAGE_MIME: Record<string, string> = {
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".avif": "image/avif",
+};
+
 const inFlightCovers = new Map<string, Promise<string | undefined>>();
+const inFlightFolderSidecars = new Map<string, Promise<void>>();
+
+async function withFolderSidecarLock(
+  targetPath: string,
+  fn: () => Promise<void>,
+): Promise<void> {
+  const key = normalizeFsKey(targetPath);
+  const prev = inFlightFolderSidecars.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((r) => {
+    release = r;
+  });
+  const chained = prev.then(() => next);
+  inFlightFolderSidecars.set(key, chained);
+  await prev;
+  try {
+    await fn();
+  } finally {
+    release();
+    if (inFlightFolderSidecars.get(key) === chained) {
+      inFlightFolderSidecars.delete(key);
+    }
+  }
+}
 
 /**
  * Downloads the item's cover image (`download.icon`) next to the target file if not already present,
- * matching extension to response Content-Type when the URL lacks one, and falling back to
- * single-open embedded EPUB/CBZ cover extraction when `icon` is missing or CDN fetch fails.
+ * matching extension to response Content-Type when the URL lacks one, removing stale alternate-ext
+ * covers on overwrite, and falling back to single-open embedded EPUB/CBZ cover extraction.
  */
-export function downloadCoverArt(
+export async function downloadCoverArt(
   download: DownloadInfo,
   overwrite = false,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
+  if (signal?.aborted) return undefined;
   const stemKey = `${normalizeFsKey(stripFileExtension(download.filePath))}|${
     overwrite ? "1" : "0"
   }`;
   const existingTask = inFlightCovers.get(stemKey);
-  if (existingTask) return existingTask;
+  if (existingTask) {
+    const res = await existingTask;
+    if (res || signal?.aborted) return res;
+    // If previous caller aborted and returned undefined, retry below
+  }
+
+  const removeAlternateCovers = async (keepPath: string) => {
+    if (!overwrite) return;
+    const keepKey = normalizeFsKey(keepPath);
+    for (const ext of COVER_EXTENSIONS) {
+      const alt = resolve(replaceFileExtension(download.filePath, ext));
+      if (normalizeFsKey(alt) !== keepKey) {
+        await Deno.remove(alt).catch(() => {});
+      }
+    }
+  };
 
   const task = (async (): Promise<string | undefined> => {
     if (signal?.aborted) return undefined;
@@ -119,11 +181,12 @@ export function downloadCoverArt(
             const bytes = new Uint8Array(await res.arrayBuffer());
             if (bytes.byteLength > 0) {
               const mimeExt = IMAGE_MIME_TO_EXT[contentType];
-              const finalPath = mimeExt &&
-                  !COVER_EXTENSIONS.includes(extname(coverPath).toLowerCase())
+              const urlHasExt = hasExplicitImageExt(download.icon);
+              const finalPath = mimeExt && !urlHasExt
                 ? resolve(replaceFileExtension(download.filePath, mimeExt))
                 : coverPath;
               await writeFileAtomic(finalPath, bytes);
+              await removeAlternateCovers(finalPath);
               return finalPath;
             }
           } else {
@@ -137,6 +200,7 @@ export function downloadCoverArt(
       }
     }
 
+    if (signal?.aborted) return undefined;
     // Fallback: extract embedded cover from EPUB or CBZ in a single ZIP open
     const embedded = await extractEmbeddedCoverFromArchive(download.filePath);
     if (embedded && embedded.bytes.byteLength > 0) {
@@ -144,6 +208,7 @@ export function downloadCoverArt(
         replaceFileExtension(download.filePath, embedded.ext),
       );
       await writeFileAtomic(target, embedded.bytes);
+      await removeAlternateCovers(target);
       return target;
     }
 
@@ -155,12 +220,13 @@ export function downloadCoverArt(
   });
 
   inFlightCovers.set(stemKey, task);
-  return task;
+  return await task;
 }
 
 const AUDIO_EXT_RE = /\.(mp3|flac|alac|wav|ogg|opus|m4a|m4b|aac|aiff?)$/i;
 const VIDEO_EXT_RE = /\.(mp4|mkv|avi|mov|webm|m4v|mpg|mpeg|wmv|flv)$/i;
 const COMIC_EXT_RE = /\.(cbz|cbr|cb7|cbt|cba)$/i;
+const EBOOK_OPF_EXT_RE = /\.(epub|pdf|mobi|prc|azw3|cbz|cbr|cb7|cbt|cba)$/i;
 
 export function isAudioFile(fileName: string): boolean {
   return AUDIO_EXT_RE.test(fileName);
@@ -228,24 +294,64 @@ export async function generateAudioPlaylists(
 }
 
 const VOLUME_INDEX_RE =
-  /(?:vol(?:ume)?\.?\s*|book\s*|part\s*|#)(\d+(?:\.\d+)?)\b/i;
+  /(?:vol(?:ume)?\.?\s*|book\s*|part\s*|issue\s*#?\s*|#)(\d+(?:\.\d+)?)\b/i;
+
+export interface ParsedComicTitle {
+  series?: string;
+  volume?: string;
+  number?: string;
+}
+
+const COMIC_SERIES_VOL_RE =
+  /^(.+?)(?:[,\s:-]+)(?:(vol(?:ume)?\.?|book|tome|omnibus\s+vol(?:ume)?\.?)\s*#?\s*(\d+(?:\.\d+)?)|(issue\s*#?\s*|#)(\d+(?:\.\d+)?))(?:\b|[\s:,-]|$)/i;
+
+/**
+ * Parses a comic/graphic-novel product title into its real `<Series>`, `<Volume>`,
+ * and `<Number>` components (e.g. `"Hellboy Vol. 3: The Chained Coffin"` ->
+ * `{ series: "Hellboy", volume: "3", number: "3" }`, `"Saga #12"` -> `{ series: "Saga", number: "12" }`).
+ */
+export function parseComicTitleInfo(rawTitle: string): ParsedComicTitle {
+  const cleaned = rawTitle.trim();
+  if (!cleaned) return {};
+  const m = COMIC_SERIES_VOL_RE.exec(cleaned);
+  if (!m) return {};
+  const rawSeries = m[1].replace(/[\s,:-]+$/, "").trim();
+  if (!rawSeries || rawSeries.length < 2) return {};
+  if (m[2] && m[3]) {
+    return { series: rawSeries, volume: m[3], number: m[3] };
+  }
+  if (m[5]) {
+    return { series: rawSeries, number: m[5] };
+  }
+  return {};
+}
 
 function buildSidecarMetadata(download: DownloadInfo) {
-  const title = escapeXml(download.name || download.fileName);
-  const series = escapeXml(download.bundle || "Humble Bundle");
+  const rawTitle = download.name || download.fileName;
+  const title = escapeXml(rawTitle);
+  const bundleName = download.bundle || "Humble Bundle";
+  const parsedComic = COMIC_EXT_RE.test(download.fileName)
+    ? parseComicTitleInfo(rawTitle)
+    : {};
+  const series = escapeXml(parsedComic.series || bundleName);
+  const bundleSeries = escapeXml(bundleName);
   const publisher = download.publisher ? escapeXml(download.publisher) : "";
   const creator = publisher || "Humble Bundle";
   const dateStr = download.date && !isNaN(download.date.getTime())
     ? download.date.toISOString().split("T")[0]
     : "";
-  const volMatch = (download.name || "").match(VOLUME_INDEX_RE);
-  const seriesIndex = volMatch?.[1];
+  const volMatch = rawTitle.match(VOLUME_INDEX_RE);
+  const seriesIndex = parsedComic.number ?? volMatch?.[1];
+  const volume = parsedComic.volume;
   const identifier = escapeXml(
     download.gameKey || download.machineName || download.fileName,
   );
   return {
     title,
     series,
+    bundleSeries,
+    hasParsedComicSeries: Boolean(parsedComic.series),
+    volume,
     publisher,
     creator,
     dateStr,
@@ -257,13 +363,15 @@ function buildSidecarMetadata(download: DownloadInfo) {
 /**
  * Writes an OPF metadata sidecar (`<fileStem>.opf`) alongside an ebook/comic download
  * for Calibre, Komga, and Kavita. Enriches author, publisher, ISBN, description, and real
- * publication date from embedded EPUB OPF / PDF Info & XMP metadata, and only links a
- * cover file if one actually exists on disk.
+ * publication date from embedded EPUB OPF / PDF Info & XMP / CBZ `ComicInfo.xml` metadata,
+ * emits Calibre-compatible `<manifest>` + `<guide>` cover references, and only runs on ebook/comic files.
  */
 export async function writeOpfSidecar(
   download: DownloadInfo,
   overwrite = true,
+  knownCoverPath?: string | null,
 ): Promise<void> {
+  if (!EBOOK_OPF_EXT_RE.test(download.fileName)) return;
   const opfPath = resolve(replaceFileExtension(download.filePath, ".opf"));
   if (!overwrite && (await fileExistsAndNonEmpty(opfPath))) return;
 
@@ -271,6 +379,8 @@ export async function writeOpfSidecar(
   let creators: string[] = [meta.creator];
   let publisher = meta.publisher;
   let dateStr = meta.dateStr;
+  let seriesName = meta.series;
+  let seriesIndex = meta.seriesIndex;
   let isbnTag = "";
   let descTag = "";
   let langTag = "";
@@ -309,20 +419,48 @@ export async function writeOpfSidecar(
         escapeXml(pdfInfo.description)
       }</dc:description>`;
     }
+  } else if (lower.endsWith(".cbz")) {
+    const cbzInfo = await readCbzComicInfo(download.filePath);
+    if (cbzInfo?.creators && cbzInfo.creators.length > 0) {
+      creators = cbzInfo.creators.map((c) => escapeXml(c));
+    }
+    if (cbzInfo?.publisher) publisher = escapeXml(cbzInfo.publisher);
+    if (cbzInfo?.date) dateStr = cbzInfo.date;
+    if (cbzInfo?.series) seriesName = escapeXml(cbzInfo.series);
+    if (cbzInfo?.number ?? cbzInfo?.volume) {
+      seriesIndex = cbzInfo.number ?? cbzInfo.volume;
+    }
+    if (cbzInfo?.summary) {
+      descTag = `\n    <dc:description>${
+        escapeXml(cbzInfo.summary)
+      }</dc:description>`;
+    }
+    if (cbzInfo?.language) {
+      langTag = `\n    <dc:language>${
+        escapeXml(cbzInfo.language)
+      }</dc:language>`;
+    }
   }
 
   const creatorTags = creators
     .map((c) => `    <dc:creator opf:role="aut">${c}</dc:creator>`)
     .join("\n");
-  const existingCover = await findExistingCoverSidecar(download.filePath);
-  const coverTag = existingCover
-    ? `\n    <meta name="cover" content="${
-      escapeXml(basename(existingCover))
-    }"/>`
+  const existingCover = knownCoverPath !== undefined
+    ? (knownCoverPath ?? undefined)
+    : await findExistingCoverSidecar(download.filePath);
+  const coverBase = existingCover ? escapeXml(basename(existingCover)) : "";
+  const coverMime = existingCover
+    ? (EXT_TO_IMAGE_MIME[extname(existingCover).toLowerCase()] ?? "image/jpeg")
     : "";
-  const seriesIndexTag = meta.seriesIndex
+  const coverTag = coverBase
+    ? `\n    <meta name="cover" content="${coverBase}"/>`
+    : "";
+  const manifestAndGuide = coverBase
+    ? `\n  <manifest>\n    <item id="cover" href="${coverBase}" media-type="${coverMime}"/>\n  </manifest>\n  <guide>\n    <reference type="cover" title="Cover" href="${coverBase}"/>\n  </guide>`
+    : "";
+  const seriesIndexTag = seriesIndex
     ? `\n    <meta name="calibre:series_index" content="${
-      escapeXml(meta.seriesIndex)
+      escapeXml(seriesIndex)
     }"/>`
     : "";
   const resolvedPublisher = publisher || creators[0];
@@ -338,9 +476,9 @@ export async function writeOpfSidecar(
 ${creatorTags}${publisherTag}${
     dateStr ? `\n    <dc:date>${escapeXml(dateStr)}</dc:date>` : ""
   }${descTag}${langTag}
-    <dc:subject>${meta.series}</dc:subject>
-    <meta name="calibre:series" content="${meta.series}"/>${seriesIndexTag}${coverTag}
-  </metadata>
+    <dc:subject>${meta.bundleSeries}</dc:subject>
+    <meta name="calibre:series" content="${seriesName}"/>${seriesIndexTag}${coverTag}
+  </metadata>${manifestAndGuide}
 </package>
 `;
   await writeFileAtomic(opfPath, opf);
@@ -354,13 +492,16 @@ ${creatorTags}${publisherTag}${
 export async function writeNfoSidecar(
   download: DownloadInfo,
   overwrite = true,
+  knownCoverPath?: string | null,
 ): Promise<void> {
   const isAudio = isAudioFile(download.fileName);
   const isVideo = VIDEO_EXT_RE.test(download.fileName);
   if (!isAudio && !isVideo) return;
 
   const meta = buildSidecarMetadata(download);
-  const existingCover = await findExistingCoverSidecar(download.filePath);
+  const existingCover = knownCoverPath !== undefined
+    ? (knownCoverPath ?? undefined)
+    : await findExistingCoverSidecar(download.filePath);
   const thumbTag = existingCover
     ? `\n  <thumb>${escapeXml(basename(existingCover))}</thumb>`
     : "";
@@ -386,7 +527,7 @@ export async function writeNfoSidecar(
   <artist>${artist}</artist>
   <albumartist>${artist}</albumartist>
   <label>${meta.publisher || meta.creator}</label>
-  <tag>${meta.series}</tag>${yearTag}${thumbTag}
+  <tag>${meta.bundleSeries}</tag>${yearTag}${thumbTag}
 </album>
 `;
     const trackNfoPath = resolve(
@@ -396,9 +537,11 @@ export async function writeNfoSidecar(
       await writeFileAtomic(trackNfoPath, nfoXml);
     }
     const albumNfoPath = resolve(download.downloadPath, "album.nfo");
-    if (overwrite || !(await fileExistsAndNonEmpty(albumNfoPath))) {
-      await writeFileAtomic(albumNfoPath, nfoXml);
-    }
+    await withFolderSidecarLock(albumNfoPath, async () => {
+      if (overwrite || !(await fileExistsAndNonEmpty(albumNfoPath))) {
+        await writeFileAtomic(albumNfoPath, nfoXml);
+      }
+    });
     return;
   }
 
@@ -411,7 +554,7 @@ export async function writeNfoSidecar(
   <title>${meta.title}</title>
   <studio>${meta.publisher || meta.creator}</studio>
   <set>
-    <name>${meta.series}</name>
+    <name>${meta.bundleSeries}</name>
   </set>${yearTag}${thumbTag}
 </movie>
 `;
@@ -419,8 +562,9 @@ export async function writeNfoSidecar(
 }
 
 /**
- * Builds ComicInfo.xml content for a comic archive download, optionally including
- * `<PageCount>` and preserving existing embedded metadata fields (`Writer`, `Penciller`, `Summary`).
+ * Builds ComicInfo.xml content for a comic archive download, using smart-parsed `<Series>`,
+ * `<Volume>`, and `<Number>` while storing the Humble bundle title in `<StoryArc>` / `<SeriesGroup>`,
+ * optionally including `<PageCount>` and preserving publisher-embedded metadata tags.
  */
 export function buildComicInfoXml(
   download: DownloadInfo,
@@ -430,8 +574,18 @@ export function buildComicInfoXml(
   },
 ): string {
   const meta = buildSidecarMetadata(download);
+  const preservedHasVolume = Boolean(
+    extra?.preservedTags?.some((t) => /^<Volume\b/i.test(t)),
+  );
+  const volumeTag = meta.volume && !preservedHasVolume
+    ? `\n  <Volume>${escapeXml(meta.volume)}</Volume>`
+    : "";
   const numberTag = meta.seriesIndex
     ? `\n  <Number>${escapeXml(meta.seriesIndex)}</Number>`
+    : "";
+  const storyArcTag = meta.hasParsedComicSeries &&
+      meta.bundleSeries !== meta.series
+    ? `\n  <StoryArc>${meta.bundleSeries}</StoryArc>\n  <SeriesGroup>${meta.bundleSeries}</SeriesGroup>`
     : "";
   let dateTags = "";
   if (meta.dateStr) {
@@ -456,7 +610,7 @@ export function buildComicInfoXml(
   return `<?xml version="1.0" encoding="utf-8"?>
 <ComicInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <Title>${meta.title}</Title>
-  <Series>${meta.series}</Series>${numberTag}
+  <Series>${meta.series}</Series>${volumeTag}${numberTag}${storyArcTag}
   <Publisher>${
     meta.publisher || meta.creator
   }</Publisher>${dateTags}${pageCountTag}${webTag}${preservedBlock}
@@ -475,13 +629,27 @@ const PRESERVED_COMICINFO_TAGS = [
   "CoverArtist",
   "Editor",
   "Genre",
+  "Tags",
+  "Characters",
+  "Teams",
+  "Locations",
+  "AgeRating",
+  "Manga",
+  "Imprint",
+  "LanguageISO",
+  "BlackAndWhite",
+  "Volume",
+  "Count",
+  "AlternateSeries",
+  "AlternateNumber",
+  "Pages",
 ];
 
 function extractPreservedComicInfoTags(existingXml: string): string[] {
   const kept: string[] = [];
   for (const tag of PRESERVED_COMICINFO_TAGS) {
     const m = existingXml.match(
-      new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"),
+      new RegExp(`<${tag}\\b(?![^>]*\\/>)[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"),
     );
     if (m?.[1]?.trim()) {
       kept.push(`<${tag}>${m[1].trim()}</${tag}>`);
@@ -493,14 +661,15 @@ function extractPreservedComicInfoTags(existingXml: string): string[] {
 /**
  * Writes an external `<fileStem>.xml` ComicInfo sidecar (when `writeExternalXml` is true)
  * and/or embeds `ComicInfo.xml` directly inside `.cbz` archives in pure Deno (when `embedInCbz` is true).
- * Counts comic page images for `<PageCount>`, preserves existing embedded creator/summary tags,
- * and skips rewriting the `.cbz` when `!overwrite` and `ComicInfo.xml` already exists.
+ * Counts comic page images for `<PageCount>`, preserves existing embedded creator/summary/manga tags,
+ * and fast-exits without scanning pages or rewriting when `ComicInfo.xml` already exists and `!embedOverwrite`.
  */
 export async function writeComicInfoSidecar(
   download: DownloadInfo,
   overwrite = true,
   embedInCbz = false,
   writeExternalXml = true,
+  embedOverwrite = false,
 ): Promise<{ cbzModified: boolean }> {
   if (!COMIC_EXT_RE.test(download.fileName)) return { cbzModified: false };
 
@@ -510,7 +679,21 @@ export async function writeComicInfoSidecar(
   const isCbz = download.filePath.toLowerCase().endsWith(".cbz");
 
   if (isCbz) {
+    let earlySkip = false;
     await withZipArchive(download.filePath, async (archive) => {
+      if (archive.hasEntry("ComicInfo.xml", true)) {
+        alreadyHasComicInfo = true;
+        // Fast path: when only embedding (no external XML) and not force-overwriting publisher XML,
+        // stop immediately after checking Central Directory (zero entry reads / zero page scan).
+        if (!embedOverwrite && !writeExternalXml) {
+          earlySkip = true;
+          return;
+        }
+        const existingBytes = await archive.readEntry("ComicInfo.xml");
+        if (existingBytes) {
+          existingEmbeddedXml = utf8Decoder.decode(existingBytes);
+        }
+      }
       let pages = 0;
       for (const name of archive.listEntries()) {
         if (!name || name.endsWith("/") || name.startsWith("__MACOSX/")) {
@@ -523,14 +706,10 @@ export async function writeComicInfoSidecar(
         }
       }
       if (pages > 0) pageCount = pages;
-      if (archive.hasEntry("ComicInfo.xml", true)) {
-        alreadyHasComicInfo = true;
-        const existingBytes = await archive.readEntry("ComicInfo.xml");
-        if (existingBytes) {
-          existingEmbeddedXml = new TextDecoder().decode(existingBytes);
-        }
-      }
     });
+    if (earlySkip) {
+      return { cbzModified: false };
+    }
   }
 
   const preservedTags = existingEmbeddedXml
@@ -547,9 +726,10 @@ export async function writeComicInfoSidecar(
 
   let cbzModified = false;
   if (embedInCbz && isCbz) {
-    // Skip expensive CBZ rewrite when `!overwrite` and ComicInfo.xml is already embedded (or identical)
+    // Never overwrite publisher-embedded ComicInfo.xml unless `embedOverwrite` is explicitly true
     if (
-      alreadyHasComicInfo && (!overwrite || existingEmbeddedXml === comicXml)
+      alreadyHasComicInfo &&
+      (!embedOverwrite || existingEmbeddedXml === comicXml)
     ) {
       return { cbzModified: false };
     }
@@ -570,23 +750,25 @@ export async function writeSeriesJsonSidecar(
   overwrite = false,
 ): Promise<void> {
   const target = resolve(download.downloadPath, "series.json");
-  if (!overwrite && (await fileExistsAndNonEmpty(target))) return;
-  const year = download.date && !isNaN(download.date.getTime())
-    ? download.date.getUTCFullYear()
-    : undefined;
-  const payload = {
-    metadata: {
-      type: "comicSeries",
-      publisher: download.publisher || "Humble Bundle",
-      name: download.bundle || download.name,
-      year,
-      status: "Ended",
-      description_formatted: `Humble Bundle collection: ${
-        download.bundle || download.name
-      }`,
-    },
-  };
-  await writeFileAtomic(target, `${JSON.stringify(payload, null, 2)}\n`);
+  await withFolderSidecarLock(target, async () => {
+    if (!overwrite && (await fileExistsAndNonEmpty(target))) return;
+    const year = download.date && !isNaN(download.date.getTime())
+      ? download.date.getUTCFullYear()
+      : undefined;
+    const payload = {
+      metadata: {
+        type: "comicSeries",
+        publisher: download.publisher || "Humble Bundle",
+        name: download.bundle || download.name,
+        year,
+        status: "Ended",
+        description_formatted: `Humble Bundle collection: ${
+          download.bundle || download.name
+        }`,
+      },
+    };
+    await writeFileAtomic(target, `${JSON.stringify(payload, null, 2)}\n`);
+  });
 }
 
 /**

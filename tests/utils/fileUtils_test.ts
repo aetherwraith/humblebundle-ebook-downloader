@@ -14,7 +14,6 @@ import {
   LOCK_FILE_NAME,
   readJsonFile,
   writeJsonFile,
-  writeJsonFileSync,
 } from "../../utils/fsStore.ts";
 import { deleteEmptyFolders, walkExistingFiles } from "../../utils/fsWalk.ts";
 import { buildOpdsFeedXml, exportCatalog } from "../../utils/opdsServer.ts";
@@ -211,7 +210,7 @@ Deno.test("readJsonFile - reads valid JSON and returns empty object on missing o
   });
 });
 
-Deno.test("writeJsonFile & writeJsonFileSync - writes formatted JSON creating directories", async () => {
+Deno.test("writeJsonFile - writes formatted JSON creating directories", async () => {
   await withTempDir(async (dir) => {
     const subDir = join(dir, "sub", "folder");
     const data = { key: "value", count: 42 };
@@ -220,11 +219,6 @@ Deno.test("writeJsonFile & writeJsonFileSync - writes formatted JSON creating di
     await writeJsonFile(subDir, "async.json", data);
     const asyncRead = await readJsonFile(subDir, "async.json");
     assertEquals(asyncRead, data);
-
-    // Sync write
-    writeJsonFileSync(subDir, "sync.json", data);
-    const syncRead = await readJsonFile(subDir, "sync.json");
-    assertEquals(syncRead, data);
   });
 });
 
@@ -844,7 +838,10 @@ Deno.test("writeComicInfoSidecar - generates ComicInfo.xml for .cbz and skips .p
     const xml = await Deno.readTextFile(xmlPath);
     assert(xml.includes("<Title>Saga Vol. 3</Title>"));
     assert(xml.includes("<Number>3</Number>"));
-    assert(xml.includes("<Series>Image Comics Bundle</Series>"));
+    assert(xml.includes("<Volume>3</Volume>"));
+    assert(xml.includes("<Series>Saga</Series>"));
+    assert(xml.includes("<StoryArc>Image Comics Bundle</StoryArc>"));
+    assert(xml.includes("<SeriesGroup>Image Comics Bundle</SeriesGroup>"));
   });
 });
 

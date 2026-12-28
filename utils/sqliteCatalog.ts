@@ -1,15 +1,57 @@
 import { DatabaseSync } from "node:sqlite";
-import { resolve } from "@std/path";
-import { ensureDirCached, readJsonFile } from "./fsStore.ts";
-import { compileItemFilters, isMigratedPlatformKey } from "./generic.ts";
+import { dirname, resolve } from "@std/path";
+import {
+  ensureDirCached,
+  readJsonFile,
+  renameWithWindowsRetry,
+} from "./fsStore.ts";
+import {
+  compileItemFilters,
+  isMigratedPlatformKey,
+  parseBundleKeys,
+  parseDateOption,
+} from "./generic.ts";
 import { crc32 } from "./hasher.ts";
 import { Bundle, Checksums } from "../types/bundle.ts";
 import { DownloadInfo, FailedDownload, Options } from "../types/general.ts";
 import { Trove } from "../types/trove.ts";
 
 export const SQLITE_CATALOG_FILENAME = "library.db";
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const utf8Encoder = new TextEncoder();
+
+export interface RunHistoryRecord {
+  id?: number;
+  command: string;
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  exitCode: number;
+  bundles: number;
+  downloaded: number;
+  downloadedBytes: number;
+  failed: number;
+  summaryJson?: string;
+}
+
+export interface TrashEntryRecord {
+  trashRelPath: string;
+  originalRelPath: string;
+  trashedAt: string;
+}
+
+export interface SqliteKeySearchHit {
+  gamekey: string;
+  bundleTitle: string;
+  created: string;
+  keyName: string;
+  platform: string;
+}
+
+export interface SqliteCombinedSearchResult {
+  items: SqliteSearchHit[];
+  keys: SqliteKeySearchHit[];
+}
 
 export function getFailedEntryMatchKey(
   item: Pick<FailedDownload, "bundle" | "fileName" | "gameKey" | "machineName">,
@@ -21,23 +63,70 @@ export function getFailedEntryMatchKey(
   return `${item.bundle}::${item.fileName}`.toLowerCase();
 }
 
+function extractUnredeemedKeyRows(
+  b: Bundle,
+): Array<{ id: string; keyName: string; platform: string }> {
+  const out: Array<{ id: string; keyName: string; platform: string }> = [];
+  const raw = b.product?.empty_tpkds;
+  if (!raw) return out;
+  if (Array.isArray(raw)) {
+    for (let i = 0; i < raw.length; i++) {
+      const name = raw[i]?.human_name?.trim();
+      if (name) {
+        out.push({
+          id: `${b.gamekey}::key::${i}`,
+          keyName: name,
+          platform: "",
+        });
+      }
+    }
+  } else if (typeof raw === "object") {
+    let idx = 0;
+    for (const [plat, names] of Object.entries(raw)) {
+      if (!Array.isArray(names)) continue;
+      for (const name of names) {
+        if (typeof name === "string" && name.trim()) {
+          out.push({
+            id: `${b.gamekey}::key::${idx++}`,
+            keyName: name.trim(),
+            platform: plat,
+          });
+        }
+      }
+    }
+  }
+  return out;
+}
+
 function computeBundleDigest(bundle: Bundle): string {
+  const unredeemedKeys = extractUnredeemedKeyRows(bundle).map((k) => [
+    k.keyName,
+    k.platform,
+  ]);
   const summary = JSON.stringify({
     k: bundle.gamekey,
     t: bundle.product?.human_name ?? "",
+    cat: bundle.product?.category ?? "",
     c: bundle.created ?? "",
     u: bundle.updated_at ?? "",
     cl: bundle.claimed,
     cr: bundle.choices_remaining ?? 0,
+    uk: unredeemedKeys,
     s: (bundle.subproducts ?? []).map((sp) => [
       sp.machine_name,
       sp.human_name,
       sp.payee?.human_name ?? "",
+      sp.icon ?? "",
+      sp.url ?? "",
       (sp.downloads ?? []).map((dl) => [
         dl.platform,
-        (dl.download_struct ?? []).map((
-          st,
-        ) => [st.name ?? "", st.file_size ?? 0]),
+        (dl.download_struct ?? []).map((st) => [
+          st.name ?? "",
+          st.file_size ?? 0,
+          st.sha1 ?? "",
+          st.md5 ?? "",
+          st.url?.web ?? "",
+        ]),
       ]),
     ]),
   });
@@ -169,12 +258,93 @@ export function createTrackedChecksumMap(
   });
 }
 
+function ensureColumnExists(
+  db: DatabaseSync,
+  table: string,
+  column: string,
+  ddlType: string,
+): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
+    name?: string;
+  }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddlType}`);
+  }
+}
+
+function createV4SupplementalTables(db: DatabaseSync): void {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_bundles_legacy ON bundles(is_legacy);
+    CREATE INDEX IF NOT EXISTS idx_bundles_created ON bundles(created DESC);
+    CREATE INDEX IF NOT EXISTS idx_troves_retired ON troves(retired);
+    CREATE INDEX IF NOT EXISTS idx_items_gamekey_machine ON items(gamekey, machine_name);
+
+    CREATE TABLE IF NOT EXISTS unredeemed_keys (
+      id TEXT PRIMARY KEY,
+      gamekey TEXT NOT NULL,
+      bundle_title TEXT NOT NULL,
+      created TEXT NOT NULL DEFAULT '',
+      key_name TEXT NOT NULL,
+      platform TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_unredeemed_keys_gamekey ON unredeemed_keys(gamekey);
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS unredeemed_keys_fts USING fts5(
+      gamekey UNINDEXED,
+      bundle_title,
+      key_name,
+      content='unredeemed_keys',
+      content_rowid='rowid'
+    );
+
+    CREATE TRIGGER IF NOT EXISTS unredeemed_keys_ai AFTER INSERT ON unredeemed_keys BEGIN
+      INSERT INTO unredeemed_keys_fts(rowid, gamekey, bundle_title, key_name)
+      VALUES (new.rowid, new.gamekey, new.bundle_title, new.key_name);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS unredeemed_keys_ad AFTER DELETE ON unredeemed_keys BEGIN
+      INSERT INTO unredeemed_keys_fts(unredeemed_keys_fts, rowid, gamekey, bundle_title, key_name)
+      VALUES ('delete', old.rowid, old.gamekey, old.bundle_title, old.key_name);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS unredeemed_keys_au AFTER UPDATE ON unredeemed_keys BEGIN
+      INSERT INTO unredeemed_keys_fts(unredeemed_keys_fts, rowid, gamekey, bundle_title, key_name)
+      VALUES ('delete', old.rowid, old.gamekey, old.bundle_title, old.key_name);
+      INSERT INTO unredeemed_keys_fts(rowid, gamekey, bundle_title, key_name)
+      VALUES (new.rowid, new.gamekey, new.bundle_title, new.key_name);
+    END;
+
+    CREATE TABLE IF NOT EXISTS trash_entries (
+      trash_rel_path TEXT PRIMARY KEY,
+      original_rel_path TEXT NOT NULL,
+      trashed_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS run_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      command TEXT NOT NULL,
+      started_at TEXT NOT NULL,
+      finished_at TEXT NOT NULL,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      exit_code INTEGER NOT NULL DEFAULT 0,
+      bundles INTEGER NOT NULL DEFAULT 0,
+      downloaded INTEGER NOT NULL DEFAULT 0,
+      downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+      failed INTEGER NOT NULL DEFAULT 0,
+      summary_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_run_history_started ON run_history(started_at DESC);
+  `);
+}
+
 function openCatalogDb(downloadFolder: string): DatabaseSync {
   const dbPath = resolve(downloadFolder, SQLITE_CATALOG_FILENAME);
   const db = new DatabaseSync(dbPath);
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
+    PRAGMA temp_store = MEMORY;
+    PRAGMA cache_size = -16000;
     PRAGMA busy_timeout = 5000;
   `);
 
@@ -183,119 +353,177 @@ function openCatalogDb(downloadFolder: string): DatabaseSync {
     | undefined;
   const currentVersion = Number(verRow?.user_version ?? 0);
 
-  if (currentVersion < SCHEMA_VERSION) {
-    db.exec(`
-      DROP TRIGGER IF EXISTS items_ai;
-      DROP TRIGGER IF EXISTS items_ad;
-      DROP TRIGGER IF EXISTS items_au;
-      DROP TABLE IF EXISTS items_fts;
-      DROP TABLE IF EXISTS items;
-      DROP TABLE IF EXISTS bundles;
-      DROP TABLE IF EXISTS checksums;
-      DROP TABLE IF EXISTS troves;
-      DROP TABLE IF EXISTS failed_downloads;
-      DROP TABLE IF EXISTS meta;
+  if (currentVersion < 3) {
+    db.exec("BEGIN");
+    try {
+      db.exec(`
+        DROP TRIGGER IF EXISTS items_ai;
+        DROP TRIGGER IF EXISTS items_ad;
+        DROP TRIGGER IF EXISTS items_au;
+        DROP TABLE IF EXISTS items_fts;
+        DROP TABLE IF EXISTS items;
+        DROP TABLE IF EXISTS bundles;
+        DROP TABLE IF EXISTS checksums;
+        DROP TABLE IF EXISTS troves;
+        DROP TABLE IF EXISTS failed_downloads;
+        DROP TABLE IF EXISTS meta;
 
-      CREATE TABLE meta (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      );
+        CREATE TABLE meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
 
-      CREATE TABLE bundles (
-        gamekey TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        created TEXT,
-        updated_at TEXT NOT NULL,
-        category TEXT,
-        claimed INTEGER NOT NULL DEFAULT 1,
-        choices_remaining INTEGER NOT NULL DEFAULT 0,
-        is_legacy INTEGER NOT NULL DEFAULT 0,
-        bundle_hash TEXT NOT NULL DEFAULT '',
-        raw_json TEXT NOT NULL DEFAULT '{}'
-      );
+        CREATE TABLE bundles (
+          gamekey TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          created TEXT,
+          updated_at TEXT NOT NULL,
+          category TEXT,
+          claimed INTEGER NOT NULL DEFAULT 1,
+          choices_remaining INTEGER NOT NULL DEFAULT 0,
+          is_legacy INTEGER NOT NULL DEFAULT 0,
+          bundle_hash TEXT NOT NULL DEFAULT '',
+          raw_json TEXT NOT NULL DEFAULT '{}'
+        );
 
-      CREATE TABLE items (
-        id TEXT PRIMARY KEY,
-        gamekey TEXT NOT NULL,
-        bundle_title TEXT NOT NULL,
-        created TEXT NOT NULL DEFAULT '',
-        machine_name TEXT NOT NULL,
-        name TEXT NOT NULL,
-        publisher TEXT NOT NULL DEFAULT '',
-        platform TEXT NOT NULL DEFAULT '',
-        formats TEXT NOT NULL DEFAULT '',
-        file_size INTEGER NOT NULL DEFAULT 0,
-        local_path TEXT NOT NULL DEFAULT '',
-        downloaded INTEGER NOT NULL DEFAULT 0
-      );
-      CREATE INDEX idx_items_gamekey ON items(gamekey);
+        CREATE TABLE items (
+          id TEXT PRIMARY KEY,
+          gamekey TEXT NOT NULL,
+          bundle_title TEXT NOT NULL,
+          created TEXT NOT NULL DEFAULT '',
+          machine_name TEXT NOT NULL,
+          name TEXT NOT NULL,
+          publisher TEXT NOT NULL DEFAULT '',
+          platform TEXT NOT NULL DEFAULT '',
+          formats TEXT NOT NULL DEFAULT '',
+          file_size INTEGER NOT NULL DEFAULT 0,
+          local_path TEXT NOT NULL DEFAULT '',
+          downloaded INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX idx_items_gamekey ON items(gamekey);
 
-      CREATE VIRTUAL TABLE items_fts USING fts5(
-        gamekey UNINDEXED,
-        bundle_title,
-        name,
-        publisher,
-        formats,
-        content='items',
-        content_rowid='rowid'
-      );
+        CREATE VIRTUAL TABLE items_fts USING fts5(
+          gamekey UNINDEXED,
+          bundle_title,
+          name,
+          publisher,
+          formats,
+          content='items',
+          content_rowid='rowid'
+        );
 
-      CREATE TRIGGER items_ai AFTER INSERT ON items BEGIN
-        INSERT INTO items_fts(rowid, gamekey, bundle_title, name, publisher, formats)
-        VALUES (new.rowid, new.gamekey, new.bundle_title, new.name, new.publisher, new.formats);
-      END;
+        CREATE TRIGGER items_ai AFTER INSERT ON items BEGIN
+          INSERT INTO items_fts(rowid, gamekey, bundle_title, name, publisher, formats)
+          VALUES (new.rowid, new.gamekey, new.bundle_title, new.name, new.publisher, new.formats);
+        END;
 
-      CREATE TRIGGER items_ad AFTER DELETE ON items BEGIN
-        INSERT INTO items_fts(items_fts, rowid, gamekey, bundle_title, name, publisher, formats)
-        VALUES ('delete', old.rowid, old.gamekey, old.bundle_title, old.name, old.publisher, old.formats);
-      END;
+        CREATE TRIGGER items_ad AFTER DELETE ON items BEGIN
+          INSERT INTO items_fts(items_fts, rowid, gamekey, bundle_title, name, publisher, formats)
+          VALUES ('delete', old.rowid, old.gamekey, old.bundle_title, old.name, old.publisher, old.formats);
+        END;
 
-      CREATE TRIGGER items_au AFTER UPDATE ON items BEGIN
-        INSERT INTO items_fts(items_fts, rowid, gamekey, bundle_title, name, publisher, formats)
-        VALUES ('delete', old.rowid, old.gamekey, old.bundle_title, old.name, old.publisher, old.formats);
-        INSERT INTO items_fts(rowid, gamekey, bundle_title, name, publisher, formats)
-        VALUES (new.rowid, new.gamekey, new.bundle_title, new.name, new.publisher, new.formats);
-      END;
+        CREATE TRIGGER items_au AFTER UPDATE ON items BEGIN
+          INSERT INTO items_fts(items_fts, rowid, gamekey, bundle_title, name, publisher, formats)
+          VALUES ('delete', old.rowid, old.gamekey, old.bundle_title, old.name, old.publisher, old.formats);
+          INSERT INTO items_fts(rowid, gamekey, bundle_title, name, publisher, formats)
+          VALUES (new.rowid, new.gamekey, new.bundle_title, new.name, new.publisher, new.formats);
+        END;
 
-      CREATE TABLE checksums (
-        cache_key TEXT PRIMARY KEY,
-        sha1 TEXT,
-        md5 TEXT,
-        verified_size INTEGER,
-        verified_mtime INTEGER,
-        hash_errors INTEGER,
-        failed_api_hash TEXT,
-        accepted_api_mismatch INTEGER,
-        embedded_comic_info INTEGER,
-        original_api_hash TEXT
-      );
+        CREATE TABLE checksums (
+          cache_key TEXT PRIMARY KEY,
+          sha1 TEXT,
+          md5 TEXT,
+          verified_size INTEGER,
+          verified_mtime INTEGER,
+          hash_errors INTEGER,
+          failed_api_hash TEXT,
+          accepted_api_mismatch INTEGER,
+          embedded_comic_info INTEGER,
+          original_api_hash TEXT,
+          last_verified_at INTEGER,
+          calibre_imported_at INTEGER,
+          calibre_imported_hash TEXT
+        );
 
-      CREATE TABLE troves (
-        machine_name TEXT PRIMARY KEY,
-        human_name TEXT NOT NULL,
-        publisher TEXT NOT NULL DEFAULT '',
-        date_added INTEGER NOT NULL DEFAULT 0,
-        platforms TEXT NOT NULL DEFAULT '',
-        retired INTEGER NOT NULL DEFAULT 0,
-        raw_json TEXT NOT NULL DEFAULT '{}'
-      );
+        CREATE TABLE troves (
+          machine_name TEXT PRIMARY KEY,
+          human_name TEXT NOT NULL,
+          publisher TEXT NOT NULL DEFAULT '',
+          date_added INTEGER NOT NULL DEFAULT 0,
+          platforms TEXT NOT NULL DEFAULT '',
+          retired INTEGER NOT NULL DEFAULT 0,
+          raw_json TEXT NOT NULL DEFAULT '{}'
+        );
 
-      CREATE TABLE failed_downloads (
-        match_key TEXT PRIMARY KEY,
-        file_name TEXT NOT NULL,
-        bundle TEXT NOT NULL,
-        game_key TEXT,
-        machine_name TEXT,
-        file_path TEXT,
-        error TEXT NOT NULL,
-        last_failed_at TEXT,
-        attempts INTEGER NOT NULL DEFAULT 1,
-        permanent INTEGER NOT NULL DEFAULT 0,
-        next_retry_after TEXT
-      );
+        CREATE TABLE failed_downloads (
+          match_key TEXT PRIMARY KEY,
+          file_name TEXT NOT NULL,
+          bundle TEXT NOT NULL,
+          game_key TEXT,
+          machine_name TEXT,
+          file_path TEXT,
+          error TEXT NOT NULL,
+          last_failed_at TEXT,
+          attempts INTEGER NOT NULL DEFAULT 1,
+          permanent INTEGER NOT NULL DEFAULT 0,
+          next_retry_after TEXT
+        );
+      `);
+      createV4SupplementalTables(db);
+      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  } else if (currentVersion < SCHEMA_VERSION) {
+    // Non-destructive transactional v3 -> v4 upgrade preserving all bundles, legacy orders, and checksums
+    db.exec("BEGIN");
+    try {
+      ensureColumnExists(db, "checksums", "last_verified_at", "INTEGER");
+      ensureColumnExists(db, "checksums", "calibre_imported_at", "INTEGER");
+      ensureColumnExists(db, "checksums", "calibre_imported_hash", "TEXT");
+      createV4SupplementalTables(db);
 
-      PRAGMA user_version = ${SCHEMA_VERSION};
-    `);
+      // Backfill unredeemed_keys from existing stored bundles
+      const existingBundles = db.prepare(
+        "SELECT gamekey, title, created, raw_json FROM bundles",
+      ).all() as Array<{
+        gamekey: string;
+        title: string;
+        created: string | null;
+        raw_json: string;
+      }>;
+      const insertKey = db.prepare(`
+        INSERT OR REPLACE INTO unredeemed_keys
+          (id, gamekey, bundle_title, created, key_name, platform)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `);
+      for (const row of existingBundles) {
+        if (!row.raw_json || row.raw_json === "{}") continue;
+        try {
+          const parsed = JSON.parse(row.raw_json) as Bundle;
+          for (const k of extractUnredeemedKeyRows(parsed)) {
+            insertKey.run(
+              k.id,
+              row.gamekey,
+              row.title,
+              row.created ?? "",
+              k.keyName,
+              k.platform,
+            );
+          }
+        } catch {
+          // ignore malformed row
+        }
+      }
+
+      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
   }
 
   return db;
@@ -306,8 +534,9 @@ function upsertSingleBundleInTx(
   b: Bundle,
   nowIso: string,
   localPathByKey?: ReadonlyMap<string, string>,
+  precomputedDigest?: string,
 ): number {
-  const digest = computeBundleDigest(b);
+  const digest = precomputedDigest ?? computeBundleDigest(b);
   const title = b.product?.human_name ?? b.gamekey;
   const isClaimed = b.claimed !== false && (b.choices_remaining ?? 0) === 0;
   db.prepare(`
@@ -326,6 +555,27 @@ function upsertSingleBundleInTx(
     digest,
     JSON.stringify(b),
   );
+  // Preserve existing local_path values when refreshing bundle metadata without filteredItems
+  const priorLocalPaths = new Map<
+    string,
+    { path: string; downloaded: number }
+  >();
+  if (!localPathByKey) {
+    for (
+      const row of db.prepare(
+        "SELECT machine_name, local_path, downloaded FROM items WHERE gamekey = ? AND local_path != ''",
+      ).all(b.gamekey) as Array<{
+        machine_name: string;
+        local_path: string;
+        downloaded: number;
+      }>
+    ) {
+      priorLocalPaths.set(row.machine_name, {
+        path: row.local_path,
+        downloaded: row.downloaded,
+      });
+    }
+  }
   db.prepare("DELETE FROM items WHERE gamekey = ?").run(b.gamekey);
 
   const insertItem = db.prepare(`
@@ -348,8 +598,14 @@ function upsertSingleBundleInTx(
       }
     }
     const itemId = `${b.gamekey}::${sp.machine_name || "item"}::${idx}`;
+    const prior = priorLocalPaths.get(sp.machine_name ?? "");
     const localPath = localPathByKey?.get(`${b.gamekey}::${sp.machine_name}`) ??
-      "";
+      prior?.path ?? "";
+    const downloadedFlag = localPathByKey?.has(
+        `${b.gamekey}::${sp.machine_name}`,
+      )
+      ? 1
+      : (prior?.downloaded ?? 0);
     insertItem.run(
       itemId,
       b.gamekey,
@@ -362,11 +618,56 @@ function upsertSingleBundleInTx(
       [...formats].join(","),
       totalSize,
       localPath,
-      0,
+      downloadedFlag,
     );
     itemsSynced++;
   }
+
+  // Keep unredeemed_keys + FTS5 in sync with bundle
+  db.prepare("DELETE FROM unredeemed_keys WHERE gamekey = ?").run(b.gamekey);
+  const keyRows = extractUnredeemedKeyRows(b);
+  if (keyRows.length > 0) {
+    const insertKey = db.prepare(`
+      INSERT OR REPLACE INTO unredeemed_keys
+        (id, gamekey, bundle_title, created, key_name, platform)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    for (const k of keyRows) {
+      insertKey.run(
+        k.id,
+        b.gamekey,
+        title,
+        b.created ?? "",
+        k.keyName,
+        k.platform,
+      );
+    }
+  }
+
   return itemsSynced;
+}
+
+function updateItemLocalPathsInTx(
+  db: DatabaseSync,
+  items: DownloadInfo[],
+): number {
+  if (items.length === 0) return 0;
+  const stmt = db.prepare(`
+    UPDATE items
+    SET local_path = ?, downloaded = 1
+    WHERE gamekey = ? AND machine_name = ? AND (local_path != ? OR downloaded != 1)
+  `);
+  let updated = 0;
+  const seen = new Set<string>();
+  for (const d of items) {
+    if (!d.gameKey || !d.machineName || !d.filePath) continue;
+    const key = `${d.gameKey}::${d.machineName}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const res = stmt.run(d.filePath, d.gameKey, d.machineName, d.filePath);
+    updated += Number(res.changes ?? 0);
+  }
+  return updated;
 }
 
 function syncBundlesInTx(
@@ -384,16 +685,18 @@ function syncBundlesInTx(
     existingHashes.set(row.gamekey, row.bundle_hash);
   }
 
-  const localPathByKey = new Map<string, string>();
-  if (filteredItems) {
-    for (const d of filteredItems) {
-      if (d.gameKey && d.machineName) {
-        localPathByKey.set(`${d.gameKey}::${d.machineName}`, d.filePath);
-      }
-    }
-  }
+  const localPathByKey = filteredItems
+    ? new Map<string, string>(
+      filteredItems
+        .filter((d) => d.gameKey && d.machineName)
+        .map((d) => [`${d.gameKey}::${d.machineName}`, d.filePath]),
+    )
+    : undefined;
 
   const deleteBundleItems = db.prepare("DELETE FROM items WHERE gamekey = ?");
+  const deleteBundleKeys = db.prepare(
+    "DELETE FROM unredeemed_keys WHERE gamekey = ?",
+  );
   const deleteBundleRow = db.prepare("DELETE FROM bundles WHERE gamekey = ?");
 
   const liveKeys = new Set<string>();
@@ -405,18 +708,30 @@ function syncBundlesInTx(
     if (!b?.gamekey) continue;
     liveKeys.add(b.gamekey);
     const digest = computeBundleDigest(b);
-    if (existingHashes.get(b.gamekey) === digest && !filteredItems) {
+    if (existingHashes.get(b.gamekey) === digest) {
       bundlesSkipped++;
       continue;
     }
-    itemsSynced += upsertSingleBundleInTx(db, b, nowIso, localPathByKey);
+    itemsSynced += upsertSingleBundleInTx(
+      db,
+      b,
+      nowIso,
+      localPathByKey,
+      digest,
+    );
     bundlesSynced++;
+  }
+
+  // Targeted UPDATE for local_path instead of invalidating bundle_hash and rebuilding FTS5
+  if (filteredItems && filteredItems.length > 0) {
+    updateItemLocalPathsInTx(db, filteredItems);
   }
 
   if (pruneMissing) {
     for (const oldKey of existingHashes.keys()) {
       if (!liveKeys.has(oldKey)) {
         deleteBundleItems.run(oldKey);
+        deleteBundleKeys.run(oldKey);
         deleteBundleRow.run(oldKey);
       }
     }
@@ -449,13 +764,18 @@ function upsertChecksumEntry(
       ? 1
       : 0,
     entry.originalApiHash ?? null,
+    entry.lastVerifiedAt ?? null,
+    entry.calibreImportedAt ?? null,
+    entry.calibreImportedHash ?? null,
   );
 }
 
 const UPSERT_CHECKSUM_SQL = `
   INSERT OR REPLACE INTO checksums
-    (cache_key, sha1, md5, verified_size, verified_mtime, hash_errors, failed_api_hash, accepted_api_mismatch, embedded_comic_info, original_api_hash)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    (cache_key, sha1, md5, verified_size, verified_mtime, hash_errors, failed_api_hash,
+     accepted_api_mismatch, embedded_comic_info, original_api_hash,
+     last_verified_at, calibre_imported_at, calibre_imported_hash)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `;
 
 function syncChecksumsInTx(
@@ -573,23 +893,52 @@ export class LibraryStateStore {
   readonly dbPath: string;
   private db: DatabaseSync;
   private closed = false;
+  private readonly stmtGetMeta: ReturnType<DatabaseSync["prepare"]>;
+  private readonly stmtSetMeta: ReturnType<DatabaseSync["prepare"]>;
+  private readonly stmtUpsertChecksum: ReturnType<DatabaseSync["prepare"]>;
+  private readonly stmtDeleteChecksum: ReturnType<DatabaseSync["prepare"]>;
 
   constructor(downloadFolder: string, db: DatabaseSync) {
     this.downloadFolder = resolve(downloadFolder);
     this.dbPath = resolve(this.downloadFolder, SQLITE_CATALOG_FILENAME);
     this.db = db;
+    this.stmtGetMeta = db.prepare("SELECT value FROM meta WHERE key = ?");
+    this.stmtSetMeta = db.prepare(
+      "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+    );
+    this.stmtUpsertChecksum = db.prepare(UPSERT_CHECKSUM_SQL);
+    this.stmtDeleteChecksum = db.prepare(
+      "DELETE FROM checksums WHERE cache_key = ?",
+    );
   }
 
   getMeta(key: string): string | undefined {
-    const row = this.db.prepare("SELECT value FROM meta WHERE key = ?").get(
-      key,
-    ) as { value?: string } | undefined;
+    const row = this.stmtGetMeta.get(key) as { value?: string } | undefined;
     return row?.value;
   }
 
   setMeta(key: string, value: string): void {
-    this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
-      .run(key, value);
+    this.stmtSetMeta.run(key, value);
+  }
+
+  countBundles(): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS c FROM bundles").get() as
+      | { c?: number }
+      | undefined;
+    return Number(row?.c ?? 0);
+  }
+
+  updateItemLocalPaths(items: DownloadInfo[]): number {
+    if (items.length === 0) return 0;
+    this.db.exec("BEGIN");
+    try {
+      const updated = updateItemLocalPathsInTx(this.db, items);
+      this.db.exec("COMMIT");
+      return updated;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
   }
 
   loadBundles(): Bundle[] {
@@ -663,7 +1012,8 @@ export class LibraryStateStore {
     const rows = this.db.prepare(`
       SELECT cache_key, sha1, md5, verified_size, verified_mtime,
              hash_errors, failed_api_hash, accepted_api_mismatch,
-             embedded_comic_info, original_api_hash
+             embedded_comic_info, original_api_hash,
+             last_verified_at, calibre_imported_at, calibre_imported_hash
       FROM checksums
     `).all() as Array<{
       cache_key: string;
@@ -676,6 +1026,9 @@ export class LibraryStateStore {
       accepted_api_mismatch: number | null;
       embedded_comic_info: number | null;
       original_api_hash: string | null;
+      last_verified_at: number | null;
+      calibre_imported_at: number | null;
+      calibre_imported_hash: string | null;
     }>;
 
     const initial: Record<string, Checksums> = Object.create(null);
@@ -695,6 +1048,15 @@ export class LibraryStateStore {
       }
       if (r.original_api_hash !== null) {
         entry.originalApiHash = r.original_api_hash;
+      }
+      if (r.last_verified_at !== null) {
+        entry.lastVerifiedAt = r.last_verified_at;
+      }
+      if (r.calibre_imported_at !== null) {
+        entry.calibreImportedAt = r.calibre_imported_at;
+      }
+      if (r.calibre_imported_hash !== null) {
+        entry.calibreImportedHash = r.calibre_imported_hash;
       }
       initial[r.cache_key] = entry;
     }
@@ -724,21 +1086,19 @@ export class LibraryStateStore {
     const raw = unwrapChecksumsMap(checksums);
     const dirtySnapshot = [...changes.dirty];
     const deletedSnapshot = [...changes.deleted];
-    const upsert = this.db.prepare(UPSERT_CHECKSUM_SQL);
-    const del = this.db.prepare("DELETE FROM checksums WHERE cache_key = ?");
 
     this.db.exec("BEGIN");
     try {
       for (const k of dirtySnapshot) {
         const entry = raw[k];
         if (entry) {
-          upsertChecksumEntry(upsert, k, entry);
+          upsertChecksumEntry(this.stmtUpsertChecksum, k, entry);
         } else {
-          del.run(k);
+          this.stmtDeleteChecksum.run(k);
         }
       }
       for (const k of deletedSnapshot) {
-        del.run(k);
+        this.stmtDeleteChecksum.run(k);
       }
       this.db.exec("COMMIT");
       // Only clear keys that were flushed (preserve any keys dirtied concurrently)
@@ -839,6 +1199,156 @@ export class LibraryStateStore {
     return runSqliteSearch(this.db, query, limitOrOptions);
   }
 
+  searchAll(
+    query: string,
+    limitOrOptions: number | (Partial<Options> & { limit?: number }) = 100,
+  ): SqliteCombinedSearchResult {
+    return {
+      items: runSqliteSearch(this.db, query, limitOrOptions),
+      keys: runSqliteKeySearch(this.db, query, limitOrOptions),
+    };
+  }
+
+  recordRunHistory(record: RunHistoryRecord): void {
+    this.db.prepare(`
+      INSERT INTO run_history
+        (command, started_at, finished_at, duration_ms, exit_code, bundles, downloaded, downloaded_bytes, failed, summary_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      record.command,
+      record.startedAt,
+      record.finishedAt,
+      Math.max(0, Math.round(record.durationMs)),
+      record.exitCode,
+      record.bundles,
+      record.downloaded,
+      record.downloadedBytes,
+      record.failed,
+      record.summaryJson ?? "{}",
+    );
+  }
+
+  loadRunHistory(limit = 20): RunHistoryRecord[] {
+    const cap = Math.max(1, Math.min(500, limit));
+    const rows = this.db.prepare(`
+      SELECT id, command, started_at, finished_at, duration_ms, exit_code,
+             bundles, downloaded, downloaded_bytes, failed, summary_json
+      FROM run_history
+      ORDER BY id DESC
+      LIMIT ?
+    `).all(cap) as Array<{
+      id: number;
+      command: string;
+      started_at: string;
+      finished_at: string;
+      duration_ms: number;
+      exit_code: number;
+      bundles: number;
+      downloaded: number;
+      downloaded_bytes: number;
+      failed: number;
+      summary_json: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      command: r.command,
+      startedAt: r.started_at,
+      finishedAt: r.finished_at,
+      durationMs: r.duration_ms,
+      exitCode: r.exit_code,
+      bundles: r.bundles,
+      downloaded: r.downloaded,
+      downloadedBytes: r.downloaded_bytes,
+      failed: r.failed,
+      summaryJson: r.summary_json,
+    }));
+  }
+
+  upsertTrashEntries(entries: TrashEntryRecord[]): void {
+    if (entries.length === 0) return;
+    const stmt = this.db.prepare(`
+      INSERT OR REPLACE INTO trash_entries (trash_rel_path, original_rel_path, trashed_at)
+      VALUES (?, ?, ?)
+    `);
+    this.db.exec("BEGIN");
+    try {
+      for (const e of entries) {
+        stmt.run(e.trashRelPath, e.originalRelPath, e.trashedAt);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  loadTrashEntries(): TrashEntryRecord[] {
+    const rows = this.db.prepare(
+      "SELECT trash_rel_path, original_rel_path, trashed_at FROM trash_entries",
+    ).all() as Array<{
+      trash_rel_path: string;
+      original_rel_path: string;
+      trashed_at: string;
+    }>;
+    return rows.map((r) => ({
+      trashRelPath: r.trash_rel_path,
+      originalRelPath: r.original_rel_path,
+      trashedAt: r.trashed_at,
+    }));
+  }
+
+  deleteTrashEntries(trashRelPaths: string[]): void {
+    if (trashRelPaths.length === 0) return;
+    const stmt = this.db.prepare(
+      "DELETE FROM trash_entries WHERE trash_rel_path = ?",
+    );
+    this.db.exec("BEGIN");
+    try {
+      for (const rel of trashRelPaths) {
+        stmt.run(rel);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /**
+   * Writes a compact, self-contained, single-file offline SQLite snapshot via
+   * atomic `VACUUM INTO` (zero WAL/SHM sidecars; safe while the live DB is open).
+   */
+  async exportSnapshot(destPath: string): Promise<string> {
+    const resolvedDest = resolve(destPath);
+    await ensureDirCached(dirname(resolvedDest));
+    const tmpSnap = `${resolvedDest}.${
+      crypto.randomUUID().slice(0, 8)
+    }.snap.tmp`;
+    const escapedPath = tmpSnap.replaceAll("'", "''");
+    try {
+      await Deno.remove(tmpSnap).catch(() => {});
+      this.db.exec(`VACUUM INTO '${escapedPath}'`);
+      await renameWithWindowsRetry(tmpSnap, resolvedDest);
+      return resolvedDest;
+    } catch (err) {
+      await Deno.remove(tmpSnap).catch(() => {});
+      throw err;
+    }
+  }
+
+  /**
+   * Truncates the WAL log cleanly and runs SQLite query planner maintenance.
+   */
+  checkpointAndOptimize(): void {
+    if (this.closed) return;
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      this.db.exec("PRAGMA optimize;");
+    } catch {
+      // Ignore checkpoint errors if another reader holds a lock
+    }
+  }
+
   /**
    * One-time automatic migration of existing JSON caches (`bundles.json`, `bundles.legacy.json`,
    * `checksums.json`, `troves.json`, `troves.archive.json`, `failed.json`) into `library.db`.
@@ -851,7 +1361,10 @@ export class LibraryStateStore {
     troves: number;
     failed: number;
   }> {
-    if (this.getMeta("json_migrated_at")) {
+    if (
+      this.getMeta("json_migrated_at") ||
+      this.getMeta("json_migration_checked")
+    ) {
       return {
         migrated: false,
         bundles: 0,
@@ -941,6 +1454,7 @@ export class LibraryStateStore {
       failedList.length > 0;
 
     if (!hasAnyLegacyData) {
+      this.setMeta("json_migration_checked", new Date().toISOString());
       return {
         migrated: false,
         bundles: 0,
@@ -988,6 +1502,7 @@ export class LibraryStateStore {
 
   close(): void {
     if (this.closed) return;
+    this.checkpointAndOptimize();
     this.closed = true;
     try {
       this.db.close();
@@ -1131,6 +1646,14 @@ export interface SqliteSearchHit {
   localPath: string;
 }
 
+function buildFtsQuery(trimmed: string): string {
+  return trimmed
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((tok) => `"${tok.replaceAll('"', '""')}"*`)
+    .join(" ");
+}
+
 function runSqliteSearch(
   db: DatabaseSync,
   query: string,
@@ -1145,21 +1668,42 @@ function runSqliteSearch(
   const filters = compileItemFilters(opts);
 
   try {
-    const ftsQuery = trimmed
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((tok) => `"${tok.replaceAll('"', '""')}"*`)
-      .join(" ");
+    const ftsQuery = buildFtsQuery(trimmed);
+    const whereClauses: string[] = ["items_fts MATCH ?"];
+    const params: Array<string | number> = [ftsQuery];
+
+    // Push exact SQL predicates down to SQLite before LIMIT
+    const bundleKeySet = parseBundleKeys(opts.bundleKey);
+    if (bundleKeySet && bundleKeySet.size > 0) {
+      const keys = [...bundleKeySet];
+      whereClauses.push(
+        `LOWER(i.gamekey) IN (${keys.map(() => "?").join(", ")})`,
+      );
+      params.push(...keys);
+    }
+    const sinceDate = parseDateOption(opts.since, false);
+    if (sinceDate) {
+      whereClauses.push("(i.created = '' OR i.created >= ?)");
+      params.push(sinceDate.toISOString());
+    }
+    const beforeDate = parseDateOption(opts.before, true);
+    if (beforeDate) {
+      whereClauses.push("(i.created = '' OR i.created <= ?)");
+      params.push(beforeDate.toISOString());
+    }
+
+    const fetchCap = filters.hasSubsetFilter ? Math.max(limit * 5, 500) : limit;
+    params.push(fetchCap);
+
     const stmt = db.prepare(`
       SELECT i.gamekey, i.bundle_title, i.created, i.name, i.publisher, i.formats, i.platform, i.file_size, i.local_path
       FROM items_fts f
       JOIN items i ON i.rowid = f.rowid
-      WHERE items_fts MATCH ?
+      WHERE ${whereClauses.join(" AND ")}
       ORDER BY rank
       LIMIT ?
     `);
-    const fetchCap = filters.hasSubsetFilter ? Math.max(limit * 5, 500) : limit;
-    const rows = stmt.all(ftsQuery, fetchCap) as Array<{
+    const rows = stmt.all(...params) as Array<{
       gamekey: string;
       bundle_title: string;
       created: string;
@@ -1204,6 +1748,62 @@ function runSqliteSearch(
   }
 }
 
+function runSqliteKeySearch(
+  db: DatabaseSync,
+  query: string,
+  limitOrOptions: number | (Partial<Options> & { limit?: number }) = 100,
+): SqliteKeySearchHit[] {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  const opts = typeof limitOrOptions === "number"
+    ? { limit: limitOrOptions }
+    : limitOrOptions;
+  const limit = Math.max(1, opts.limit ?? 100);
+  const filters = compileItemFilters(opts);
+
+  try {
+    const ftsQuery = buildFtsQuery(trimmed);
+    const stmt = db.prepare(`
+      SELECT k.gamekey, k.bundle_title, k.created, k.key_name, k.platform
+      FROM unredeemed_keys_fts f
+      JOIN unredeemed_keys k ON k.rowid = f.rowid
+      WHERE unredeemed_keys_fts MATCH ?
+      ORDER BY rank
+      LIMIT ?
+    `);
+    const rows = stmt.all(
+      ftsQuery,
+      filters.hasSubsetFilter ? Math.max(limit * 5, 500) : limit,
+    ) as Array<{
+      gamekey: string;
+      bundle_title: string;
+      created: string;
+      key_name: string;
+      platform: string;
+    }>;
+    const out: SqliteKeySearchHit[] = [];
+    for (const r of rows) {
+      if (!filters.matchesBundleKey(r.gamekey)) continue;
+      if (!filters.matchesText(r.bundle_title, r.key_name)) continue;
+      if (r.created) {
+        const dt = new Date(r.created);
+        if (!isNaN(dt.getTime()) && !filters.matchesDate(dt)) continue;
+      }
+      out.push({
+        gamekey: r.gamekey,
+        bundleTitle: r.bundle_title,
+        created: r.created,
+        keyName: r.key_name,
+        platform: r.platform,
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Performs a fast FTS5 full-text search over `<downloadFolder>/library.db` with full
  * CLI filter parity (`--bundle-key`, `--publisher`, `--exclude`, `--since`, `--before`).
@@ -1226,6 +1826,84 @@ export function searchSqliteCatalog(
     return runSqliteSearch(db, query, limitOrOptions);
   } finally {
     db.close();
+  }
+}
+
+/**
+ * Fast read-only check for whether `<downloadFolder>/library.db` contains at least
+ * one cached bundle or trove row (avoids treating an empty 40 KiB SQLite schema as populated).
+ */
+export function hasSqliteCachedCatalog(
+  downloadFolder: string,
+  kind: "bundles" | "troves" = "bundles",
+): boolean {
+  const dbPath = resolve(downloadFolder, SQLITE_CATALOG_FILENAME);
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout = 2000;");
+    const sql = kind === "troves"
+      ? "SELECT 1 AS ok FROM troves LIMIT 1"
+      : "SELECT 1 AS ok FROM bundles LIMIT 1";
+    const row = db.prepare(sql).get() as { ok?: number } | undefined;
+    return row?.ok === 1;
+  } catch {
+    return false;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * Returns the number of pending failed downloads stored in `library.db`,
+ * or `undefined` if `library.db` does not exist or cannot be read.
+ */
+export function getSqliteFailedCount(
+  downloadFolder: string,
+): number | undefined {
+  const dbPath = resolve(downloadFolder, SQLITE_CATALOG_FILENAME);
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout = 2000;");
+    const row = db.prepare("SELECT COUNT(*) AS c FROM failed_downloads")
+      .get() as { c?: number } | undefined;
+    return Number(row?.c ?? 0);
+  } catch {
+    return undefined;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * Runs `PRAGMA wal_checkpoint(TRUNCATE)` on `<downloadFolder>/library.db` for `doctor --fix`.
+ */
+export function checkpointSqliteWal(downloadFolder: string): boolean {
+  const dbPath = resolve(downloadFolder, SQLITE_CATALOG_FILENAME);
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath);
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    db.exec("PRAGMA optimize;");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
   }
 }
 

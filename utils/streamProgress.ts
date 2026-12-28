@@ -96,6 +96,7 @@ export class BandwidthLimiter {
   private bytesPerSecond: number;
   private scheduleRules: BandwidthScheduleRule[] = [];
   private lastScheduleCheckMs = 0;
+  private cachedScheduleRate: number | undefined;
   private nextAvailableMs = 0;
 
   constructor(bytesPerSecond = 0) {
@@ -109,6 +110,8 @@ export class BandwidthLimiter {
       ? bytesPerSecond
       : 0;
     this.scheduleRules = [];
+    this.lastScheduleCheckMs = 0;
+    this.cachedScheduleRate = undefined;
     this.nextAvailableMs = 0;
   }
 
@@ -119,6 +122,7 @@ export class BandwidthLimiter {
         : 0;
     this.scheduleRules = rules;
     this.lastScheduleCheckMs = 0;
+    this.cachedScheduleRate = undefined;
     this.nextAvailableMs = 0;
   }
 
@@ -140,13 +144,17 @@ export class BandwidthLimiter {
     let activeRate = this.bytesPerSecond;
     if (this.scheduleRules.length > 0) {
       const perfNow = performance.now();
-      if (perfNow - this.lastScheduleCheckMs > 15_000) {
+      if (
+        this.cachedScheduleRate === undefined ||
+        perfNow - this.lastScheduleCheckMs > 15_000
+      ) {
         this.lastScheduleCheckMs = perfNow;
+        this.cachedScheduleRate = evaluateBandwidthSchedule(
+          this.scheduleRules,
+          this.bytesPerSecond,
+        );
       }
-      activeRate = evaluateBandwidthSchedule(
-        this.scheduleRules,
-        this.bytesPerSecond,
-      );
+      activeRate = this.cachedScheduleRate;
     }
 
     if (activeRate <= 0) return;
@@ -255,24 +263,39 @@ export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
     opts?: StreamProgressOptions,
   ) {
     let progressBar: SingleBarWrapper | undefined;
-    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    let watchdogTimer: ReturnType<typeof setInterval> | undefined;
+    let lastActivityMs = performance.now();
+    let pausedInLimiter = false;
 
     const clearStallTimer = () => {
-      if (stallTimer !== undefined) {
-        clearTimeout(stallTimer);
-        stallTimer = undefined;
+      if (watchdogTimer !== undefined) {
+        clearInterval(watchdogTimer);
+        watchdogTimer = undefined;
       }
     };
 
-    const armStallTimer = () => {
+    const startStallWatchdog = () => {
       clearStallTimer();
-      if (opts?.stallTimeoutMs && opts.stallTimeoutMs > 0 && opts.onStall) {
-        stallTimer = setTimeout(() => {
-          stallTimer = undefined;
-          opts.onStall?.();
-        }, opts.stallTimeoutMs);
+      const timeoutMs = opts?.stallTimeoutMs;
+      if (timeoutMs && timeoutMs > 0 && opts?.onStall) {
+        lastActivityMs = performance.now();
+        // Coarse watchdog interval eliminates per-chunk setTimeout/clearTimeout churn (~20k/s)
+        const checkEveryMs = Math.max(
+          50,
+          Math.min(2000, Math.floor(timeoutMs / 3) || timeoutMs),
+        );
+        watchdogTimer = setInterval(() => {
+          if (pausedInLimiter) {
+            lastActivityMs = performance.now();
+            return;
+          }
+          if (performance.now() - lastActivityMs >= timeoutMs) {
+            clearStallTimer();
+            opts.onStall?.();
+          }
+        }, checkEveryMs);
         try {
-          Deno.unrefTimer(stallTimer as unknown as number);
+          Deno.unrefTimer(watchdogTimer as unknown as number);
         } catch {
           // Ignore if unrefTimer unavailable
         }
@@ -298,7 +321,7 @@ export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
           type: "bytes",
         });
         signal?.addEventListener("abort", cleanupBar, { once: true });
-        armStallTimer();
+        startStallWatchdog();
       },
       async transform(
         chunk: Uint8Array,
@@ -309,19 +332,22 @@ export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
             cleanupBar();
             throw signal.reason ?? new DOMException("Aborted", "AbortError");
           }
-          // Pause stall watchdog while intentionally sleeping in the bandwidth limiter
-          clearStallTimer();
           if (limiter) {
-            await limiter.consume(chunk.byteLength, signal);
+            pausedInLimiter = true;
+            try {
+              await limiter.consume(chunk.byteLength, signal);
+            } finally {
+              pausedInLimiter = false;
+            }
           }
           if (signal?.aborted) {
             cleanupBar();
             throw signal.reason ?? new DOMException("Aborted", "AbortError");
           }
+          lastActivityMs = performance.now();
           progressBar?.increment(chunk.byteLength);
           opts?.onBytes?.(chunk.byteLength);
           controller.enqueue(chunk);
-          armStallTimer();
         } catch (err) {
           cleanupBar();
           throw err;

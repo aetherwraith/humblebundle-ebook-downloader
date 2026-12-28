@@ -245,7 +245,20 @@ function getRscHeaders(baseHeaders: Headers): Headers {
 
 let actionIdsLoadPromise: Promise<void> | undefined;
 let actionIdsLoadedFolder: string | undefined;
+let activeWebStateStore: LibraryStateStore | undefined;
 const inFlightActionIdLookups = new Map<string, Promise<string>>();
+
+/**
+ * Binds the active SQLite `LibraryStateStore` so Next.js Server Action IDs persist
+ * inside `library.db`'s `meta` table (`next_action_ids`) instead of a separate `actionIds.json`.
+ */
+export function setWebStateStore(store?: LibraryStateStore): void {
+  activeWebStateStore = store;
+  if (store && actionIdsLoadedFolder !== store.downloadFolder) {
+    actionIdsLoadPromise = undefined;
+    actionIdsLoadedFolder = undefined;
+  }
+}
 
 async function ensureActionIdsLoaded(options: Options): Promise<void> {
   if (!options.downloadFolder) return;
@@ -256,10 +269,19 @@ async function ensureActionIdsLoaded(options: Options): Promise<void> {
     actionIdsLoadedFolder = options.downloadFolder;
     actionIdsLoadPromise = (async () => {
       try {
-        const saved = await readJsonFile(
-          options.downloadFolder,
-          "actionIds.json",
-        );
+        let saved: unknown;
+        if (activeWebStateStore) {
+          const rawMeta = activeWebStateStore.getMeta("next_action_ids");
+          if (rawMeta) {
+            saved = JSON.parse(rawMeta);
+          }
+        }
+        if (!saved) {
+          saved = await readJsonFile(
+            options.downloadFolder,
+            "actionIds.json",
+          );
+        }
         if (
           actionCacheGeneration === loadGen &&
           saved &&
@@ -275,7 +297,7 @@ async function ensureActionIdsLoaded(options: Options): Promise<void> {
           }
         }
       } catch {
-        // Ignore unreadable or missing actionIds.json
+        // Ignore unreadable or missing action IDs cache
       }
     })();
   }
@@ -288,11 +310,18 @@ async function persistActionIds(options: Options): Promise<void> {
   ) {
     return;
   }
-  await writeJsonFile(
-    options.downloadFolder,
-    "actionIds.json",
-    Object.fromEntries(nextActionIdCache.entries()),
-  ).catch(() => {});
+  const obj = Object.fromEntries(nextActionIdCache.entries());
+  if (activeWebStateStore) {
+    try {
+      activeWebStateStore.setMeta("next_action_ids", JSON.stringify(obj));
+      return;
+    } catch {
+      // Fall back to actionIds.json if DB closed
+    }
+  }
+  await writeJsonFile(options.downloadFolder, "actionIds.json", obj).catch(
+    () => {},
+  );
 }
 
 /**
@@ -315,9 +344,37 @@ async function resolveNextActionId(
     ? "/home/library/[id]"
     : pagePath;
   const lookupKey = `${routeKey}::${actionName}`;
-  const inFlight = inFlightActionIdLookups.get(lookupKey);
-  if (inFlight) return inFlight;
+  const waitWithCallerAbort = (promise: Promise<string>): Promise<string> => {
+    if (!signal) return promise;
+    return new Promise<string>((resolvePromise, rejectPromise) => {
+      if (signal.aborted) {
+        rejectPromise(
+          signal.reason ?? new DOMException("Aborted", "AbortError"),
+        );
+        return;
+      }
+      const onAbort = () =>
+        rejectPromise(
+          signal.reason ?? new DOMException("Aborted", "AbortError"),
+        );
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (v) => {
+          signal.removeEventListener("abort", onAbort);
+          resolvePromise(v);
+        },
+        (e) => {
+          signal.removeEventListener("abort", onAbort);
+          rejectPromise(e);
+        },
+      );
+    });
+  };
 
+  const inFlight = inFlightActionIdLookups.get(lookupKey);
+  if (inFlight) return waitWithCallerAbort(inFlight);
+
+  // Isolate shared chunk discovery from any individual caller's AbortSignal
   const lookupPromise = (async () => {
     for (let genRetry = 0; genRetry < 2; genRetry++) {
       const startGen = actionCacheGeneration;
@@ -335,7 +392,6 @@ async function resolveNextActionId(
               if (!p) {
                 p = fetchWithRetry(`${BASE_URL}${chPath}`, {
                   headers: { "User-Agent": userAgent },
-                  signal,
                 }).then(async (r) => {
                   if (r.ok) return await r.text();
                   await r.body?.cancel().catch(() => {});
@@ -389,7 +445,6 @@ async function resolveNextActionId(
       // Fallback to fetching full HTML once if chunks weren't cached yet or came from a partial RSC Flight payload
       const pageResp = await fetchWithRetry(`${BASE_URL}${pagePath}`, {
         headers: getHtmlHeaders(getRequestHeaders(options)),
-        signal,
       });
       if (!pageResp.ok) {
         await pageResp.body?.cancel().catch(() => {});
@@ -419,7 +474,7 @@ async function resolveNextActionId(
   });
 
   inFlightActionIdLookups.set(lookupKey, lookupPromise);
-  return lookupPromise;
+  return waitWithCallerAbort(lookupPromise);
 }
 
 function normalizeApiPlatform(raw?: string): Platform {
@@ -458,7 +513,13 @@ function invalidateActionCachesOn409(
       knownChunkPathsByRoute.clear();
       inFlightActionIdLookups.clear();
       actionIdsLoadPromise = Promise.resolve();
-      if (options.downloadFolder && !options.dryRun) {
+      if (activeWebStateStore && !options.dryRun) {
+        try {
+          activeWebStateStore.setMeta("next_action_ids", "{}");
+        } catch {
+          // ignore
+        }
+      } else if (options.downloadFolder && !options.dryRun) {
         await writeJsonFile(options.downloadFolder, "actionIds.json", {}).catch(
           () => {},
         );
@@ -974,7 +1035,7 @@ export function convertLibraryItemToBundle(
     item.releaseDate ||
     (Number.isFinite(earliestCreatedMs)
       ? new Date(earliestCreatedMs).toISOString()
-      : new Date(0).toISOString());
+      : "");
   const updatedIso = (item as unknown as { updatedAt?: string }).updatedAt ||
     undefined;
   const nowIso = new Date().toISOString();
@@ -1029,7 +1090,8 @@ export async function fetchBundleDetails(
   const maxParseAttempts = 4;
 
   for (let attempt = 1; attempt <= maxParseAttempts; attempt++) {
-    const reqHeaders = attempt < maxParseAttempts
+    // Switch to full HTML on attempt 2 (instead of burning 3 RSC retries) when RSC payload omits details
+    const reqHeaders = attempt === 1 || attempt === 3
       ? getRscHeaders(headers)
       : getHtmlHeaders(headers);
     const response = await fetchWithRetry(
@@ -1117,13 +1179,34 @@ interface PendingSignedBatch {
 
 const pendingEntitlementBatches = new Map<string, PendingSignedBatch>();
 
+function parseSignedBatchResult(
+  res: SignedUrlActionResult | undefined,
+  formatError: (res?: SignedUrlActionResult) => string,
+): CachedSignedMap {
+  if (!res?.ok || !res.data?.signedUrls) {
+    throw new Error(formatError(res));
+  }
+  const now = Date.now();
+  const parsedExp = res.data.expiresAt
+    ? Date.parse(res.data.expiresAt)
+    : now + 3600_000;
+  const expiresAtMs = Number.isFinite(parsedExp)
+    ? Math.max(parsedExp, now + 6 * 60_000)
+    : now + 3600_000;
+  return {
+    signedUrls: res.data.signedUrls,
+    expiresAtMs,
+  };
+}
+
 function flushSignedBatch(
   batch: PendingSignedBatch,
   actionName: string,
   pagePath: string,
   formatError: (res?: SignedUrlActionResult) => string,
 ): void {
-  const ids = [...batch.items.keys()];
+  const entries = [...batch.items.entries()];
+  const ids = entries.map(([id]) => id);
   invokeNextServerAction<SignedUrlActionResult>(
     actionName,
     pagePath,
@@ -1131,26 +1214,30 @@ function flushSignedBatch(
     batch.options,
   )
     .then((res) => {
-      if (!res?.ok || !res.data?.signedUrls) {
-        throw new Error(formatError(res));
-      }
-      const now = Date.now();
-      const parsedExp = res.data.expiresAt
-        ? Date.parse(res.data.expiresAt)
-        : now + 3600_000;
-      const expiresAtMs = Number.isFinite(parsedExp)
-        ? Math.max(parsedExp, now + 6 * 60_000)
-        : now + 3600_000;
-      const sharedMap: CachedSignedMap = {
-        signedUrls: res.data.signedUrls,
-        expiresAtMs,
-      };
-      for (const callbacks of batch.items.values()) {
+      const sharedMap = parseSignedBatchResult(res, formatError);
+      for (const [, callbacks] of entries) {
         for (const cb of callbacks) cb.resolve(sharedMap);
       }
     })
-    .catch((err) => {
-      for (const callbacks of batch.items.values()) {
+    .catch(async (err) => {
+      // Single-item fallback if a multi-item signing batch failed (so 1 revoked entitlement doesn't fail 24 siblings)
+      if (ids.length > 1 && !(err instanceof AuthError)) {
+        await Promise.all(
+          entries.map(async ([singleId, callbacks]) => {
+            try {
+              const singleRes = await invokeNextServerAction<
+                SignedUrlActionResult
+              >(actionName, pagePath, [[singleId]], batch.options);
+              const singleMap = parseSignedBatchResult(singleRes, formatError);
+              for (const cb of callbacks) cb.resolve(singleMap);
+            } catch (singleErr) {
+              for (const cb of callbacks) cb.reject(singleErr);
+            }
+          }),
+        );
+        return;
+      }
+      for (const [, callbacks] of entries) {
         for (const cb of callbacks) cb.reject(err);
       }
     });
@@ -1561,25 +1648,33 @@ async function fetchAllLibraryItems(
 
   const allItems: RawLibraryItem[] = [...firstPage.results];
   const failedPages: number[] = [];
+  let authErr: AuthError | undefined;
   const pageQueue = newQueue(5);
   for (let p = 2; p <= totalPages; p++) {
     const pageNum = p;
     pageQueue.add(async () => {
+      if (authErr) return;
       try {
         const res = await fetchFilteredLibraryPage(pageNum, options);
         if (res.results) allItems.push(...res.results);
-      } catch {
+      } catch (err) {
+        if (err instanceof AuthError) {
+          authErr = err;
+          return;
+        }
         failedPages.push(pageNum);
       }
     })?.catch(() => {});
   }
   await pageQueue.done();
+  if (authErr) throw authErr;
   let stillFailed = 0;
   for (const pageNum of failedPages) {
     try {
       const retried = await fetchFilteredLibraryPage(pageNum, options);
       if (retried.results) allItems.push(...retried.results);
-    } catch {
+    } catch (err) {
+      if (err instanceof AuthError) throw err;
       stillFailed++;
     }
   }
@@ -1645,15 +1740,15 @@ export function mergeUnmigratedLegacyBundles(
 function enrichMigratedBundlesFromLegacy(
   liveBundles: Bundle[],
   legacyCandidates: Bundle[],
-): void {
-  if (liveBundles.length === 0 || legacyCandidates.length === 0) return;
+): boolean {
+  if (liveBundles.length === 0 || legacyCandidates.length === 0) return false;
 
   const needsEnrichment = liveBundles.some((b) =>
     !b.created ||
     b.created === "1970-01-01T00:00:00.000Z" ||
-    b.subproducts.some((sp) => !sp.icon || !sp.payee?.human_name)
+    b.subproducts.some((sp) => !sp.icon || !sp.url || !sp.payee?.human_name)
   );
-  if (!needsEnrichment) return;
+  if (!needsEnrichment) return false;
 
   const legacySubByMachine = new Map<string, SubProduct>();
   const legacyBundleByTitle = new Map<string, Bundle>();
@@ -1694,6 +1789,7 @@ function enrichMigratedBundlesFromLegacy(
     }
   }
 
+  let mutated = false;
   for (const bundle of liveBundles) {
     const titleKey = bundle.product?.human_name?.trim().toLowerCase();
     const matchedBundle = titleKey
@@ -1706,18 +1802,27 @@ function enrichMigratedBundlesFromLegacy(
         Date.parse(matchedBundle.created) < Date.parse(bundle.created))
     ) {
       bundle.created = matchedBundle.created;
+      mutated = true;
     }
 
     for (const sp of bundle.subproducts) {
       const legacySp = legacySubByMachine.get(sp.machine_name.toLowerCase());
       if (!legacySp) continue;
-      if (!sp.icon && legacySp.icon) sp.icon = legacySp.icon;
-      if (!sp.url && legacySp.url) sp.url = legacySp.url;
+      if (!sp.icon && legacySp.icon) {
+        sp.icon = legacySp.icon;
+        mutated = true;
+      }
+      if (!sp.url && legacySp.url) {
+        sp.url = legacySp.url;
+        mutated = true;
+      }
       if (!sp.payee?.human_name && legacySp.payee?.human_name) {
         sp.payee = legacySp.payee;
+        mutated = true;
       }
     }
   }
+  return mutated;
 }
 
 const OFFLINE_CACHEABLE_COMMANDS = new Set<string>(
@@ -1740,6 +1845,9 @@ export async function getAllBundles(
   signal?: AbortSignal,
   stateStore?: LibraryStateStore,
 ): Promise<Bundle[]> {
+  if (stateStore) {
+    setWebStateStore(stateStore);
+  }
   const existingDiskBundles: Bundle[] = preloadedDiskBundles !== undefined
     ? preloadedDiskBundles
     : stateStore
@@ -1847,7 +1955,8 @@ export async function getAllBundles(
       const res = await fetchAllLibraryItems(options);
       allItems = res.items;
       isCompleteLiveCatalog = res.complete && allItems.length > 0;
-    } catch {
+    } catch (err) {
+      if (err instanceof AuthError) throw err;
       allItems = [];
       isCompleteLiveCatalog = false;
     }
@@ -1955,11 +2064,16 @@ export async function getAllBundles(
       }
       if (options.update) {
         const liveUpdatedMs = liveMetaUpdatedAtById.get(lowerId);
-        const cachedAnchorMs = Math.max(
-          Date.parse(existing.updated_at || "") || 0,
-          Date.parse(existing.synced_at || "") || 0,
-          Date.parse(existing.created || "") || 0,
-        );
+        // Compare directly against `existing.updated_at` when stored so `synced_at` never masks server updates
+        const parsedUpdated = existing.updated_at
+          ? Date.parse(existing.updated_at)
+          : NaN;
+        const cachedAnchorMs = Number.isFinite(parsedUpdated)
+          ? parsedUpdated
+          : Math.max(
+            Date.parse(existing.synced_at || "") || 0,
+            Date.parse(existing.created || "") || 0,
+          );
         if (
           liveUpdatedMs !== undefined &&
           liveUpdatedMs > cachedAnchorMs + 60_000
@@ -2075,7 +2189,10 @@ export async function getAllBundles(
     }
   }
 
-  enrichMigratedBundlesFromLegacy(liveBundles, legacyPool);
+  const enrichedMutated = enrichMigratedBundlesFromLegacy(
+    liveBundles,
+    legacyPool,
+  );
 
   const allRetainedLegacy = allTargetsAreExplicitUuids
     ? []
@@ -2104,8 +2221,13 @@ export async function getAllBundles(
       filteredLegacy.length;
 
   const combinedBundles = [...liveBundles, ...filteredLegacy];
+  const needsPruneOrPersist = idsToFetch.length > 0 ||
+    enrichedMutated ||
+    (isCompleteLiveCatalog &&
+      !targetBundleKeys &&
+      liveBundles.length !== cachedBundles.length);
 
-  if (!options.dryRun && stateStore && idsToFetch.length > 0) {
+  if (!options.dryRun && stateStore && needsPruneOrPersist) {
     stateStore.syncBundles(combinedBundles, {
       pruneMissing: !targetBundleKeys && isCompleteLiveCatalog,
     });
@@ -2213,11 +2335,14 @@ export function convertVaultItemsToTroves(
  * @param options Runtime options
  * @returns Array of Trove items
  */
-export async function getAllTroves(options: Options): Promise<Trove[]> {
-  const cachedTroves = await readJsonFile<Trove[]>(
-    options.downloadFolder,
-    "troves.json",
-  );
+export async function getAllTroves(
+  options: Options,
+  stateStore?: LibraryStateStore,
+): Promise<Trove[]> {
+  if (stateStore) setWebStateStore(stateStore);
+  const cachedTroves = stateStore
+    ? stateStore.loadTroves(false)
+    : await readJsonFile<Trove[]>(options.downloadFolder, "troves.json");
   const hasCached = Array.isArray(cachedTroves) && cachedTroves.length > 0;
   if (!options.update && !options.forceUpdate) {
     const cmd = options.command?.toLowerCase() ?? COMMANDS.trove;
@@ -2232,6 +2357,7 @@ export async function getAllTroves(options: Options): Promise<Trove[]> {
     const libProps = await fetchUserLibraryProps(options);
     return convertVaultItemsToTroves(libProps.vaultItems ?? []);
   } catch (err) {
+    if (err instanceof AuthError) throw err;
     if (hasCached && !options.update && !options.forceUpdate) {
       return cachedTroves;
     }

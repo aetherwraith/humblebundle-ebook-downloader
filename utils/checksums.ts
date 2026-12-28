@@ -1,5 +1,5 @@
 import { yellow } from "@std/fmt/colors";
-import { dirname, relative, resolve } from "@std/path";
+import { dirname, extname, relative, resolve } from "@std/path";
 import { getExtractedDirPath, isExtractableArchive } from "./archives.ts";
 import {
   ensureDirCached,
@@ -159,17 +159,6 @@ export function getChecksumCacheKey(
     }
   }
   return fileName;
-}
-
-/**
- * Looks up a cached checksum entry by relative cache key first, falling back to bare fileName.
- */
-export function getChecksumEntry(
-  checksums: Record<string, Checksums>,
-  cacheKey: string,
-  _fileName?: string,
-): Checksums | undefined {
-  return checksums[cacheKey];
 }
 
 /**
@@ -448,22 +437,32 @@ export async function checkSignatureMatch(
     }
   }
 
-  // Otherwise, record the hash mismatch without redundant re-hashing of already-computed algorithms
+  // Otherwise, re-hash stale cache entry from disk before recording a hash mismatch
   let diskHash: Checksums = { ...(rehashedFromDisk ?? hash) };
   if (previousEntry && !fromDisk && !rehashedFromDisk) {
-    const needSha1 = true;
-    const needMd5 = !lazyCheck.computedMd5;
+    const reqOpts = getRequiredHashOptions(download);
     const fresh = workerPool
-      ? await workerPool.hashFile(download.filePath, stat.size, {
-        sha1: needSha1,
-        md5: needMd5,
-      })
-      : await checksum(download.filePath, progress, stat.size, {
-        sha1: needSha1,
-        md5: needMd5,
-      });
+      ? await workerPool.hashFile(download.filePath, stat.size, reqOpts)
+      : await checksum(download.filePath, progress, stat.size, reqOpts);
     totals.checksums++;
-    diskHash = { ...diskHash, ...fresh };
+    const lazyFresh = await verifyHashWithLazyMd5Fallback(
+      download,
+      download.filePath,
+      stat.size,
+      fresh,
+      progress,
+      totals,
+      workerPool,
+    );
+    diskHash = { ...lazyFresh.hash };
+    if (lazyFresh.verified) {
+      checksums[cacheKey] = {
+        ...diskHash,
+        verifiedSize: stat.size,
+        ...(fileMtime !== undefined ? { verifiedMtime: fileMtime } : {}),
+      };
+      return true;
+    }
   }
 
   const errorCount = (previousEntry?.hashErrors ?? 0) + 1;
@@ -577,6 +576,9 @@ export function addChecksumToHashIndex(
   };
   addKey(entry.sha1);
   addKey(entry.md5);
+  if (entry.acceptedApiMismatch === true && entry.failedApiHash) {
+    addKey(`mismatch:${entry.failedApiHash}`);
+  }
 }
 
 export function removeChecksumFromHashIndex(
@@ -595,6 +597,9 @@ export function removeChecksumFromHashIndex(
   };
   removeKey(entry.sha1);
   removeKey(entry.md5);
+  if (entry.acceptedApiMismatch === true && entry.failedApiHash) {
+    removeKey(`mismatch:${entry.failedApiHash}`);
+  }
 }
 
 /**
@@ -631,8 +636,12 @@ function findCandidateCacheKeys(
   download: DownloadInfo,
   checksums: Record<string, Checksums>,
   hashIndex?: Map<string, Set<string>>,
+  includeAcceptedMismatches = false,
 ): Set<string> {
   const candidateKeys = new Set<string>();
+  const expectedFp = includeAcceptedMismatches
+    ? getExpectedApiHashFingerprint(download)
+    : "";
   if (hashIndex) {
     const expSha1 = download.sha1?.trim().toLowerCase();
     const expMd5 = download.md5?.trim().toLowerCase();
@@ -642,11 +651,21 @@ function findCandidateCacheKeys(
     if (expMd5) {
       hashIndex.get(expMd5)?.forEach((k) => candidateKeys.add(k));
     }
+    if (includeAcceptedMismatches && expectedFp) {
+      hashIndex.get(`mismatch:${expectedFp}`)?.forEach((k) =>
+        candidateKeys.add(k)
+      );
+    }
   } else {
     for (
       const [key, cachedHash] of Object.entries(unwrapChecksumsMap(checksums))
     ) {
-      if (isHashVerified(download, cachedHash)) {
+      if (
+        isHashVerified(download, cachedHash) ||
+        (includeAcceptedMismatches &&
+          cachedHash.acceptedApiMismatch === true &&
+          cachedHash.failedApiHash === expectedFp)
+      ) {
         candidateKeys.add(key);
       }
     }
@@ -684,12 +703,31 @@ async function findVerifiedCandidateOnDisk(
   requireExactSize = false,
   skipCandidates?: ReadonlySet<string>,
 ): Promise<VerifiedCandidate | undefined> {
-  const candidateKeys = findCandidateCacheKeys(download, checksums, hashIndex);
+  const allowStaleApiRelocate = mode === "relocate";
+  const candidateKeys = findCandidateCacheKeys(
+    download,
+    checksums,
+    hashIndex,
+    allowStaleApiRelocate,
+  );
   const resolvedFolder = resolveDownloadFolderFast(downloadFolder);
+  const rawChecksums = unwrapChecksumsMap(checksums);
+  const expectedFp = allowStaleApiRelocate
+    ? getExpectedApiHashFingerprint(download)
+    : "";
+  const targetExt = extname(download.fileName).toLowerCase();
 
   for (const key of candidateKeys) {
-    const cachedHash = checksums[key];
-    if (!cachedHash || !isHashVerified(download, cachedHash)) continue;
+    const cachedHash = rawChecksums[key];
+    if (!cachedHash) continue;
+    const directVerified = isHashVerified(download, cachedHash);
+    const staleApiMatch = !directVerified &&
+      allowStaleApiRelocate &&
+      cachedHash.acceptedApiMismatch === true &&
+      cachedHash.failedApiHash === expectedFp &&
+      cachedHash.verifiedSize !== undefined &&
+      extname(key).toLowerCase() === targetExt;
+    if (!directVerified && !staleApiMatch) continue;
 
     const candidatePath = resolve(resolvedFolder, key);
     const candidateKey = normalizeFsKey(candidatePath);
@@ -708,7 +746,7 @@ async function findVerifiedCandidateOnDisk(
       const stat = await Deno.stat(candidatePath);
       if (!stat.isFile) continue;
       if (stat.size === 0 && download.file_size !== 0) continue;
-      if (requireExactSize) {
+      if (requireExactSize || staleApiMatch) {
         if (
           cachedHash.verifiedSize !== undefined &&
           cachedHash.verifiedSize !== stat.size
@@ -767,6 +805,31 @@ const SIDECAR_EXT_SET = new Set(SIDECAR_EXTENSIONS);
 export interface DirMediaIndex {
   mediaByStem: Map<string, Set<string>>;
   sidecarByStemExt: Map<string, string>;
+  stemLocks: Map<string, Promise<void>>;
+}
+
+function withStemLock<T>(
+  idx: DirMediaIndex,
+  stemKey: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = idx.stemLocks.get(stemKey) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((r) => {
+    release = r;
+  });
+  const chained = prev.then(() => next);
+  idx.stemLocks.set(stemKey, chained);
+  return prev.then(async () => {
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (idx.stemLocks.get(stemKey) === chained) {
+        idx.stemLocks.delete(stemKey);
+      }
+    }
+  });
 }
 
 function getDirMediaIndex(
@@ -780,33 +843,46 @@ function getDirMediaIndex(
   const load = (async (): Promise<DirMediaIndex> => {
     const mediaByStem = new Map<string, Set<string>>();
     const sidecarByStemExt = new Map<string, string>();
+    const stemLocks = new Map<string, Promise<void>>();
     try {
       for await (const entry of Deno.readDir(dir)) {
         if (!entry.isFile) continue;
         const fullPath = resolve(dir, entry.name);
-        const lower = fullPath.toLowerCase();
-        const dotIdx = lower.lastIndexOf(".");
-        const ext = dotIdx !== -1 ? lower.slice(dotIdx) : "";
+        const fsKey = normalizeFsKey(fullPath);
+        const dotIdx = fsKey.lastIndexOf(".");
+        const ext = dotIdx !== -1 ? fsKey.slice(dotIdx).toLowerCase() : "";
         if (SIDECAR_EXT_SET.has(ext)) {
-          sidecarByStemExt.set(lower, fullPath);
+          const stemKey = normalizeFsKey(stripFileExtension(fullPath));
+          sidecarByStemExt.set(`${stemKey}${ext}`, fullPath);
         } else {
-          const stem = stripFileExtension(lower);
-          let set = mediaByStem.get(stem);
+          const stemKey = normalizeFsKey(stripFileExtension(fullPath));
+          let set = mediaByStem.get(stemKey);
           if (!set) {
             set = new Set<string>();
-            mediaByStem.set(stem, set);
+            mediaByStem.set(stemKey, set);
           }
-          set.add(lower);
+          set.add(fsKey);
         }
       }
     } catch {
       // Directory unreadable
     }
-    return { mediaByStem, sidecarByStemExt };
+    return { mediaByStem, sidecarByStemExt, stemLocks };
   })();
 
   cache?.set(dirKey, load);
   return load;
+}
+
+async function copyFileAtomic(src: string, dst: string): Promise<void> {
+  const tmpDst = `${dst}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+  try {
+    await Deno.copyFile(src, tmpDst);
+    await renameWithWindowsRetry(tmpDst, dst);
+  } catch (err) {
+    await Deno.remove(tmpDst).catch(() => {});
+    throw err;
+  }
 }
 
 async function transferSidecars(
@@ -817,57 +893,81 @@ async function transferSidecars(
 ): Promise<void> {
   const candidateStem = stripFileExtension(candidatePath);
   const targetStem = stripFileExtension(targetPath);
-  const candidateStemLower = candidateStem.toLowerCase();
-  const candidateLower = candidatePath.toLowerCase();
-  const dir = dirname(candidatePath);
+  const candidateStemKey = normalizeFsKey(candidateStem);
+  const candidateFsKey = normalizeFsKey(candidatePath);
+  const targetStemKey = normalizeFsKey(targetStem);
+  const targetFsKey = normalizeFsKey(targetPath);
+  const srcDir = dirname(candidatePath);
+  const dstDir = dirname(targetPath);
 
-  const idx = await getDirMediaIndex(dir, dirIndexCache);
-  if (mode === "relocate") {
-    idx.mediaByStem.get(candidateStemLower)?.delete(candidateLower);
-  }
+  const idx = await getDirMediaIndex(srcDir, dirIndexCache);
+  // Serialize per-stem sidecar operations so concurrent relocations of `Book.pdf` + `Book.epub`
+  // never race on `hasOtherMedia` vs `moveFileCrossDevice`
+  await withStemLock(idx, candidateStemKey, async () => {
+    if (mode === "relocate") {
+      idx.mediaByStem.get(candidateStemKey)?.delete(candidateFsKey);
+    }
 
-  const existingPairs: Array<{ ext: string; oldSidecar: string; key: string }> =
-    [];
-  for (const ext of SIDECAR_EXTENSIONS) {
-    const lookupKey = `${candidateStemLower}${ext}`;
-    const actualOld = idx.sidecarByStemExt.get(lookupKey);
-    if (!actualOld) continue;
-    const newSidecar = `${targetStem}${ext}`;
-    if (normalizeFsKey(actualOld) === normalizeFsKey(newSidecar)) continue;
-    existingPairs.push({ ext, oldSidecar: actualOld, key: lookupKey });
-  }
-  if (existingPairs.length === 0) return;
-
-  const siblings = idx.mediaByStem.get(candidateStemLower);
-  const hasOtherMedia = Boolean(
-    siblings &&
-      (siblings.size > 1 ||
-        (siblings.size === 1 && !siblings.has(candidateLower))),
-  );
-  const copyInsteadOfMove = mode === "relocate" && hasOtherMedia;
-
-  await Promise.all(
-    existingPairs.map(async ({ ext, oldSidecar, key }) => {
+    const existingPairs: Array<
+      { ext: string; oldSidecar: string; key: string }
+    > = [];
+    for (const ext of SIDECAR_EXTENSIONS) {
+      const lookupKey = `${candidateStemKey}${ext}`;
+      const actualOld = idx.sidecarByStemExt.get(lookupKey);
+      if (!actualOld) continue;
       const newSidecar = `${targetStem}${ext}`;
-      if (mode === "relocate" && !copyInsteadOfMove) {
-        idx.sidecarByStemExt.delete(key);
-        await moveFileCrossDevice(oldSidecar, newSidecar).catch(() => {});
-      } else if (copyInsteadOfMove) {
-        await Deno.copyFile(oldSidecar, newSidecar).catch(() => {});
-      } else {
-        try {
-          await Deno.link(oldSidecar, newSidecar);
-        } catch (err) {
-          if (
-            !(err instanceof Deno.errors.NotFound) &&
-            !(err instanceof Deno.errors.AlreadyExists)
-          ) {
-            await Deno.copyFile(oldSidecar, newSidecar).catch(() => {});
+      if (normalizeFsKey(actualOld) === normalizeFsKey(newSidecar)) continue;
+      existingPairs.push({ ext, oldSidecar: actualOld, key: lookupKey });
+    }
+
+    const dstDirKey = normalizeFsKey(dstDir);
+    const dstIdxPromise = dirIndexCache?.get(dstDirKey);
+    const dstIdx = dstIdxPromise ? await dstIdxPromise : undefined;
+    if (dstIdx) {
+      let dstSet = dstIdx.mediaByStem.get(targetStemKey);
+      if (!dstSet) {
+        dstSet = new Set<string>();
+        dstIdx.mediaByStem.set(targetStemKey, dstSet);
+      }
+      dstSet.add(targetFsKey);
+    }
+
+    if (existingPairs.length === 0) return;
+
+    const siblings = idx.mediaByStem.get(candidateStemKey);
+    const hasOtherMedia = Boolean(
+      siblings &&
+        (siblings.size > 1 ||
+          (siblings.size === 1 && !siblings.has(candidateFsKey))),
+    );
+    const copyInsteadOfMove = mode === "relocate" && hasOtherMedia;
+
+    await Promise.all(
+      existingPairs.map(async ({ ext, oldSidecar, key }) => {
+        const newSidecar = `${targetStem}${ext}`;
+        if (mode === "relocate" && !copyInsteadOfMove) {
+          idx.sidecarByStemExt.delete(key);
+          await moveFileCrossDevice(oldSidecar, newSidecar).catch(() => {});
+        } else if (copyInsteadOfMove) {
+          await copyFileAtomic(oldSidecar, newSidecar).catch(() => {});
+        } else {
+          try {
+            await Deno.link(oldSidecar, newSidecar);
+          } catch (err) {
+            if (
+              !(err instanceof Deno.errors.NotFound) &&
+              !(err instanceof Deno.errors.AlreadyExists)
+            ) {
+              await copyFileAtomic(oldSidecar, newSidecar).catch(() => {});
+            }
           }
         }
-      }
-    }),
-  );
+        if (dstIdx) {
+          dstIdx.sidecarByStemExt.set(`${targetStemKey}${ext}`, newSidecar);
+        }
+      }),
+    );
+  });
 }
 
 async function applyExistingCandidate(
@@ -958,10 +1058,10 @@ async function applyExistingCandidate(
             try {
               await Deno.link(candidatePath, targetPath);
             } catch {
-              await Deno.copyFile(candidatePath, targetPath);
+              await copyFileAtomic(candidatePath, targetPath);
             }
           } else {
-            await Deno.copyFile(candidatePath, targetPath);
+            await copyFileAtomic(candidatePath, targetPath);
           }
         }
       }

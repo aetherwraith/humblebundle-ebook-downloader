@@ -18,7 +18,6 @@ import {
   checksum,
   DirMediaIndex,
   getChecksumCacheKey,
-  getChecksumEntry,
   getExpectedApiHashFingerprint,
   getRequiredHashOptions,
   hasExpectedHash,
@@ -31,7 +30,10 @@ import {
 import { validateFileStructure } from "./fileValidator.ts";
 import { AuthError, createRetryOptions, retryOptions } from "./constants.ts";
 import type { RunContext } from "./events.ts";
-import { getAvailableDiskSpaceBytes } from "./fsWalk.ts";
+import {
+  getAvailableDiskSpaceBytes,
+  MOUNT_SENTINEL_FILE_NAME,
+} from "./fsWalk.ts";
 import { applyPostDownloadSidecars, runShellHook } from "./hooks.ts";
 import {
   DownloadTransferCallbacks,
@@ -44,8 +46,8 @@ import {
   renameWithWindowsRetry,
   writeAll,
 } from "./fsStore.ts";
-import { parseSize } from "./generic.ts";
-import type { LibraryStateStore } from "./sqliteCatalog.ts";
+import { parseDurationMs, parseSize } from "./generic.ts";
+import { type LibraryStateStore, unwrapChecksumsMap } from "./sqliteCatalog.ts";
 import {
   globalBandwidthLimiter,
   globalRateLimitCoordinator,
@@ -57,15 +59,68 @@ import { DownloadInfo, Options, Queues, Totals } from "../types/general.ts";
 import { Checksums } from "../types/bundle.ts";
 import { getTroveURL, parseRetryAfterMs, refreshDownloadUrl } from "./web.ts";
 
-// Track in-flight temporary .part files so clean() protects them and shutdown cleans non-resumable temps
+// Track in-flight temporary .part files so shutdown cleans non-resumable temps
 const activePartFiles = new Set<string>();
 const ephemeralTempPartFiles = new Set<string>();
 
 /**
- * Returns the read-only set of currently active `.part` file paths.
+ * Thrown/signaled when the target storage volume (e.g. USB SSD / NAS mount) disappears
+ * or returns hardware I/O errors mid-run, aborting remaining work without poisoning `failed_downloads`.
  */
-export function getActivePartFiles(): ReadonlySet<string> {
-  return activePartFiles;
+export class StorageDisconnectError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StorageDisconnectError";
+  }
+}
+
+const STORAGE_DISCONNECT_RE =
+  /\b(ENODEV|ENXIO|EIO|ESTALE|EROFS)\b|Input\/output error|Read-only file system|No such device|Stale file handle|device is not ready/i;
+
+export function isStorageDisconnectError(err: unknown): boolean {
+  if (err instanceof StorageDisconnectError) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return STORAGE_DISCONNECT_RE.test(msg);
+}
+
+/**
+ * Ensures a lightweight `.humble-dl.mount-id` sentinel exists in `downloadFolder`
+ * and returns a probe function that verifies the volume is still mounted & readable.
+ */
+async function createMountGuard(
+  downloadFolder: string | undefined,
+  dryRun = false,
+): Promise<() => Promise<boolean>> {
+  if (!downloadFolder) return () => Promise.resolve(true);
+  const resolvedRoot = resolve(downloadFolder);
+  const sentinelPath = resolve(resolvedRoot, MOUNT_SENTINEL_FILE_NAME);
+  let sentinelCreated = false;
+  if (!dryRun) {
+    try {
+      await ensureDirCached(resolvedRoot);
+      try {
+        const st = await Deno.stat(sentinelPath);
+        sentinelCreated = st.isFile;
+      } catch {
+        await Deno.writeTextFile(sentinelPath, `${crypto.randomUUID()}\n`);
+        sentinelCreated = true;
+      }
+    } catch {
+      // Directory may not be writable yet; fall back to stat(resolvedRoot)
+    }
+  }
+  return async (): Promise<boolean> => {
+    try {
+      if (sentinelCreated) {
+        const st = await Deno.stat(sentinelPath);
+        return st.isFile;
+      }
+      const st = await Deno.stat(resolvedRoot);
+      return st.isDirectory;
+    } catch {
+      return false;
+    }
+  };
 }
 
 /**
@@ -73,7 +128,10 @@ export function getActivePartFiles(): ReadonlySet<string> {
  * vs transient (5xx, timeouts, stalls, TCP resets).
  */
 export function isPermanentDownloadError(err: unknown): boolean {
-  if (err instanceof AuthError) return true;
+  if (err instanceof AuthError || err instanceof StorageDisconnectError) {
+    return true;
+  }
+  if (isStorageDisconnectError(err)) return true;
   const msg = err instanceof Error ? err.message : String(err);
   return (
     /Strict checksum mismatch/i.test(msg) ||
@@ -258,8 +316,12 @@ async function writeAndHashSinglePass(
     activeBuf = flushBuf;
     flushBuf = toWrite;
     offset = 0;
-    pendingWrite = writeAll(saveFile, toWrite.subarray(0, len));
+    const slice = toWrite.subarray(0, len);
+    // Start async OS write first, then hash the exact same L2-hot 256 KiB slice synchronously
+    // (16-64x fewer OpenSSL FFI calls + true DMA/CPU overlap)
+    pendingWrite = writeAll(saveFile, slice);
     pendingWrite.catch(() => {});
+    hasher.update(slice);
   };
 
   try {
@@ -283,7 +345,6 @@ async function writeAndHashSinglePass(
         }
         activeBuf.set(value, offset);
         offset += value.byteLength;
-        hasher.update(value);
       }
     }
 
@@ -554,7 +615,6 @@ export async function doDownload(
 
     const handleRateLimitOrRefresh = async (
       resp: Response,
-      offset: number,
       allowRefresh = true,
       rateLimitAttempt = 0,
     ): Promise<Response> => {
@@ -565,16 +625,15 @@ export async function doDownload(
         rateCoord.notifyRateLimited(waitMs);
         await rateCoord.waitIfPaused(effectiveSignal);
         // Retry inline up to 3 times after coordinated pause instead of double-backing-off
-        // and consuming finite retry attempts
+        // and consuming finite retry attempts; always use live `existingPartSize` in case 416 reset it to 0
         if (rateLimitAttempt < 3) {
           const retried = await handle416(
-            await fetchWithRange(download.url, offset),
+            await fetchWithRange(download.url, existingPartSize),
             download.url,
           );
           if (alreadyCompletePart) return retried;
           return await handleRateLimitOrRefresh(
             retried,
-            offset,
             allowRefresh,
             rateLimitAttempt + 1,
           );
@@ -606,7 +665,7 @@ export async function doDownload(
             )
             : await refreshDownloadUrl(download, options, true, signal);
           const refreshed = await handle416(
-            await fetchWithRange(download.url, offset),
+            await fetchWithRange(download.url, existingPartSize),
             download.url,
           );
           if (alreadyCompletePart) {
@@ -614,7 +673,6 @@ export async function doDownload(
           }
           return await handleRateLimitOrRefresh(
             refreshed,
-            offset,
             false,
             rateLimitAttempt,
           );
@@ -634,7 +692,7 @@ export async function doDownload(
       download.url,
     );
     if (!alreadyCompletePart) {
-      req = await handleRateLimitOrRefresh(req, existingPartSize);
+      req = await handleRateLimitOrRefresh(req);
     }
 
     const contentEncodingRaw = !alreadyCompletePart
@@ -679,7 +737,6 @@ export async function doDownload(
         isPartial = false;
         req = await handleRateLimitOrRefresh(
           await fetchWithRange(download.url, 0),
-          0,
         );
       } else {
         rangeChunkLength = Number(rangeMatch[2]) - Number(rangeMatch[1]) + 1;
@@ -710,7 +767,10 @@ export async function doDownload(
     }
 
     // Persist ETag / Last-Modified validator alongside resumable `.part` for safe `If-Range` resume
-    if (!alreadyCompletePart && canResumePart && !isPartial) {
+    // (also backfill missing `.part.meta` on 206 resumes of legacy `.part` files)
+    if (
+      !alreadyCompletePart && canResumePart && (!isPartial || !resumeValidator)
+    ) {
       const etag = req.headers.get("etag")?.trim();
       const lastModified = req.headers.get("last-modified")?.trim();
       if (etag || lastModified) {
@@ -722,7 +782,7 @@ export async function doDownload(
             ...(expectedTotalSize > 0 ? { totalSize: expectedTotalSize } : {}),
           }),
         ).catch(() => {});
-      } else {
+      } else if (!isPartial) {
         await Deno.remove(partMetaPath).catch(() => {});
       }
     }
@@ -738,12 +798,34 @@ export async function doDownload(
         throw new Error("Response body is empty");
       }
 
-      saveFile = await Deno.open(
-        partPath,
-        isPartial
-          ? { write: true, create: true, append: true }
-          : { write: true, create: true, truncate: true },
-      );
+      // Seed the `.part` prefix hasher BEFORE creating StreamProgress / arming the stall watchdog
+      // so slow USB prefix reads never falsely trip the network stall timer or leak a progress bar.
+      let seededHasher: StreamHasher | undefined;
+      if (isPartial && partPath === resumePartPath && existingPartSize > 0) {
+        try {
+          seededHasher = await seedHasherFromPartPrefix(
+            partPath,
+            existingPartSize,
+            hashOptions,
+          );
+        } catch (seedErr) {
+          await req.body.cancel().catch(() => {});
+          throw seedErr;
+        }
+      }
+
+      try {
+        saveFile = await Deno.open(
+          partPath,
+          isPartial
+            ? { write: true, create: true, append: true }
+            : { write: true, create: true, truncate: true },
+        );
+      } catch (openErr) {
+        seededHasher?.dispose();
+        await req.body.cancel().catch(() => {});
+        throw openErr;
+      }
 
       const downloadStream = req.body.pipeThrough(
         new StreamProgress(
@@ -768,15 +850,6 @@ export async function doDownload(
           },
         ),
       );
-
-      const seededHasher = isPartial && partPath === resumePartPath &&
-          existingPartSize > 0
-        ? await seedHasherFromPartPrefix(
-          partPath,
-          existingPartSize,
-          hashOptions,
-        )
-        : undefined;
 
       try {
         hash = await writeAndHashSinglePass(
@@ -822,11 +895,7 @@ export async function doDownload(
       download.fileName,
       options?.downloadFolder,
     );
-    const existingEntry = getChecksumEntry(
-      checksums,
-      cacheKey,
-      download.fileName,
-    );
+    const existingEntry = unwrapChecksumsMap(checksums)[cacheKey];
     const previousErrors = existingEntry?.hashErrors ?? 0;
 
     hash.verifiedSize = stat.size;
@@ -915,6 +984,7 @@ export async function doDownload(
       true,
       options,
       signal,
+      { embedOverwrite: false },
     );
     if (sidecarRes.cbzModified) {
       await recordEmbeddedCbzChecksum(download, checksums, cacheKey, options)
@@ -1010,6 +1080,7 @@ interface EnqueueDownloadParams {
   onAttemptEnd?: () => void;
   onFailed?: () => void;
   onFinish?: () => void;
+  onStorageDisconnect?: (err: unknown) => Promise<boolean>;
   transferCallbacks?: DownloadTransferCallbacks;
   ctx?: RunContext;
 }
@@ -1029,6 +1100,7 @@ function enqueueDownloadWithRetry({
   onAttemptEnd,
   onFailed,
   onFinish,
+  onStorageDisconnect,
   transferCallbacks,
   ctx,
 }: EnqueueDownloadParams): void {
@@ -1082,6 +1154,15 @@ function enqueueDownloadWithRetry({
             if (err instanceof RetryError) {
               progressDebug(progress, "Retry error :", err.message);
               progressDebug(progress, "Error cause :", err.cause);
+            }
+            if (isStorageDisconnectError(err)) {
+              const disconnected = onStorageDisconnect
+                ? await onStorageDisconnect(err)
+                : false;
+              if (disconnected) {
+                abortedDuringRetry = true;
+                return;
+              }
             }
             if (isPermanentDownloadError(err)) {
               // Fail fast on permanent errors (404/AuthError/ENOSPC/strict checksum) instead of burning retries
@@ -1148,7 +1229,7 @@ async function isExtractedArchiveVerifiedOnDisk(
   ) {
     return false;
   }
-  const cached = getChecksumEntry(checksums, cacheKey, download.fileName);
+  const cached = unwrapChecksumsMap(checksums)[cacheKey];
   const hashOk = Boolean(
     cached &&
       (hasExpectedHash(download)
@@ -1220,6 +1301,55 @@ export function downloadItems(
   const inFlightByHash = new Map<string, Promise<void>>();
   const transferTracker = new LiveTransferTracker(() => progress.render());
 
+  const storageAbort = new AbortController();
+  const effectiveSignal = signal
+    ? AbortSignal.any([signal, storageAbort.signal])
+    : storageAbort.signal;
+  const mountGuardPromise = createMountGuard(
+    options?.downloadFolder,
+    Boolean(options?.dryRun),
+  );
+  let storageDisconnectHandled = false;
+  const checkStorageDisconnect = async (err: unknown): Promise<boolean> => {
+    if (storageDisconnectHandled) return true;
+    const isIoErr = isStorageDisconnectError(err);
+    const guard = await mountGuardPromise;
+    const alive = await guard();
+    if (!alive || isIoErr) {
+      if (!storageDisconnectHandled) {
+        storageDisconnectHandled = true;
+        const msg = !alive
+          ? `Target storage folder became unavailable (${options?.downloadFolder}); aborting run cleanly without recording false failures.`
+          : `Storage I/O error detected (${
+            err instanceof Error ? err.message : String(err)
+          }); aborting run cleanly.`;
+        progress.log(msg);
+        storageAbort.abort(new StorageDisconnectError(msg));
+        queues.fileCheck.clear();
+        queues.downloads.clear();
+      }
+      return true;
+    }
+    return false;
+  };
+
+  let lastProgressEmitMs = 0;
+  const emitTransferProgress = (force = false) => {
+    if (!ctx?.sink) return;
+    const now = performance.now();
+    if (!force && now - lastProgressEmitMs < 500) return;
+    lastProgressEmitMs = now;
+    const snap = transferTracker.getTotals();
+    ctx.sink.emit({
+      type: "transfer:progress",
+      bytesDone: snap.currentBytes,
+      bytesTotal: Math.max(snap.expectedBytes, snap.currentBytes),
+      active: snap.active,
+      bytesPerSec: Math.round(snap.bytesPerSec),
+      failed: totals.failedDownloads?.length ?? 0,
+    });
+  };
+
   if (!options?.dryRun && typeof progress.setSummaryProvider === "function") {
     progress.setSummaryProvider(() =>
       transferTracker.formatSummary(totals.failedDownloads?.length ?? 0)
@@ -1228,7 +1358,7 @@ export function downloadItems(
 
   for (const download of filteredBundles) {
     queues.fileCheck.add(async () => {
-      if (signal?.aborted) return;
+      if (effectiveSignal.aborted) return;
 
       let reservedKeys: string[] = [];
       let releaseReservation: (() => void) | undefined;
@@ -1250,7 +1380,7 @@ export function downloadItems(
           download.fileName,
           options?.downloadFolder,
         );
-        const prevEntryRef = checksums[cacheKey];
+        const prevEntryRef = unwrapChecksumsMap(checksums)[cacheKey];
         let match = await checkSignatureMatch(
           download,
           checksums,
@@ -1259,11 +1389,12 @@ export function downloadItems(
           options?.downloadFolder,
           effectivePool,
         );
-        if (checksums[cacheKey] && checksums[cacheKey] !== prevEntryRef) {
-          addChecksumToHashIndex(hashIndex, cacheKey, checksums[cacheKey]);
+        const updatedEntry = unwrapChecksumsMap(checksums)[cacheKey];
+        if (updatedEntry && updatedEntry !== prevEntryRef) {
+          addChecksumToHashIndex(hashIndex, cacheKey, updatedEntry);
           await maybeFlushChecksums();
         }
-        if (signal?.aborted) return;
+        if (effectiveSignal.aborted) return;
 
         if (!match) {
           match = await isExtractedArchiveVerifiedOnDisk(
@@ -1300,24 +1431,22 @@ export function downloadItems(
               .map((k) => inFlightByHash.get(k))
               .find(Boolean);
             if (existingWait) {
-              if (signal) {
-                let onAbort!: () => void;
-                await Promise.race([
-                  existingWait,
-                  new Promise<void>((res) => {
-                    onAbort = res;
-                    if (signal.aborted) {
-                      res();
-                    } else {
-                      signal.addEventListener("abort", onAbort, { once: true });
-                    }
-                  }),
-                ]);
-                signal.removeEventListener("abort", onAbort);
-              } else {
-                await existingWait;
-              }
-              if (signal?.aborted) return;
+              let onAbort!: () => void;
+              await Promise.race([
+                existingWait,
+                new Promise<void>((res) => {
+                  onAbort = res;
+                  if (effectiveSignal.aborted) {
+                    res();
+                  } else {
+                    effectiveSignal.addEventListener("abort", onAbort, {
+                      once: true,
+                    });
+                  }
+                }),
+              ]);
+              effectiveSignal.removeEventListener("abort", onAbort);
+              if (effectiveSignal.aborted) return;
               continue;
             }
             // Synchronously claim all hash keys for this item before yielding to tryHardlinkExistingFile
@@ -1367,7 +1496,7 @@ export function downloadItems(
               );
             }
             freeBytes = await initialFreeSpacePromise;
-            if (signal?.aborted) {
+            if (effectiveSignal.aborted) {
               releaseHashReservation();
               return;
             }
@@ -1424,21 +1553,26 @@ export function downloadItems(
             queues,
             totals,
             progressBar: downloadProgress,
-            signal,
+            signal: effectiveSignal,
             options,
             actionLabel: "download",
+            onStorageDisconnect: checkStorageDisconnect,
             onAttemptStart: () => {
               transferTracker.onAttemptStart(slotId);
+              emitTransferProgress(true);
             },
             onAttemptEnd: () => {
               transferTracker.onAttemptEnd();
+              emitTransferProgress(true);
             },
             onFailed: () => {
               transferTracker.onFailed(slotId);
+              emitTransferProgress(true);
             },
             transferCallbacks: {
               onBytesTransferred: (bytes) => {
                 transferTracker.onNetworkBytes(slotId, bytes);
+                emitTransferProgress(false);
               },
               onResumeOffset: (bytes) => {
                 transferTracker.onResumeOffset(slotId, bytes);
@@ -1450,13 +1584,18 @@ export function downloadItems(
               onCompleted: (finalBytes) => {
                 transferTracker.onCompleted(slotId, finalBytes);
                 totals.queuedBytes = transferTracker.getTotals().expectedBytes;
+                emitTransferProgress(true);
               },
             },
             onFinish: () => {
               releaseHashReservation();
             },
             onSuccess: async () => {
-              addChecksumToHashIndex(hashIndex, cacheKey, checksums[cacheKey]);
+              addChecksumToHashIndex(
+                hashIndex,
+                cacheKey,
+                unwrapChecksumsMap(checksums)[cacheKey],
+              );
               await maybeFlushChecksums();
             },
             ctx,
@@ -1464,11 +1603,17 @@ export function downloadItems(
         } else {
           releaseHashReservation();
           if (!options?.dryRun) {
+            const currentEntry = unwrapChecksumsMap(checksums)[cacheKey];
             const sidecarRes = await applyPostDownloadSidecars(
               download,
               false,
               options,
-              signal,
+              effectiveSignal,
+              {
+                alreadyEmbeddedComicInfo:
+                  currentEntry?.embeddedComicInfo === true,
+                embedOverwrite: false,
+              },
             );
             if (sidecarRes.cbzModified) {
               await recordEmbeddedCbzChecksum(
@@ -1488,7 +1633,7 @@ export function downloadItems(
                 progress,
                 options,
                 totals,
-                signal,
+                effectiveSignal,
               );
             }
           }
@@ -1497,7 +1642,8 @@ export function downloadItems(
         }
       } catch (err) {
         releaseHashReservation();
-        if (signal?.aborted) return;
+        if (effectiveSignal.aborted) return;
+        if (await checkStorageDisconnect(err)) return;
         const msg = err instanceof Error ? err.message : String(err);
         progress.log(`Failed to check ${download.fileName}: ${msg}`);
         recordFailedDownload(totals, download, msg);
@@ -1548,6 +1694,113 @@ export function verifyItems(
   const repairTracker = repair
     ? new LiveTransferTracker(() => progress.render())
     : undefined;
+  const storageAbort = new AbortController();
+  const effectiveSignal = signal
+    ? AbortSignal.any([signal, storageAbort.signal])
+    : storageAbort.signal;
+  const mountGuardPromise = createMountGuard(
+    options?.downloadFolder,
+    Boolean(options?.dryRun),
+  );
+  let storageDisconnectHandled = false;
+  const checkStorageDisconnect = async (err: unknown): Promise<boolean> => {
+    if (storageDisconnectHandled) return true;
+    const isIoErr = isStorageDisconnectError(err);
+    const guard = await mountGuardPromise;
+    const alive = await guard();
+    if (!alive || isIoErr) {
+      if (!storageDisconnectHandled) {
+        storageDisconnectHandled = true;
+        const msg = !alive
+          ? `Target storage folder became unavailable (${options?.downloadFolder}); aborting verification cleanly.`
+          : `Storage I/O error detected (${
+            err instanceof Error ? err.message : String(err)
+          }); aborting verification cleanly.`;
+        progress.log(msg);
+        storageAbort.abort(new StorageDisconnectError(msg));
+        queues.fileCheck.clear();
+        queues.downloads.clear();
+      }
+      return true;
+    }
+    return false;
+  };
+
+  let lastProgressEmitMs = 0;
+  const emitRepairProgress = (force = false) => {
+    if (!ctx?.sink || !repairTracker) return;
+    const now = performance.now();
+    if (!force && now - lastProgressEmitMs < 500) return;
+    lastProgressEmitMs = now;
+    const snap = repairTracker.getTotals();
+    ctx.sink.emit({
+      type: "transfer:progress",
+      bytesDone: snap.currentBytes,
+      bytesTotal: Math.max(snap.expectedBytes, snap.currentBytes),
+      active: snap.active,
+      bytesPerSec: Math.round(snap.bytesPerSec),
+      failed: totals.failedDownloads?.length ?? 0,
+    });
+  };
+
+  // Incremental scrubbing filters: `--older-than <dur>` and `--sample <pct>`
+  const olderThanMs = parseDurationMs(options?.olderThan);
+  const cutoffEpochMs = olderThanMs !== undefined
+    ? Date.now() - olderThanMs
+    : undefined;
+  const samplePct =
+    typeof options?.sample === "number" && Number.isFinite(options.sample) &&
+      options.sample > 0 && options.sample < 100
+      ? options.sample
+      : undefined;
+  const rawChecksums = unwrapChecksumsMap(checksums);
+
+  let itemsToVerify = filteredBundles;
+  if (cutoffEpochMs !== undefined) {
+    const due: DownloadInfo[] = [];
+    for (const d of itemsToVerify) {
+      const ck = getChecksumCacheKey(
+        d.filePath,
+        d.fileName,
+        options?.downloadFolder,
+      );
+      const lastVer = rawChecksums[ck]?.lastVerifiedAt;
+      if (lastVer !== undefined && lastVer >= cutoffEpochMs) {
+        totals.skippedFresh = (totals.skippedFresh ?? 0) + 1;
+        verifyProgress.increment();
+      } else {
+        due.push(d);
+      }
+    }
+    itemsToVerify = due;
+  }
+  if (samplePct !== undefined && itemsToVerify.length > 0) {
+    const targetCount = Math.max(
+      1,
+      Math.round((itemsToVerify.length * samplePct) / 100),
+    );
+    // Prioritize least-recently-verified items first, with randomized tie-breaking
+    const scored = itemsToVerify.map((d) => {
+      const ck = getChecksumCacheKey(
+        d.filePath,
+        d.fileName,
+        options?.downloadFolder,
+      );
+      return {
+        item: d,
+        lastVer: rawChecksums[ck]?.lastVerifiedAt ?? 0,
+        tie: Math.random(),
+      };
+    });
+    scored.sort((a, b) => (a.lastVer - b.lastVer) || (a.tie - b.tie));
+    const skippedCount = Math.max(0, scored.length - targetCount);
+    if (skippedCount > 0) {
+      totals.skippedFresh = (totals.skippedFresh ?? 0) + skippedCount;
+      for (let i = 0; i < skippedCount; i++) verifyProgress.increment();
+    }
+    itemsToVerify = scored.slice(0, targetCount).map((s) => s.item);
+  }
+
   if (
     repair && repairTracker && !options?.dryRun &&
     typeof progress.setSummaryProvider === "function"
@@ -1574,7 +1827,7 @@ export function verifyItems(
         );
       }
       freeBytes = await initialRepairFreeSpacePromise;
-      if (signal?.aborted) return;
+      if (effectiveSignal.aborted) return;
     }
     const overLimit = maxDownloads !== undefined &&
       queuedRepairCount >= maxDownloads;
@@ -1618,25 +1871,33 @@ export function verifyItems(
       queues,
       totals,
       progressBar: verifyProgress,
-      signal,
+      signal: effectiveSignal,
       options,
       actionLabel: "repair",
+      onStorageDisconnect: checkStorageDisconnect,
       ctx,
       onAttemptStart: () => {
         if (repairSlotId !== undefined) {
           repairTracker?.onAttemptStart(repairSlotId);
+          emitRepairProgress(true);
         }
       },
       onAttemptEnd: () => {
         repairTracker?.onAttemptEnd();
+        emitRepairProgress(true);
       },
       onFailed: () => {
-        if (repairSlotId !== undefined) repairTracker?.onFailed(repairSlotId);
+        if (repairSlotId !== undefined) {
+          repairTracker?.onFailed(repairSlotId);
+          emitRepairProgress(true);
+        }
       },
       transferCallbacks: repairSlotId !== undefined && repairTracker
         ? {
-          onBytesTransferred: (bytes) =>
-            repairTracker.onNetworkBytes(repairSlotId, bytes),
+          onBytesTransferred: (bytes) => {
+            repairTracker.onNetworkBytes(repairSlotId, bytes);
+            emitRepairProgress(false);
+          },
           onResumeOffset: (bytes) =>
             repairTracker.onResumeOffset(repairSlotId, bytes),
           onTotalSizeResolved: (totalBytes) => {
@@ -1646,6 +1907,7 @@ export function verifyItems(
           onCompleted: (finalBytes) => {
             repairTracker.onCompleted(repairSlotId, finalBytes);
             totals.queuedBytes = repairTracker.getTotals().expectedBytes;
+            emitRepairProgress(true);
           },
         }
         : undefined,
@@ -1653,9 +1915,9 @@ export function verifyItems(
     });
   };
 
-  for (const download of filteredBundles) {
+  for (const download of itemsToVerify) {
     queues.fileCheck.add(async () => {
-      if (signal?.aborted) return;
+      if (effectiveSignal.aborted) return;
 
       const failOrRepair = async (
         repairReason: string,
@@ -1679,7 +1941,8 @@ export function verifyItems(
           if (!stat.isFile) {
             throw new Error("Not a regular file");
           }
-        } catch {
+        } catch (statErr) {
+          if (await checkStorageDisconnect(statErr)) return;
           const cacheKey = getChecksumCacheKey(
             download.filePath,
             download.fileName,
@@ -1735,12 +1998,9 @@ export function verifyItems(
           download.fileName,
           options?.downloadFolder,
         );
-        const existing = getChecksumEntry(
-          checksums,
-          cacheKey,
-          download.fileName,
-        );
+        const existing = unwrapChecksumsMap(checksums)[cacheKey];
         const nextMtime = stat.mtime?.getTime();
+        const verifiedNow = Date.now();
 
         const expectedFp = getExpectedApiHashFingerprint(download);
         const isEmbeddedCbzBase = existing?.embeddedComicInfo === true &&
@@ -1748,8 +2008,12 @@ export function verifyItems(
             existing.originalApiHash === expectedFp) &&
           existing.verifiedSize === stat.size;
         const isEmbeddedCbzHashMatch = isEmbeddedCbzBase &&
-          Boolean(existing.sha1 && existing.sha1 === diskHash.sha1);
-        const isEmbeddedCbzPendingHash = isEmbeddedCbzBase && !existing.sha1;
+          Boolean(
+            (existing.sha1 && existing.sha1 === diskHash.sha1) ||
+              (existing.md5 && existing.md5 === diskHash.md5),
+          );
+        const isEmbeddedCbzPendingHash = isEmbeddedCbzBase &&
+          !existing.sha1 && !existing.md5;
 
         const hashMismatch = expectedHashPresent && !lazyVerify.verified &&
           !isEmbeddedCbzHashMatch && !isEmbeddedCbzPendingHash;
@@ -1762,14 +2026,17 @@ export function verifyItems(
           ((existing.sha1 && existing.sha1 === diskHash.sha1) ||
             (existing.md5 && existing.md5 === diskHash.md5));
 
+        let alreadyDeepValidated = false;
+
         if (isEmbeddedCbzPendingHash) {
           // Validate full ZIP CRC-32 integrity on first verify after zero-read embed,
-          // then cache the computed post-embed SHA-1 for future verifies.
+          // then cache the computed post-embed hash(es) for future verifies.
           const structure = await validateFileStructure(
             download.filePath,
             true,
             effectivePool,
           );
+          alreadyDeepValidated = true;
           if (!structure.valid) {
             const reason = structure.reason ?? "Corrupt embedded CBZ archive";
             progressDebug(
@@ -1781,16 +2048,25 @@ export function verifyItems(
           }
           checksums[cacheKey] = {
             ...existing,
-            sha1: diskHash.sha1,
+            ...(diskHash.sha1 ? { sha1: diskHash.sha1 } : {}),
+            ...(diskHash.md5 ? { md5: diskHash.md5 } : {}),
             verifiedSize: stat.size,
             ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
+            lastVerifiedAt: verifiedNow,
           };
           await maybeFlushChecksums();
           progressDebug(
             progress,
-            `Verified and cached post-embed SHA-1 for ComicInfo CBZ: ${download.fileName}`,
+            `Verified and cached post-embed checksum for ComicInfo CBZ: ${download.fileName}`,
           );
         } else if (isEmbeddedCbzHashMatch) {
+          checksums[cacheKey] = {
+            ...existing,
+            verifiedSize: stat.size,
+            ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
+            lastVerifiedAt: verifiedNow,
+          };
+          await maybeFlushChecksums();
           progressDebug(
             progress,
             `Verified locally-embedded ComicInfo CBZ: ${download.fileName}`,
@@ -1800,23 +2076,19 @@ export function verifyItems(
             progress,
             `Accepted known stale Humble API checksum for ${download.fileName} (disk file still matches previously verified download)`,
           );
-          if (
-            existing.verifiedSize !== stat.size ||
-            (nextMtime !== undefined && existing.verifiedMtime !== nextMtime)
-          ) {
-            checksums[cacheKey] = {
-              ...existing,
-              ...diskHash,
-              verifiedSize: stat.size,
-              ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
-            };
-            await maybeFlushChecksums();
-          }
+          checksums[cacheKey] = {
+            ...existing,
+            ...diskHash,
+            verifiedSize: stat.size,
+            ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
+            lastVerifiedAt: verifiedNow,
+          };
+          await maybeFlushChecksums();
         } else if (hashMismatch) {
           if (!repair) {
             totals.hashErrors = (totals.hashErrors ?? 0) + 1;
             checksums[cacheKey] = {
-              ...(checksums[cacheKey] ?? existing),
+              ...(unwrapChecksumsMap(checksums)[cacheKey] ?? existing),
               ...diskHash,
               verifiedSize: stat.size,
               ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
@@ -1840,11 +2112,6 @@ export function verifyItems(
           );
           return;
         } else {
-          const hadStaleErrors = Boolean(
-            existing?.hashErrors ||
-              existing?.failedApiHash ||
-              existing?.acceptedApiMismatch !== undefined,
-          );
           const keepExistingMd5 = Boolean(
             existing?.md5 &&
               (!diskHash.sha1 || !existing.sha1 ||
@@ -1858,26 +2125,27 @@ export function verifyItems(
             (keepExistingSha1 ? existing?.sha1 : undefined);
           const nextMd5 = diskHash.md5 ??
             (keepExistingMd5 ? existing?.md5 : undefined);
-          const unchanged = existing &&
-            !hadStaleErrors &&
-            existing.sha1 === nextSha1 &&
-            existing.md5 === nextMd5 &&
-            existing.verifiedSize === stat.size &&
-            (nextMtime === undefined || existing.verifiedMtime === nextMtime);
-
-          if (!unchanged) {
-            const cleanEntry: Checksums = {
-              sha1: nextSha1,
-              md5: nextMd5,
-              verifiedSize: stat.size,
-              ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
-            };
-            checksums[cacheKey] = cleanEntry;
-            await maybeFlushChecksums();
-          }
+          const cleanEntry: Checksums = {
+            sha1: nextSha1,
+            md5: nextMd5,
+            verifiedSize: stat.size,
+            ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
+            lastVerifiedAt: verifiedNow,
+            ...(existing?.calibreImportedAt !== undefined
+              ? { calibreImportedAt: existing.calibreImportedAt }
+              : {}),
+            ...(existing?.calibreImportedHash !== undefined
+              ? { calibreImportedHash: existing.calibreImportedHash }
+              : {}),
+          };
+          checksums[cacheKey] = cleanEntry;
+          await maybeFlushChecksums();
         }
 
-        if (options?.deep || !expectedHashPresent || isKnownStaleApiHash) {
+        if (
+          !alreadyDeepValidated &&
+          (options?.deep || !expectedHashPresent || isKnownStaleApiHash)
+        ) {
           const structure = await validateFileStructure(
             download.filePath,
             Boolean(options?.deep),
@@ -1885,9 +2153,12 @@ export function verifyItems(
           );
           if (!structure.valid) {
             const reason = structure.reason ?? "Corrupt file structure";
-            if (!repair && checksums[cacheKey]?.acceptedApiMismatch) {
+            if (
+              !repair &&
+              unwrapChecksumsMap(checksums)[cacheKey]?.acceptedApiMismatch
+            ) {
               checksums[cacheKey] = {
-                ...checksums[cacheKey],
+                ...unwrapChecksumsMap(checksums)[cacheKey],
                 acceptedApiMismatch: false,
               };
               await maybeFlushChecksums();
@@ -1904,7 +2175,8 @@ export function verifyItems(
         totals.doneDownloads++;
         verifyProgress.increment();
       } catch (err) {
-        if (signal?.aborted) return;
+        if (effectiveSignal.aborted) return;
+        if (await checkStorageDisconnect(err)) return;
         const msg = err instanceof Error ? err.message : String(err);
         progress.log(`Failed to verify ${download.fileName}: ${msg}`);
         recordFailedDownload(totals, download, msg);

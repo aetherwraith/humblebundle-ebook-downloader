@@ -14,6 +14,12 @@ const NAMED_XML_ENTITIES: Record<string, string> = {
   apos: "'",
 };
 
+const utf8Decoder = new TextDecoder("utf-8");
+const latin1Decoder = new TextDecoder("latin1");
+const utf16BeDecoder = new TextDecoder("utf-16be");
+const utf16LeDecoder = new TextDecoder("utf-16le");
+const numericCollator = new Intl.Collator(undefined, { numeric: true });
+
 export function decodeXmlEntities(str: string): string {
   const withoutCdata = str.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").trim();
   return withoutCdata
@@ -53,6 +59,21 @@ export interface PdfEmbeddedInfo {
   description?: string;
 }
 
+export interface CbzComicInfo {
+  title?: string;
+  series?: string;
+  number?: string;
+  volume?: string;
+  summary?: string;
+  publisher?: string;
+  writer?: string;
+  penciller?: string;
+  creators?: string[];
+  date?: string;
+  language?: string;
+  genre?: string;
+}
+
 export interface AudioEmbeddedTags {
   title?: string;
   artist?: string;
@@ -70,6 +91,10 @@ const epubInfoCache = new Map<
 const pdfInfoCache = new Map<
   string,
   Promise<PdfEmbeddedInfo | undefined>
+>();
+const cbzInfoCache = new Map<
+  string,
+  Promise<CbzComicInfo | undefined>
 >();
 const audioTagsCache = new Map<
   string,
@@ -97,13 +122,13 @@ function parseOpfXml(
   opfEntryPath: string,
   opfBytes: Uint8Array,
 ): EpubEmbeddedInfo {
-  const opfXml = new TextDecoder().decode(opfBytes);
+  const opfXml = utf8Decoder.decode(opfBytes);
 
   // Match both `dc:creator` and default-namespace `<creator>` tags, collecting all co-authors
   const creators: string[] = [];
   for (
     const m of opfXml.matchAll(
-      /<(?:dc:)?creator\b[^>]*>([\s\S]*?)<\/(?:dc:)?creator>/gi,
+      /<(?:dc:)?creator\b(?![^>]*\/>)[^>]*>([\s\S]*?)<\/(?:dc:)?creator>/gi,
     )
   ) {
     const val = decodeXmlEntities(m[1]);
@@ -127,7 +152,7 @@ function parseOpfXml(
   let isbn: string | undefined;
   for (
     const m of opfXml.matchAll(
-      /<(?:dc:)?identifier\b([^>]*)>([\s\S]*?)<\/(?:dc:)?identifier>/gi,
+      /<(?:dc:)?identifier\b(?![^>]*\/>)([^>]*)>([\s\S]*?)<\/(?:dc:)?identifier>/gi,
     )
   ) {
     const attrs = m[1] ?? "";
@@ -154,7 +179,8 @@ function parseOpfXml(
       /<meta\b[^>]*content=["']([^"']+)["'][^>]*name=["']cover["'][^>]*\/?>/i,
     );
   if (metaCoverMatch?.[1]) {
-    const coverId = metaCoverMatch[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const rawCoverContent = metaCoverMatch[1];
+    const coverId = rawCoverContent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const itemById = opfXml.match(
       new RegExp(
         `<item\\b[^>]*id=["']${coverId}["'][^>]*href=["']([^"']+)["']`,
@@ -168,6 +194,13 @@ function parseOpfXml(
         ),
       );
     coverHref = itemById?.[1];
+    // Some EPUBs put a direct image path in `<meta name="cover" content="images/cover.jpg"/>`
+    if (
+      !coverHref &&
+      COVER_EXTENSIONS.includes(extname(rawCoverContent).toLowerCase())
+    ) {
+      coverHref = rawCoverContent;
+    }
   }
   if (!coverHref) {
     const propMatch = opfXml.match(
@@ -242,11 +275,12 @@ export async function readEpubEmbeddedInfo(
   const promise = withZipArchive(epubPath, async (archive) => {
     const containerBytes = await archive.readEntry("META-INF/container.xml");
     if (!containerBytes) return undefined;
-    const containerXml = new TextDecoder().decode(containerBytes);
+    const containerXml = utf8Decoder.decode(containerBytes);
     const rootPathMatch = containerXml.match(/full-path=["']([^"']+)["']/i);
     const rawOpfPath = rootPathMatch?.[1];
     if (!rawOpfPath) return undefined;
-    const opfEntryPath = safeDecodeURIComponent(decodeXmlEntities(rawOpfPath));
+    const opfEntryPath = safeDecodeURIComponent(decodeXmlEntities(rawOpfPath))
+      .replace(/^\/+/, "");
     const opfBytes = await archive.readEntry(opfEntryPath);
     if (!opfBytes) return undefined;
     return parseOpfXml(opfEntryPath, opfBytes);
@@ -258,6 +292,78 @@ export async function readEpubEmbeddedInfo(
   });
 
   setBoundedCache(epubInfoCache, cacheKey, promise);
+  return await promise;
+}
+
+/**
+ * Extracts embedded `ComicInfo.xml` metadata from a `.cbz` archive, cached by `(path, size, mtime)`.
+ */
+export async function readCbzComicInfo(
+  cbzPath: string,
+): Promise<CbzComicInfo | undefined> {
+  if (!cbzPath.toLowerCase().endsWith(".cbz")) return undefined;
+  const cacheKey = await getStatFingerprint(cbzPath);
+  const cached = cbzInfoCache.get(cacheKey);
+  if (cached) return await cached;
+
+  const promise = withZipArchive(cbzPath, async (archive) => {
+    if (!archive.hasEntry("ComicInfo.xml", true)) return undefined;
+    const bytes = await archive.readEntry("ComicInfo.xml");
+    if (!bytes || bytes.byteLength === 0) return undefined;
+    const xml = utf8Decoder.decode(bytes);
+    const getTag = (tag: string): string | undefined => {
+      const m = xml.match(
+        new RegExp(`<${tag}\\b(?![^>]*\\/>)[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"),
+      );
+      const val = m?.[1] ? decodeXmlEntities(m[1]) : "";
+      return val || undefined;
+    };
+    const writer = getTag("Writer");
+    const penciller = getTag("Penciller");
+    const creators: string[] = [];
+    for (const raw of [writer, penciller]) {
+      if (!raw) continue;
+      for (const part of raw.split(/[,;]/)) {
+        const clean = part.trim();
+        if (clean && !creators.includes(clean)) creators.push(clean);
+      }
+    }
+    const year = getTag("Year");
+    const month = getTag("Month");
+    const day = getTag("Day");
+    let date: string | undefined;
+    if (year && /^\d{4}$/.test(year)) {
+      if (month && day) {
+        date = `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+      } else if (month) {
+        date = `${year}-${month.padStart(2, "0")}`;
+      } else {
+        date = year;
+      }
+    }
+    const info: CbzComicInfo = {
+      title: getTag("Title"),
+      series: getTag("Series"),
+      number: getTag("Number"),
+      volume: getTag("Volume"),
+      summary: getTag("Summary"),
+      publisher: getTag("Publisher"),
+      writer,
+      penciller,
+      creators: creators.length > 0 ? creators : undefined,
+      date,
+      language: getTag("LanguageISO"),
+      genre: getTag("Genre"),
+    };
+    return Object.values(info).some((v) => v !== undefined) ? info : undefined;
+  }).then((info) => {
+    if (!info && cbzInfoCache.get(cacheKey) === promise) {
+      cbzInfoCache.delete(cacheKey);
+    }
+    return info;
+  });
+
+  setBoundedCache(cbzInfoCache, cacheKey, promise);
   return await promise;
 }
 
@@ -285,7 +391,7 @@ export async function extractEmbeddedCoverFromArchive(
     if (lower.endsWith(".epub")) {
       const containerBytes = await archive.readEntry("META-INF/container.xml");
       if (!containerBytes) return undefined;
-      const containerXml = new TextDecoder().decode(containerBytes);
+      const containerXml = utf8Decoder.decode(containerBytes);
       const rootPathMatch = containerXml.match(/full-path=["']([^"']+)["']/i);
       if (!rootPathMatch?.[1]) return undefined;
       const opfEntryPath = safeDecodeURIComponent(
@@ -307,7 +413,7 @@ export async function extractEmbeddedCoverFromArchive(
           if (base.startsWith("._")) return false;
           return COVER_EXTENSIONS.includes(extname(base).toLowerCase());
         })
-        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+        .sort((a, b) => numericCollator.compare(a, b));
       if (entries.length > 0) {
         coverEntryPath = entries[0];
         coverExt = extname(entries[0]).toLowerCase();
@@ -328,14 +434,14 @@ function decodePdfBytes(bytes: Uint8Array): string {
     bytes[1] === 0xbb &&
     bytes[2] === 0xbf
   ) {
-    return new TextDecoder("utf-8").decode(bytes.subarray(3)).replace(
+    return utf8Decoder.decode(bytes.subarray(3)).replace(
       /\0/g,
       "",
     ).trim();
   }
   if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
     try {
-      return new TextDecoder("utf-16be")
+      return utf16BeDecoder
         .decode(bytes.subarray(2))
         .replace(/\0/g, "")
         .trim();
@@ -345,7 +451,7 @@ function decodePdfBytes(bytes: Uint8Array): string {
   }
   if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
     try {
-      return new TextDecoder("utf-16le")
+      return utf16LeDecoder
         .decode(bytes.subarray(2))
         .replace(/\0/g, "")
         .trim();
@@ -353,7 +459,7 @@ function decodePdfBytes(bytes: Uint8Array): string {
       // fall through
     }
   }
-  return new TextDecoder("latin1").decode(bytes).replace(/\0/g, "").trim();
+  return latin1Decoder.decode(bytes).replace(/\0/g, "").trim();
 }
 
 function unescapePdfString(raw: string): string {
@@ -496,28 +602,37 @@ export async function readPdfEmbeddedInfo(
       const f = await Deno.open(pdfPath, { read: true });
       try {
         const st = await f.stat();
-        const latin1 = new TextDecoder("latin1");
         const chunkSize = Math.min(st.size, 65536);
-        const chunks: string[] = [];
+        const rawChunks: Uint8Array[] = [];
         if (st.size > 65536) {
-          chunks.push(
-            latin1.decode(
-              await readFileRange(f, Math.max(0, st.size - 65536), 65536),
-            ),
+          rawChunks.push(
+            await readFileRange(f, Math.max(0, st.size - 65536), 65536),
           );
         }
-        chunks.push(latin1.decode(await readFileRange(f, 0, chunkSize)));
+        rawChunks.push(await readFileRange(f, 0, chunkSize));
 
         let author: string | undefined;
         let date: string | undefined;
         let description: string | undefined;
 
-        for (const text of chunks) {
+        for (const rawBuf of rawChunks) {
+          const text = latin1Decoder.decode(rawBuf);
+          // Decode any embedded XMP XML packet as UTF-8 so non-ASCII authors/descriptions never mojibake
+          const xmpStart = text.indexOf("<x:xmpmeta");
+          const xmpEnd = xmpStart !== -1
+            ? text.indexOf("</x:xmpmeta>", xmpStart)
+            : -1;
+          const xmpText = xmpStart !== -1 && xmpEnd !== -1
+            ? utf8Decoder.decode(
+              rawBuf.subarray(xmpStart, xmpEnd + "</x:xmpmeta>".length),
+            )
+            : text;
+
           if (!author) {
             author = extractPdfBalancedLiteral(text, /\/Author\b/);
           }
           if (!author) {
-            const xmpBlock = text.match(
+            const xmpBlock = xmpText.match(
               /<dc:creator\b[^>]*>([\s\S]*?)<\/dc:creator>/i,
             );
             if (xmpBlock?.[1]) {
@@ -543,7 +658,7 @@ export async function readPdfEmbeddedInfo(
             }
           }
           if (!description) {
-            const xmpDesc = text.match(
+            const xmpDesc = xmpText.match(
               /<dc:description\b[^>]*>[\s\S]*?<rdf:li\b[^>]*>([\s\S]*?)<\/rdf:li>/i,
             );
             if (xmpDesc?.[1]) description = decodeXmlEntities(xmpDesc[1]);
@@ -570,27 +685,27 @@ function decodeId3Text(frameData: Uint8Array): string {
   const payload = frameData.subarray(1);
   let text: string;
   if (encoding === 0) {
-    text = new TextDecoder("latin1").decode(payload);
+    text = latin1Decoder.decode(payload);
   } else if (encoding === 1) {
     if (
       payload.byteLength >= 2 &&
       payload[0] === 0xff &&
       payload[1] === 0xfe
     ) {
-      text = new TextDecoder("utf-16le").decode(payload.subarray(2));
+      text = utf16LeDecoder.decode(payload.subarray(2));
     } else if (
       payload.byteLength >= 2 &&
       payload[0] === 0xfe &&
       payload[1] === 0xff
     ) {
-      text = new TextDecoder("utf-16be").decode(payload.subarray(2));
+      text = utf16BeDecoder.decode(payload.subarray(2));
     } else {
-      text = new TextDecoder("utf-16le").decode(payload);
+      text = utf16LeDecoder.decode(payload);
     }
   } else if (encoding === 2) {
-    text = new TextDecoder("utf-16be").decode(payload);
+    text = utf16BeDecoder.decode(payload);
   } else {
-    text = new TextDecoder("utf-8").decode(payload);
+    text = utf8Decoder.decode(payload);
   }
   return text.replace(/\0+$/g, "").replace(/\0+/g, ", ").trim();
 }
@@ -649,9 +764,24 @@ export async function readAudioEmbeddedTags(
           const tagEnd = Math.min(st.size, 10 + tagSize);
 
           if (majorVer === 3 || majorVer === 4) {
+            // Single-read fast path when entire ID3v2 header fits in <= 64 KiB
+            const inlineBuf = tagEnd <= 65536
+              ? await readFileRange(f, 0, tagEnd)
+              : undefined;
+            const readSlice = async (
+              offset: number,
+              len: number,
+            ): Promise<Uint8Array> =>
+              inlineBuf
+                ? inlineBuf.subarray(
+                  offset,
+                  Math.min(inlineBuf.byteLength, offset + len),
+                )
+                : await readFileRange(f, offset, len);
+
             let pos = 10;
             if (hasExtendedHeader && pos + 4 <= tagEnd) {
-              const extHdr = await readFileRange(f, pos, 4);
+              const extHdr = await readSlice(pos, 4);
               const extView = new DataView(
                 extHdr.buffer,
                 extHdr.byteOffset,
@@ -671,9 +801,9 @@ export async function readAudioEmbeddedTags(
             let framesVisited = 0;
             while (pos + 10 <= tagEnd && framesVisited < 256) {
               framesVisited++;
-              const fh = await readFileRange(f, pos, 10);
+              const fh = await readSlice(pos, 10);
               if (fh.byteLength < 10 || fh[0] === 0) break;
-              const frameId = new TextDecoder("latin1").decode(
+              const frameId = latin1Decoder.decode(
                 fh.subarray(0, 4),
               );
               const fhView = new DataView(fh.buffer, fh.byteOffset, 10);
@@ -697,8 +827,7 @@ export async function readAudioEmbeddedTags(
                   payloadOffset += 4;
                   payloadLen -= 4;
                 }
-                const frameBytes = await readFileRange(
-                  f,
+                const frameBytes = await readSlice(
                   payloadOffset,
                   payloadLen,
                 );
@@ -762,7 +891,7 @@ export async function readAudioEmbeddedTags(
                   const len = vView.getUint32(cPos, true);
                   cPos += 4;
                   if (cPos + len > vcBytes.byteLength) break;
-                  const comment = new TextDecoder("utf-8").decode(
+                  const comment = utf8Decoder.decode(
                     vcBytes.subarray(cPos, cPos + len),
                   );
                   cPos += len;

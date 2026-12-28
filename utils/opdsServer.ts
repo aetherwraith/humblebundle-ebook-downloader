@@ -1,5 +1,6 @@
 import { dirname, extname, isAbsolute, relative, resolve } from "@std/path";
 import { COVER_EXTENSIONS } from "./checksums.ts";
+import { extractEmbeddedCoverFromArchive } from "./embeddedMetadata.ts";
 import { SyncEvent } from "./events.ts";
 import { writeFileAtomic, writeJsonFile } from "./fsStore.ts";
 import { statFilesBatched } from "./fsWalk.ts";
@@ -9,6 +10,7 @@ import {
   stripFileExtension,
 } from "./generic.ts";
 import { escapeXml } from "./sidecars.ts";
+import type { RunHistoryRecord } from "./sqliteCatalog.ts";
 import { DownloadInfo, Options } from "../types/general.ts";
 
 const OPDS_MIME_MAP: Record<string, string> = {
@@ -84,6 +86,44 @@ function checkServeAuth(req: Request, serveAuth?: string): boolean {
     return timingSafeEqualStr(auth.slice(7).trim(), serveAuth);
   }
   return false;
+}
+
+/**
+ * Validates same-origin browser requests for state-mutating `--ui` endpoints
+ * (`/api/jobs`, `/api/jobs/cancel`, `/api/cookies`) to block cross-site CSRF attacks
+ * from arbitrary web pages while allowing same-origin UI fetch calls and direct CLI/curl calls.
+ */
+function checkCsrfOrigin(
+  req: Request,
+  requestUrl: URL,
+  requireJsonContentType = false,
+): string | undefined {
+  const secFetchSite = req.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (
+    secFetchSite &&
+    secFetchSite !== "same-origin" &&
+    secFetchSite !== "none"
+  ) {
+    return `Cross-site request blocked (Sec-Fetch-Site: ${secFetchSite})`;
+  }
+  const origin = req.headers.get("origin")?.trim();
+  if (origin) {
+    try {
+      const originUrl = new URL(origin);
+      if (originUrl.host.toLowerCase() !== requestUrl.host.toLowerCase()) {
+        return `Cross-origin request blocked (Origin: ${origin})`;
+      }
+    } catch {
+      return "Invalid Origin header";
+    }
+  }
+  if (requireJsonContentType) {
+    const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+    if (!ct.includes("application/json")) {
+      return "Content-Type must be application/json";
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -518,12 +558,19 @@ export interface OpdsServerControlOptions {
   ) => Promise<{ ok: boolean; message: string }>;
   onCancelJob?: () => { ok: boolean; message: string };
   getActiveJob?: () => { running: boolean; action?: UiJobAction };
+  getRunHistory?: () => RunHistoryRecord[];
+  onRegisterRefresh?: (
+    refresh: (nextItems: DownloadInfo[]) => Promise<void>,
+  ) => void;
 }
+
+const MAX_EXTRACTED_COVER_CACHE = 128;
 
 /**
  * Builds the HTTP request handler for the hardened OPDS 1.2 + local library server
- * (strict allowlist `/files/`, constant-memory streaming Range, HEAD/405/416/ETag/304,
- * OPDS 1.2 navigation feeds, OpenSearch, optional `--serve-auth`, and optional `--ui` control plane).
+ * (strict allowlist `/files/`, on-the-fly `/covers/<idx>` CBZ/EPUB thumbnails, constant-memory
+ * streaming Range, HEAD/405/416/ETag/304, OPDS 1.2 navigation feeds, OpenSearch,
+ * optional `--serve-auth`, CSRF-guarded `--ui` control plane, and live catalog refresh).
  */
 export function createOpdsHttpHandler(
   items: DownloadInfo[],
@@ -533,20 +580,47 @@ export function createOpdsHttpHandler(
 ): (req: Request) => Promise<Response> {
   const rootDir = resolve(downloadFolder);
 
-  // Strict allowlist of served files: ONLY known catalog items and their local cover sidecars
-  // (prevents exposing `bundles.json`, `options.json`, `checksums.json`, `library.db`, `.trash/`, or symlinks)
+  let currentItems: DownloadInfo[] = [...items];
+  let currentCovers: ReadonlyMap<DownloadInfo, string> = localCovers;
   const allowedFiles = new Map<string, string>();
-  const registerAllowed = (absPath: string) => {
-    const resolved = resolve(absPath);
-    const rel = relative(rootDir, resolved);
-    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return;
-    allowedFiles.set(rel.replaceAll("\\", "/"), resolved);
+  const coverThumbCache = new Map<
+    string,
+    { bytes: Uint8Array; mime: string }
+  >();
+
+  const rebuildAllowlist = (
+    nextItems: DownloadInfo[],
+    nextCovers: ReadonlyMap<DownloadInfo, string>,
+  ) => {
+    currentItems = [...nextItems];
+    currentCovers = nextCovers;
+    allowedFiles.clear();
+    const registerAllowed = (absPath: string) => {
+      const resolved = resolve(absPath);
+      const rel = relative(rootDir, resolved);
+      if (!rel || rel.startsWith("..") || isAbsolute(rel)) return;
+      allowedFiles.set(rel.replaceAll("\\", "/"), resolved);
+    };
+    for (const d of currentItems) {
+      registerAllowed(d.filePath);
+      const cover = currentCovers.get(d);
+      if (cover) registerAllowed(cover);
+    }
   };
-  for (const d of items) {
-    registerAllowed(d.filePath);
-    const cover = localCovers.get(d);
-    if (cover) registerAllowed(cover);
-  }
+  rebuildAllowlist(items, localCovers);
+
+  serverOpts?.onRegisterRefresh?.(async (nextItems: DownloadInfo[]) => {
+    const statMap = await statFilesBatched(
+      nextItems.map((d) => resolve(d.filePath)),
+    );
+    const localOnly = nextItems.filter((d) => {
+      const st = statMap.get(resolve(d.filePath));
+      return Boolean(st?.isFile && st.size > 0);
+    });
+    const nextCovers = await discoverLocalCovers(localOnly);
+    coverThumbCache.clear();
+    rebuildAllowlist(localOnly, nextCovers);
+  });
 
   const filterItemsFromUrl = (url: URL): DownloadInfo[] => {
     const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
@@ -556,7 +630,7 @@ export function createOpdsHttpHandler(
     const format = (url.searchParams.get("format") ?? "").trim().toLowerCase();
     const sort = (url.searchParams.get("sort") ?? "").trim().toLowerCase();
 
-    let matched = items.filter((d) => {
+    let matched = currentItems.filter((d) => {
       if (
         q &&
         !`${d.name} ${d.bundle} ${d.publisher ?? ""} ${d.fileName}`
@@ -600,10 +674,12 @@ export function createOpdsHttpHandler(
     if (serverOpts?.enableUi && pathname.startsWith("/api/")) {
       if (pathname === "/api/status" && (method === "GET" || isHead)) {
         const payload = JSON.stringify({
-          items: items.length,
-          covers: localCovers.size,
-          bundles: new Set(items.map((i) => i.bundle)).size,
-          publishers: new Set(items.map((i) => i.publisher).filter(Boolean))
+          items: currentItems.length,
+          covers: currentCovers.size,
+          bundles: new Set(currentItems.map((i) => i.bundle)).size,
+          publishers: new Set(
+            currentItems.map((i) => i.publisher).filter(Boolean),
+          )
             .size,
           activeJob: serverOpts.getActiveJob?.() ?? { running: false },
           ui: true,
@@ -613,7 +689,24 @@ export function createOpdsHttpHandler(
         });
       }
 
+      if (pathname === "/api/history" && (method === "GET" || isHead)) {
+        const history = serverOpts.getRunHistory?.() ?? [];
+        return new Response(isHead ? null : JSON.stringify(history), {
+          headers: { "content-type": "application/json; charset=utf-8" },
+        });
+      }
+
       if (pathname === "/api/jobs" && method === "POST") {
+        const csrfErr = checkCsrfOrigin(req, url, true);
+        if (csrfErr) {
+          return new Response(
+            JSON.stringify({ ok: false, message: csrfErr }),
+            {
+              status: 403,
+              headers: { "content-type": "application/json; charset=utf-8" },
+            },
+          );
+        }
         if (!serverOpts.onStartJob) {
           return new Response(
             JSON.stringify({ ok: false, message: "Job runner not enabled" }),
@@ -662,6 +755,16 @@ export function createOpdsHttpHandler(
       }
 
       if (pathname === "/api/jobs/cancel" && method === "POST") {
+        const csrfErr = checkCsrfOrigin(req, url, false);
+        if (csrfErr) {
+          return new Response(
+            JSON.stringify({ ok: false, message: csrfErr }),
+            {
+              status: 403,
+              headers: { "content-type": "application/json; charset=utf-8" },
+            },
+          );
+        }
         const res = serverOpts.onCancelJob?.() ??
           { ok: false, message: "No active job" };
         return new Response(JSON.stringify(res), {
@@ -671,6 +774,16 @@ export function createOpdsHttpHandler(
       }
 
       if (pathname === "/api/cookies" && method === "POST") {
+        const csrfErr = checkCsrfOrigin(req, url, false);
+        if (csrfErr) {
+          return new Response(
+            JSON.stringify({ ok: false, error: csrfErr }),
+            {
+              status: 403,
+              headers: { "content-type": "application/json; charset=utf-8" },
+            },
+          );
+        }
         try {
           const rawBody = await req.text();
           let cookieText = rawBody;
@@ -724,12 +837,32 @@ export function createOpdsHttpHandler(
       if (pathname === "/api/events" && method === "GET") {
         let unsubscribe: (() => void) | undefined;
         let heartbeat: ReturnType<typeof setInterval> | undefined;
+        let cleanedUp = false;
+        const cleanup = () => {
+          if (cleanedUp) return;
+          cleanedUp = true;
+          if (heartbeat) {
+            clearInterval(heartbeat);
+            heartbeat = undefined;
+          }
+          unsubscribe?.();
+          unsubscribe = undefined;
+          req.signal.removeEventListener("abort", cleanup);
+        };
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
+            req.signal.addEventListener("abort", () => {
+              cleanup();
+              try {
+                controller.close();
+              } catch {
+                // Already closed
+              }
+            }, { once: true });
             controller.enqueue(
               utf8Encoder.encode(
                 `event: ready\ndata: ${
-                  JSON.stringify({ items: items.length })
+                  JSON.stringify({ items: currentItems.length })
                 }\n\n`,
               ),
             );
@@ -742,7 +875,7 @@ export function createOpdsHttpHandler(
                     ),
                   );
                 } catch {
-                  // Stream closed
+                  cleanup();
                 }
               });
             }
@@ -750,7 +883,7 @@ export function createOpdsHttpHandler(
               try {
                 controller.enqueue(utf8Encoder.encode(": ping\n\n"));
               } catch {
-                // Stream closed
+                cleanup();
               }
             }, 25_000);
             try {
@@ -760,8 +893,7 @@ export function createOpdsHttpHandler(
             }
           },
           cancel() {
-            if (heartbeat) clearInterval(heartbeat);
-            unsubscribe?.();
+            cleanup();
           },
         });
         return new Response(stream, {
@@ -808,7 +940,7 @@ export function createOpdsHttpHandler(
             id: "urn:humble:nav:all",
             title: "All Items",
             href: "/opds.xml",
-            summary: `${items.length} local items`,
+            summary: `${currentItems.length} local items`,
             kind: "acquisition",
           },
           {
@@ -860,7 +992,7 @@ export function createOpdsHttpHandler(
         ? "publisher"
         : "format";
       const counts = new Map<string, number>();
-      for (const d of items) {
+      for (const d of currentItems) {
         const label = facetKey === "bundle"
           ? (d.bundle || "Humble Bundle")
           : facetKey === "publisher"
@@ -914,7 +1046,7 @@ export function createOpdsHttpHandler(
         q ? `Humble Bundle Library — Search: ${q}` : "Humble Bundle Library",
         {
           fileBaseHref: "/files/",
-          localCoversByItem: localCovers,
+          localCoversByItem: currentCovers,
           selfHref: `${pathname}${url.search}`,
           startHref: "/opds/nav.xml",
           openSearchHref: "/opensearch.xml",
@@ -928,6 +1060,53 @@ export function createOpdsHttpHandler(
             "application/atom+xml; profile=opds-catalog; charset=utf-8",
         },
       });
+    }
+
+    // On-the-fly cover extraction endpoint for `.cbz` / `.epub` items without sidecar covers
+    if (pathname.startsWith("/covers/")) {
+      const idxStr = pathname.slice("/covers/".length);
+      if (!/^\d+$/.test(idxStr)) {
+        return new Response("Not Found", { status: 404 });
+      }
+      const idx = Number(idxStr);
+      const item = currentItems[idx];
+      if (!item) {
+        return new Response("Not Found", { status: 404 });
+      }
+      const cacheKey = item.filePath;
+      const cached = coverThumbCache.get(cacheKey);
+      if (cached) {
+        return new Response(
+          isHead ? null : (cached.bytes as Uint8Array<ArrayBuffer>),
+          {
+            headers: {
+              "content-type": cached.mime,
+              "content-length": String(cached.bytes.byteLength),
+              "cache-control": "public, max-age=86400",
+            },
+          },
+        );
+      }
+      const extracted = await extractEmbeddedCoverFromArchive(item.filePath);
+      if (!extracted || extracted.bytes.byteLength === 0) {
+        return new Response("Not Found", { status: 404 });
+      }
+      const mime = getMimeTypeForFile(`cover${extracted.ext}`);
+      if (coverThumbCache.size >= MAX_EXTRACTED_COVER_CACHE) {
+        const oldest = coverThumbCache.keys().next().value;
+        if (oldest) coverThumbCache.delete(oldest);
+      }
+      coverThumbCache.set(cacheKey, { bytes: extracted.bytes, mime });
+      return new Response(
+        isHead ? null : (extracted.bytes as Uint8Array<ArrayBuffer>),
+        {
+          headers: {
+            "content-type": mime,
+            "content-length": String(extracted.bytes.byteLength),
+            "cache-control": "public, max-age=86400",
+          },
+        },
+      );
     }
 
     if (pathname.startsWith("/files/")) {
@@ -1029,6 +1208,10 @@ export function createOpdsHttpHandler(
       const totalPages = Math.max(1, Math.ceil(matched.length / pageSize));
       const slice = matched.slice((page - 1) * pageSize, page * pageSize);
 
+      const itemIdxByRef = new Map<DownloadInfo, number>();
+      for (let i = 0; i < currentItems.length; i++) {
+        itemIdxByRef.set(currentItems[i], i);
+      }
       const rowsHtml = slice
         .map((d) => {
           const relPath = relative(rootDir, resolve(d.filePath)).replaceAll(
@@ -1036,16 +1219,22 @@ export function createOpdsHttpHandler(
             "/",
           );
           const href = `/files/${encodePosixPath(relPath)}`;
-          const cover = localCovers.get(d);
-          const thumbHtml = cover
-            ? `<img src="${
-              escapeHtml(
-                `/files/${
-                  encodePosixPath(
-                    relative(rootDir, resolve(cover)).replaceAll("\\", "/"),
-                  )
-                }`,
+          const cover = currentCovers.get(d);
+          const lowerName = d.fileName.toLowerCase();
+          const idx = itemIdxByRef.get(d);
+          const coverSrc = cover
+            ? `/files/${
+              encodePosixPath(
+                relative(rootDir, resolve(cover)).replaceAll("\\", "/"),
               )
+            }`
+            : (idx !== undefined &&
+                (lowerName.endsWith(".cbz") || lowerName.endsWith(".epub")))
+            ? `/covers/${idx}`
+            : undefined;
+          const thumbHtml = coverSrc
+            ? `<img src="${
+              escapeHtml(coverSrc)
             }" alt="" loading="lazy" style="width:32px;height:44px;object-fit:cover;border-radius:3px;vertical-align:middle;margin-right:8px;" />`
             : "";
           return `<tr><td>${thumbHtml}<a href="${escapeHtml(href)}">${
@@ -1085,6 +1274,14 @@ export function createOpdsHttpHandler(
       <button type="button" id="cancel-job">Cancel</button>
     </div>
   </div>
+  <div id="live-progress" style="display:none;margin-top:.5rem;font-size:.9rem;color:#333">
+    <progress id="live-progress-bar" max="100" value="0" style="width:100%;height:10px"></progress>
+    <div id="live-progress-text"></div>
+  </div>
+  <details style="margin-top:.5rem" id="history-details">
+    <summary>Recent Runs</summary>
+    <div id="history-list" style="margin-top:.4rem;font-size:.88rem">Loading...</div>
+  </details>
   <details style="margin-top:.5rem">
     <summary>Refresh Humble Bundle Cookies (cookie.txt)</summary>
     <textarea id="cookie-box" rows="4" style="width:100%;margin:.4rem 0" placeholder="Paste Netscape cookies.txt or Cookie: header here..."></textarea>
@@ -1096,12 +1293,38 @@ export function createOpdsHttpHandler(
 (() => {
   const es = new EventSource('/api/events');
   const st = document.getElementById('sse-status');
+  const lp = document.getElementById('live-progress');
+  const lpb = document.getElementById('live-progress-bar');
+  const lpt = document.getElementById('live-progress-text');
+  const fmtMb = (b) => (b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : (b / 1024).toFixed(0) + ' KB');
+  const loadHistory = async () => {
+    try {
+      const r = await fetch('/api/history');
+      if (!r.ok) return;
+      const rows = await r.json();
+      const el = document.getElementById('history-list');
+      if (!rows.length) { el.textContent = 'No runs recorded yet.'; return; }
+      el.innerHTML = '<table><thead><tr><th>When</th><th>Command</th><th>Items</th><th>Failed</th><th>Exit</th></tr></thead><tbody>' +
+        rows.slice(0, 10).map((x) => '<tr><td>' + String(x.startedAt || '').replace('T',' ').slice(0,19) + '</td><td>' + x.command + '</td><td>' + x.downloaded + '</td><td>' + x.failed + '</td><td>' + x.exitCode + '</td></tr>').join('') +
+        '</tbody></table>';
+    } catch {}
+  };
+  document.getElementById('history-details')?.addEventListener('toggle', (e) => { if (e.target.open) loadHistory(); });
   es.addEventListener('ready', () => { st.textContent = 'Live event stream connected'; });
   es.addEventListener('log', (e) => { try { st.textContent = JSON.parse(e.data).message; } catch {} });
-  es.addEventListener('cycle:start', (e) => { try { const d = JSON.parse(e.data); st.textContent = 'Running ' + d.command + '...'; } catch {} });
+  es.addEventListener('cycle:start', (e) => { try { const d = JSON.parse(e.data); st.textContent = 'Running ' + d.command + '...'; lp.style.display = 'block'; } catch {} });
+  es.addEventListener('transfer:progress', (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      lp.style.display = 'block';
+      const pct = d.bytesTotal > 0 ? Math.min(100, Math.round((d.bytesDone / d.bytesTotal) * 100)) : 0;
+      lpb.value = pct;
+      lpt.textContent = (d.active ?? 0) + ' active | ' + fmtMb(d.bytesPerSec ?? 0) + '/s | ' + fmtMb(d.bytesDone ?? 0) + '/' + fmtMb(d.bytesTotal ?? 0) + ' | ' + (d.failed ?? 0) + ' failed';
+    } catch {}
+  });
   es.addEventListener('transfer:complete', (e) => { try { const d = JSON.parse(e.data); st.textContent = 'Completed ' + d.fileName; } catch {} });
   es.addEventListener('transfer:error', (e) => { try { const d = JSON.parse(e.data); st.textContent = 'Error ' + d.fileName + ': ' + d.error; } catch {} });
-  es.addEventListener('cycle:complete', (e) => { try { const d = JSON.parse(e.data); st.textContent = 'Finished ' + d.command + ' (exit ' + d.exitCode + ')'; } catch {} });
+  es.addEventListener('cycle:complete', (e) => { try { const d = JSON.parse(e.data); st.textContent = 'Finished ' + d.command + ' (exit ' + d.exitCode + ')'; loadHistory(); } catch {} });
   for (const btn of document.querySelectorAll('button[data-job]')) {
     btn.addEventListener('click', async () => {
       const action = btn.getAttribute('data-job');

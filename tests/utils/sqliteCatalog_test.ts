@@ -237,3 +237,154 @@ Deno.test("LibraryStateStore - auto-migrates legacy JSON caches (including legac
     }
   });
 });
+
+Deno.test("sqliteCatalog v4 - non-destructive v3->v4 upgrade, unredeemed_keys FTS5, run_history, updateItemLocalPaths, and VACUUM INTO snapshot", async () => {
+  await withTempDir(async (dir) => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const dbPath = join(dir, SQLITE_CATALOG_FILENAME);
+    // Simulate an existing v3 library.db with a bundle containing an unredeemed key and a checksum row
+    const seedBundle = {
+      gamekey: "legacy_v3_key",
+      created: "2020-01-01T00:00:00Z",
+      claimed: true,
+      choices_remaining: 0,
+      product: {
+        machine_name: "retro_bundle",
+        human_name: "Retro Bundle",
+        category: "bundle",
+        empty_tpkds: [{ human_name: "Hollow Knight Steam Key" }],
+        post_purchase_text: "",
+      },
+      subproducts: [
+        {
+          machine_name: "retro_book",
+          human_name: "Retro Manual",
+          url: "",
+          payee: { human_name: "Indie Pub", machine_name: "indie" },
+          icon: null,
+          downloads: [
+            {
+              platform: "ebook",
+              machine_name: "retro_book_ebook",
+              download_struct: [{ name: "PDF", file_size: 4096 }],
+            },
+          ],
+        },
+      ],
+    };
+    const v3 = new DatabaseSync(dbPath);
+    try {
+      v3.exec(`
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE bundles (
+          gamekey TEXT PRIMARY KEY, title TEXT NOT NULL, created TEXT, updated_at TEXT NOT NULL,
+          category TEXT, claimed INTEGER NOT NULL DEFAULT 1, choices_remaining INTEGER NOT NULL DEFAULT 0,
+          is_legacy INTEGER NOT NULL DEFAULT 0, bundle_hash TEXT NOT NULL DEFAULT '', raw_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE items (
+          id TEXT PRIMARY KEY, gamekey TEXT NOT NULL, bundle_title TEXT NOT NULL, created TEXT NOT NULL DEFAULT '',
+          machine_name TEXT NOT NULL, name TEXT NOT NULL, publisher TEXT NOT NULL DEFAULT '',
+          platform TEXT NOT NULL DEFAULT '', formats TEXT NOT NULL DEFAULT '',
+          file_size INTEGER NOT NULL DEFAULT 0, local_path TEXT NOT NULL DEFAULT '', downloaded INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE VIRTUAL TABLE items_fts USING fts5(gamekey UNINDEXED, bundle_title, name, publisher, formats, content='items', content_rowid='rowid');
+        CREATE TABLE checksums (
+          cache_key TEXT PRIMARY KEY, sha1 TEXT, md5 TEXT, verified_size INTEGER, verified_mtime INTEGER,
+          hash_errors INTEGER, failed_api_hash TEXT, accepted_api_mismatch INTEGER,
+          embedded_comic_info INTEGER, original_api_hash TEXT
+        );
+        CREATE TABLE troves (
+          machine_name TEXT PRIMARY KEY, human_name TEXT NOT NULL, publisher TEXT NOT NULL DEFAULT '',
+          date_added INTEGER NOT NULL DEFAULT 0, platforms TEXT NOT NULL DEFAULT '',
+          retired INTEGER NOT NULL DEFAULT 0, raw_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE failed_downloads (
+          match_key TEXT PRIMARY KEY, file_name TEXT NOT NULL, bundle TEXT NOT NULL, game_key TEXT,
+          machine_name TEXT, file_path TEXT, error TEXT NOT NULL, last_failed_at TEXT,
+          attempts INTEGER NOT NULL DEFAULT 1, permanent INTEGER NOT NULL DEFAULT 0, next_retry_after TEXT
+        );
+        PRAGMA user_version = 3;
+      `);
+      v3.prepare(
+        "INSERT INTO bundles (gamekey, title, created, updated_at, is_legacy, bundle_hash, raw_json) VALUES (?, ?, ?, ?, 1, 'h1', ?)",
+      ).run(
+        "legacy_v3_key",
+        "Retro Bundle",
+        "2020-01-01T00:00:00Z",
+        "2020-01-01T00:00:00Z",
+        JSON.stringify(seedBundle),
+      );
+      v3.prepare(
+        "INSERT INTO items (id, gamekey, bundle_title, created, machine_name, name) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(
+        "legacy_v3_key::retro_book::0",
+        "legacy_v3_key",
+        "Retro Bundle",
+        "2020-01-01T00:00:00Z",
+        "retro_book",
+        "Retro Manual",
+      );
+      v3.prepare(
+        "INSERT INTO checksums (cache_key, sha1, verified_size) VALUES (?, ?, ?)",
+      ).run("retro.pdf", "c".repeat(40), 4096);
+    } finally {
+      v3.close();
+    }
+
+    // Opening with v4 must migrate non-destructively, preserving legacy bundle, checksum, and backfilling keys
+    const store = await openLibraryStateStore(dir);
+    try {
+      assertEquals(store.countBundles(), 1);
+      assertEquals(store.loadLegacyBundles().length, 1);
+      const cs = store.loadChecksums();
+      assertEquals(cs["retro.pdf"]?.sha1, "c".repeat(40));
+
+      // Backfilled unredeemed_keys searchable via searchAll()
+      const searchRes = store.searchAll("Hollow Knight");
+      assertEquals(searchRes.keys.length, 1);
+      assertEquals(searchRes.keys[0].keyName, "Hollow Knight Steam Key");
+
+      // Targeted updateItemLocalPaths updates local_path without wiping bundle_hash
+      const updated = store.updateItemLocalPaths([
+        {
+          gameKey: "legacy_v3_key",
+          machineName: "retro_book",
+          filePath: join(dir, "retro.pdf"),
+        } as unknown as import("../../types/general.ts").DownloadInfo,
+      ]);
+      assertEquals(updated, 1);
+
+      // Run history & trash entries persistence
+      store.recordRunHistory({
+        command: "ebooks",
+        startedAt: "2026-06-01T10:00:00Z",
+        finishedAt: "2026-06-01T10:01:00Z",
+        durationMs: 60_000,
+        exitCode: 0,
+        bundles: 1,
+        downloaded: 2,
+        downloadedBytes: 8192,
+        failed: 0,
+      });
+      const hist = store.loadRunHistory(5);
+      assertEquals(hist.length, 1);
+      assertEquals(hist[0].command, "ebooks");
+      assertEquals(hist[0].downloadedBytes, 8192);
+
+      // Portable VACUUM INTO snapshot
+      const snapPath = join(dir, "backups", "portable.db");
+      const written = await store.exportSnapshot(snapPath);
+      assertEquals(await exists(written), true);
+      const snapDb = new DatabaseSync(written, { readOnly: true });
+      try {
+        const cnt = (snapDb.prepare("SELECT COUNT(*) AS c FROM bundles")
+          .get() as { c?: number })?.c;
+        assertEquals(cnt, 1);
+      } finally {
+        snapDb.close();
+      }
+    } finally {
+      store.close();
+    }
+  });
+});

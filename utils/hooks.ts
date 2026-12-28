@@ -13,11 +13,10 @@ const textDecoder = new TextDecoder();
 function shellQuote(val: string): string {
   const safeVal = val.replace(/[\r\n]+/g, " ");
   if (Deno.build.os === "windows") {
-    // Escape `%` (env expansion), `\"`, and trailing backslashes for `cmd /s /c`
+    // Escape `%` (env var expansion), `!` (delayed expansion), and `"` safely for `cmd /s /c`
     const escaped = safeVal
       .replaceAll("%", "%%")
-      .replace(/(\\*)"/g, '$1$1\\"')
-      .replace(/(\\+)$/, "$1$1");
+      .replaceAll('"', '""');
     return `"${escaped}"`;
   }
   return `'${safeVal.replaceAll("'", "'\\''")}'`;
@@ -86,6 +85,10 @@ export async function applyPostDownloadSidecars(
   overwrite: boolean,
   options?: Options,
   signal?: AbortSignal,
+  extra?: {
+    alreadyEmbeddedComicInfo?: boolean;
+    embedOverwrite?: boolean;
+  },
 ): Promise<{ cbzModified: boolean }> {
   const wantCovers = download.ruleOverrides?.covers ?? options?.covers;
   const wantOpf = download.ruleOverrides?.opf ?? options?.opf;
@@ -96,25 +99,38 @@ export async function applyPostDownloadSidecars(
   const wantSeriesJson = download.ruleOverrides?.seriesJson ??
     options?.seriesJson;
 
-  // Run cover art first so `.opf` / `.nfo` can discover downloaded/extracted covers on first run
+  // Run cover art first so `.opf` / `.nfo` reuse the discovered path (0 extra stat() probes)
+  let knownCoverPath: string | null | undefined = undefined;
   if (wantCovers) {
-    await downloadCoverArt(download, overwrite, signal).catch(() => {});
+    knownCoverPath = (await downloadCoverArt(download, overwrite, signal)
+      .catch(() => undefined)) ?? null;
   }
   let cbzModified = false;
   const metadataTasks: Promise<unknown>[] = [];
   if (wantOpf) {
-    metadataTasks.push(writeOpfSidecar(download, overwrite).catch(() => {}));
+    metadataTasks.push(
+      writeOpfSidecar(download, overwrite, knownCoverPath).catch(() => {}),
+    );
   }
   if (wantNfo) {
-    metadataTasks.push(writeNfoSidecar(download, overwrite).catch(() => {}));
+    metadataTasks.push(
+      writeNfoSidecar(download, overwrite, knownCoverPath).catch(() => {}),
+    );
   }
-  if (wantComicInfo || wantEmbedComicInfo) {
+  const skipEmbedBecauseCached = Boolean(
+    !wantComicInfo &&
+      wantEmbedComicInfo &&
+      !extra?.embedOverwrite &&
+      extra?.alreadyEmbeddedComicInfo,
+  );
+  if ((wantComicInfo || wantEmbedComicInfo) && !skipEmbedBecauseCached) {
     metadataTasks.push(
       writeComicInfoSidecar(
         download,
         overwrite,
         Boolean(wantEmbedComicInfo),
         Boolean(wantComicInfo),
+        Boolean(extra?.embedOverwrite),
       ).then((res) => {
         if (res?.cbzModified) cbzModified = true;
       }).catch(() => {}),

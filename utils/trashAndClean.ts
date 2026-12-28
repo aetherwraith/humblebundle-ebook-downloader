@@ -28,6 +28,7 @@ import {
 } from "./progressWrapper.ts";
 import { getPlaylistPathForFolder, isAudioFile } from "./sidecars.ts";
 import {
+  type LibraryStateStore,
   SQLITE_CATALOG_FILENAME,
   unwrapChecksumsMap,
 } from "./sqliteCatalog.ts";
@@ -36,11 +37,13 @@ import { DownloadInfo, Options, Totals } from "../types/general.ts";
 
 export interface TrashManifestEntry {
   originalPath: string;
+  originalRelativePath?: string;
   trashRelativePath: string;
   trashedAt: string;
 }
 
 const TRASH_MANIFEST_NAME = "manifest.json";
+const ROTATED_LOG_RE = /(?:^|[/\\])humblebundle\.log\.\d+$/i;
 
 export function buildAllowedCleanPaths(
   filteredBundles: DownloadInfo[],
@@ -52,6 +55,7 @@ export function buildAllowedCleanPaths(
   const addAllowed = (p: string) => allowedPaths.add(normalizeFsKey(p));
 
   addAllowed(resolve(options.downloadFolder, logFileName));
+  addAllowed(resolve(options.downloadFolder, "cookie.txt"));
   addAllowed(resolve(options.downloadFolder, "catalog.csv"));
   addAllowed(resolve(options.downloadFolder, "opds.xml"));
   addAllowed(resolve(options.downloadFolder, "SHA1SUMS"));
@@ -98,7 +102,14 @@ export function isPathAllowedForClean(
 ): boolean {
   const normPath = normalizeFsKey(filePath);
   if (allowedPaths.has(normPath)) return true;
-  if (normPath.toLowerCase().endsWith(".url")) return true;
+  const lower = normPath.toLowerCase();
+  if (
+    lower.endsWith(".url") ||
+    lower.endsWith(".desktop") ||
+    ROTATED_LOG_RE.test(lower)
+  ) {
+    return true;
+  }
   if (extractedDirs.size === 0) return false;
   let dir = dirname(normPath);
   while (true) {
@@ -122,6 +133,7 @@ export async function clean(
   totals: Totals,
   progress?: MultiBarWrapper,
   activePartFiles?: ReadonlySet<string>,
+  stateStore?: LibraryStateStore,
 ): Promise<void> {
   if (hasSubsetFilter(options)) {
     progressDebug(
@@ -177,6 +189,7 @@ export async function clean(
             totals.removedFiles += 1;
             trashedEntries.push({
               originalPath: resolve(filePath),
+              originalRelativePath: rel.replaceAll("\\", "/"),
               trashRelativePath: rel.replaceAll("\\", "/"),
               trashedAt: now.toISOString(),
             });
@@ -190,6 +203,7 @@ export async function clean(
               totals.removedFiles += 1;
               trashedEntries.push({
                 originalPath: resolve(filePath),
+                originalRelativePath: rel.replaceAll("\\", "/"),
                 trashRelativePath: rel.replaceAll("\\", "/"),
                 trashedAt: now.toISOString(),
               });
@@ -221,6 +235,19 @@ export async function clean(
   }
 
   if (trashedEntries.length > 0 && !options.dryRun) {
+    if (stateStore) {
+      try {
+        stateStore.upsertTrashEntries(
+          trashedEntries.map((e) => ({
+            trashRelPath: e.trashRelativePath,
+            originalRelPath: e.originalRelativePath ?? e.trashRelativePath,
+            trashedAt: e.trashedAt,
+          })),
+        );
+      } catch {
+        // Ignore DB error and still keep fallback manifest
+      }
+    }
     const existingManifest = await readJsonFile<TrashManifestEntry[]>(
       trashRoot,
       TRASH_MANIFEST_NAME,
@@ -273,6 +300,7 @@ export async function pruneTrash(
   maxAgeDays?: number,
   dryRun = false,
   progress?: MultiBarWrapper,
+  stateStore?: LibraryStateStore,
 ): Promise<number> {
   const rootDir = resolve(downloadFolder);
   const trashRoot = resolve(rootDir, ".trash");
@@ -349,6 +377,13 @@ export async function pruneTrash(
   }
 
   if (!dryRun) {
+    if (stateStore && removedRelSet.size > 0) {
+      try {
+        stateStore.deleteTrashEntries([...removedRelSet]);
+      } catch {
+        // ignore
+      }
+    }
     const existingManifest = await readJsonFile<TrashManifestEntry[]>(
       trashRoot,
       TRASH_MANIFEST_NAME,
@@ -395,20 +430,33 @@ export async function restoreTrash(
   downloadFolder: string,
   options: Pick<Options, "dryRun" | "filter">,
   progress?: MultiBarWrapper,
+  stateStore?: LibraryStateStore,
 ): Promise<{ restored: number; skipped: number }> {
   const rootDir = resolve(downloadFolder);
   const trashRoot = resolve(rootDir, ".trash");
   const manifestPath = resolve(trashRoot, TRASH_MANIFEST_NAME);
   const filterMatch = createFilterMatcher(options.filter);
 
+  const manifestByRel = new Map<string, TrashManifestEntry>();
+  if (stateStore) {
+    for (const e of stateStore.loadTrashEntries()) {
+      manifestByRel.set(e.trashRelPath, {
+        originalPath: resolve(rootDir, e.originalRelPath),
+        originalRelativePath: e.originalRelPath,
+        trashRelativePath: e.trashRelPath,
+        trashedAt: e.trashedAt,
+      });
+    }
+  }
   const manifest = await readJsonFile<TrashManifestEntry[]>(
     trashRoot,
     TRASH_MANIFEST_NAME,
   );
-  const manifestByRel = new Map<string, TrashManifestEntry>();
   if (Array.isArray(manifest)) {
     for (const e of manifest) {
-      if (e?.trashRelativePath) manifestByRel.set(e.trashRelativePath, e);
+      if (e?.trashRelativePath && !manifestByRel.has(e.trashRelativePath)) {
+        manifestByRel.set(e.trashRelativePath, e);
+      }
     }
   }
 
@@ -424,7 +472,11 @@ export async function restoreTrash(
     const rel = relative(trashRoot, trashFile).replaceAll("\\", "/");
     if (!filterMatch(rel)) continue;
     const entry = manifestByRel.get(rel);
-    const targetPath = entry?.originalPath
+    // Prefer relative path resolution (portable across USB mount-point changes),
+    // while strictly enforcing containment for explicit legacy `originalPath` entries.
+    const targetPath = entry?.originalRelativePath
+      ? resolve(rootDir, entry.originalRelativePath)
+      : entry?.originalPath
       ? resolve(entry.originalPath)
       : resolve(rootDir, rel);
     if (!isContainedInside(rootDir, targetPath)) {
@@ -486,6 +538,13 @@ export async function restoreTrash(
   }
 
   if (!options.dryRun && restoredRels.size > 0) {
+    if (stateStore) {
+      try {
+        stateStore.deleteTrashEntries([...restoredRels]);
+      } catch {
+        // ignore
+      }
+    }
     const remaining = [...manifestByRel.values()].filter(
       (e) => !restoredRels.has(e.trashRelativePath),
     );

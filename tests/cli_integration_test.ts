@@ -653,3 +653,147 @@ Deno.test("CLI integration - offline sidecars command, --require-existing-cache 
     await Deno.remove(emptyDir, { recursive: true }).catch(() => {});
   }
 });
+
+Deno.test("CLI integration - v5.1 stats --storage, export --db-snapshot, history, and Calibre coverage", async () => {
+  const dir = await Deno.makeTempDir();
+  const calibreDir = await Deno.makeTempDir();
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const cdb = new DatabaseSync(join(calibreDir, "metadata.db"));
+    try {
+      cdb.exec(`
+        CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+        CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, type TEXT NOT NULL, val TEXT NOT NULL);
+        CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, format TEXT NOT NULL, name TEXT NOT NULL);
+        INSERT INTO books (id, title) VALUES (1, 'Already Imported Book');
+      `);
+    } finally {
+      cdb.close();
+    }
+
+    const bundle: Bundle = {
+      gamekey: "33333333-3333-3333-3333-333333333333",
+      created: "2026-03-01T00:00:00Z",
+      product: {
+        machine_name: "v51_bundle",
+        human_name: "v5.1 Test Bundle",
+        category: "bundle",
+        empty_tpkds: [{ human_name: "Bonus Steam Game" }],
+        post_purchase_text: "",
+      },
+      subproducts: [
+        {
+          machine_name: "imported_book",
+          human_name: "Already Imported Book",
+          url: "",
+          payee: { human_name: "No Starch", machine_name: "nostarch" },
+          icon: "",
+          downloads: [
+            {
+              platform: "ebook",
+              machine_name: "imported_dl",
+              download_struct: [
+                {
+                  name: "EPUB",
+                  file_size: 2048,
+                  url: { web: "https://dl.humble.com/imported.epub" },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          machine_name: "missing_book",
+          human_name: "Missing From Calibre",
+          url: "",
+          payee: { human_name: "No Starch", machine_name: "nostarch" },
+          icon: "",
+          downloads: [
+            {
+              platform: "ebook",
+              machine_name: "missing_dl",
+              download_struct: [
+                {
+                  name: "EPUB",
+                  file_size: 4096,
+                  url: { web: "https://dl.humble.com/missing.epub" },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    } as unknown as Bundle;
+
+    await Deno.writeTextFile(
+      join(dir, "bundles.json"),
+      JSON.stringify([bundle]),
+    );
+
+    // 1. stats --storage --json
+    const storageRes = await runCli([
+      "stats",
+      "-d",
+      dir,
+      "--storage",
+      "--json",
+    ]);
+    assertEquals(storageRes.code, 0, storageRes.stderr);
+    const storageJson = JSON.parse(storageRes.stdout);
+    assertEquals(storageJson.matchedItems, 2);
+    assertEquals(storageJson.catalogBytes, 6144);
+
+    // 2. stats --calibre --json
+    const calRes = await runCli([
+      "stats",
+      "-d",
+      dir,
+      "--calibre",
+      calibreDir,
+      "--json",
+    ]);
+    assertEquals(calRes.code, 0, calRes.stderr);
+    const calJson = JSON.parse(calRes.stdout);
+    assertEquals(calJson.calibre.inCalibreCount, 1);
+    assertEquals(calJson.calibre.missingFromCalibreCount, 1);
+
+    // 3. bundles --not-in-calibre --json
+    const notInCalRes = await runCli([
+      "bundles",
+      "-d",
+      dir,
+      "--not-in-calibre",
+      calibreDir,
+      "--json",
+    ]);
+    assertEquals(notInCalRes.code, 0, notInCalRes.stderr);
+    const notInCalJson = JSON.parse(notInCalRes.stdout);
+    assertEquals(notInCalJson.length, 1);
+    assertEquals(notInCalJson[0].missingFromCalibre, 1);
+
+    // 4. export --db-snapshot
+    const snapPath = join(dir, "snapshot.db");
+    const exportRes = await runCli([
+      "export",
+      "-d",
+      dir,
+      "--db-snapshot",
+      snapPath,
+    ]);
+    assertEquals(exportRes.code, 0, exportRes.stderr);
+    const snapStat = await Deno.stat(snapPath);
+    assert(snapStat.isFile && snapStat.size > 0);
+
+    // 5. checksums records run_history -> history --json returns it
+    const csRes = await runCli(["checksums", "-d", dir]);
+    assertEquals(csRes.code, 0, csRes.stderr);
+    const histRes = await runCli(["history", "-d", dir, "--json"]);
+    assertEquals(histRes.code, 0, histRes.stderr);
+    const histJson = JSON.parse(histRes.stdout);
+    assert(Array.isArray(histJson) && histJson.length >= 1);
+    assertEquals(histJson[0].command, "checksums");
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+    await Deno.remove(calibreDir, { recursive: true }).catch(() => {});
+  }
+});

@@ -31,6 +31,7 @@ export interface Totals {
   downloads: number;
   doneDownloads: number;
   skippedDownloads?: number;
+  skippedFresh?: number;
   queuedBytes?: number;
   downloadedBytes?: number;
   extractedArchives?: number;
@@ -166,6 +167,15 @@ export interface Options extends Record<string, unknown> {
   notifyKomga?: string;
   notifyKavita?: string;
   notifyAbs?: string;
+  calibre?: string;
+  notInCalibre?: string;
+  calibreAutoadd?: string;
+  storage?: boolean;
+  olderThan?: string;
+  sample?: number;
+  dbSnapshot?: string;
+  overwrite?: boolean;
+  deleteOriginal?: boolean;
 }
 
 /**
