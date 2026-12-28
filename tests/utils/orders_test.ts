@@ -1,9 +1,12 @@
 import { assertEquals } from "@std/assert";
 import {
+  extractMachineSequenceTag,
   filterAudio,
   filterBundles,
   filterEbooks,
   filterVideos,
+  normalizeCanonicalPublisher,
+  normalizeCanonicalTitle,
 } from "../../utils/orders.ts";
 import { Bundle, Platform } from "../../types/bundle.ts";
 import { Options, Totals } from "../../types/general.ts";
@@ -1723,4 +1726,301 @@ Deno.test("filterEbooks & filterVideos - --publisher filter, relative # filename
   );
   // Both Part 1 and Part 2 must be preserved despite both having `1080p` in their names
   assertEquals(videoParts.length, 2);
+});
+
+Deno.test("canonical normalization - preserves programming symbols, normalizes numbering, and resolves publisher aliases", () => {
+  assertEquals(normalizeCanonicalTitle("Head First C"), "head first c");
+  assertEquals(normalizeCanonicalTitle("Head First C#"), "head first csharp");
+  assertEquals(
+    normalizeCanonicalTitle("Effective C++"),
+    "effective cplusplus",
+  );
+  assertEquals(
+    normalizeCanonicalTitle("Spawn: Origins, Vol. 24"),
+    normalizeCanonicalTitle("SPAWN ORIGINS VOL 24"),
+  );
+  assertEquals(
+    normalizeCanonicalTitle("Witchblade #48"),
+    normalizeCanonicalTitle("Witchblade Issue 048"),
+  );
+  assertEquals(
+    normalizeCanonicalTitle(
+      "Doctor Who: The Tenth Doctor Volume 6: Sins of the Father",
+    ),
+    normalizeCanonicalTitle(
+      "Doctor Who: The Tenth Doctor Volume 6 - Sins of the Father",
+    ),
+  );
+
+  assertEquals(
+    normalizeCanonicalPublisher("Image Comics"),
+    normalizeCanonicalPublisher("Image"),
+  );
+  assertEquals(
+    normalizeCanonicalPublisher("Top Cow"),
+    normalizeCanonicalPublisher("Image Comics"),
+  );
+  assertEquals(
+    normalizeCanonicalPublisher("Titan Publishing Group"),
+    normalizeCanonicalPublisher("Titan Comics"),
+  );
+  assertEquals(
+    normalizeCanonicalPublisher("Black Library"),
+    normalizeCanonicalPublisher("Games Workshop"),
+  );
+  assertEquals(
+    normalizeCanonicalPublisher("Koike ENCORE by Dark Horse"),
+    normalizeCanonicalPublisher("Koike from Dark Horse"),
+  );
+  assertEquals(
+    extractMachineSequenceTag("judgeanderson_thepsifiles_vol4"),
+    "vol:4",
+  );
+  assertEquals(
+    extractMachineSequenceTag("judgeanderson_thepsifiles_vol5"),
+    "vol:5",
+  );
+});
+
+Deno.test("filterEbooks - smart canonical dedup merges re-issued/legacy editions while protecting distinct books", () => {
+  const makeBookBundle = (
+    gamekey: string,
+    bundleName: string,
+    created: string,
+    items: Array<{
+      machine: string;
+      title: string;
+      publisher: string;
+      structs: Array<{ name: string; web: string; sha1: string }>;
+    }>,
+  ): Bundle =>
+    ({
+      gamekey,
+      created,
+      product: {
+        human_name: bundleName,
+        machine_name: bundleName.toLowerCase(),
+      },
+      subproducts: items.map((it) => ({
+        machine_name: it.machine,
+        human_name: it.title,
+        payee: { human_name: it.publisher, machine_name: it.publisher },
+        url: "",
+        downloads: [
+          {
+            platform: Platform.Ebook,
+            machine_name: `${it.machine}_ebook`,
+            download_struct: it.structs.map((s) => ({
+              name: s.name,
+              sha1: s.sha1,
+              url: { web: s.web },
+            })),
+          },
+        ],
+      })),
+    }) as unknown as Bundle;
+
+  const bundles: Bundle[] = [
+    // 1. Newer migrated Tor Encore bundle vs 2012 unmigrated legacy bundle (different publisher/machine_name/hash)
+    makeBookBundle(
+      "Eu2756Hf8RT4",
+      "Humble eBook Bundle",
+      "2012-10-10T00:00:00Z",
+      [
+        {
+          machine: "oldmanswar",
+          title: "Old Man's War",
+          publisher: "John Scalzi",
+          structs: [
+            {
+              name: "EPUB",
+              web: "https://cdn.humble.com/old_mans_war_2012.epub",
+              sha1: "legacy_sha1",
+            },
+          ],
+        },
+      ],
+    ),
+    makeBookBundle(
+      "c7a551c0-0c83-4b7d-be1f-61b7d6c6c953",
+      "Humble Book Bundle: The John Scalzi Collection by Tor Encore",
+      "2024-01-01T00:00:00Z",
+      [
+        {
+          machine: "oldmanswar_johnscalzi",
+          title: "Old Man's War",
+          publisher: "Tor Encore",
+          structs: [
+            {
+              name: "EPUB",
+              web: "old_mans_war_2024.epub",
+              sha1: "migrated_sha1",
+            },
+          ],
+        },
+      ],
+    ),
+    // 2. Re-issued comic with better format (CBZ beats PDF) and publisher suffix variance
+    makeBookBundle(
+      "11111111-1111-4111-8111-111111111111",
+      "Spawn Bundle",
+      "2024-06-01T00:00:00Z",
+      [
+        {
+          machine: "spawn_origins_vol24",
+          title: "Spawn: Origins, Vol. 24",
+          publisher: "Image",
+          structs: [
+            {
+              name: "PDF",
+              web: "spawn24.pdf",
+              sha1: "spawn_pdf_sha1",
+            },
+          ],
+        },
+      ],
+    ),
+    makeBookBundle(
+      "22222222-2222-4222-8222-222222222222",
+      "Image 2000s Bundle",
+      "2022-01-01T00:00:00Z",
+      [
+        {
+          machine: "spawnoriginsvol24",
+          title: "SPAWN ORIGINS VOL 24",
+          publisher: "Image Comics",
+          structs: [
+            {
+              name: "CBZ",
+              web: "spawn24.cbz",
+              sha1: "spawn_cbz_sha1",
+            },
+          ],
+        },
+      ],
+    ),
+    // 3. False-positive guards: C vs C#, same title with different publishers, omnibus vol4 vs vol5, samplers
+    makeBookBundle(
+      "33333333-3333-4333-8333-333333333333",
+      "Tech & Misc Bundle A",
+      "2024-02-01T00:00:00Z",
+      [
+        {
+          machine: "headfirstc",
+          title: "Head First C",
+          publisher: "O'Reilly",
+          structs: [{ name: "EPUB", web: "hfc.epub", sha1: "hfc_sha1" }],
+        },
+        {
+          machine: "thedark_openroad",
+          title: "The Dark",
+          publisher: "Open Road",
+          structs: [{ name: "EPUB", web: "dark1.epub", sha1: "dark1_sha1" }],
+        },
+        {
+          machine: "judgeanderson_thepsifiles_vol4",
+          title: "Judge Anderson: The Psi Files 04-05",
+          publisher: "2000 AD",
+          structs: [{ name: "CBZ", web: "ja4.cbz", sha1: "ja4_sha1" }],
+        },
+        {
+          machine: "judgeanderson_thepsifiles_vol5",
+          title: "Judge Anderson: The Psi Files 04-05",
+          publisher: "2000 AD",
+          structs: [{ name: "CBZ", web: "ja5.cbz", sha1: "ja5_sha1" }],
+        },
+        {
+          machine: "nostarch_sampler",
+          title: "No Starch Sampler",
+          publisher: "No Starch Press",
+          structs: [{ name: "PDF", web: "samp1.pdf", sha1: "samp1_sha1" }],
+        },
+      ],
+    ),
+    makeBookBundle(
+      "44444444-4444-4444-8444-444444444444",
+      "Tech & Misc Bundle B",
+      "2024-03-01T00:00:00Z",
+      [
+        {
+          machine: "headfirstcsharp",
+          title: "Head First C#",
+          publisher: "O'Reilly",
+          structs: [{ name: "EPUB", web: "hfcs.epub", sha1: "hfcs_sha1" }],
+        },
+        {
+          machine: "thedark_macmillan",
+          title: "The Dark",
+          publisher: "Pan Macmillan",
+          structs: [{ name: "EPUB", web: "dark2.epub", sha1: "dark2_sha1" }],
+        },
+        {
+          machine: "nostarch_wintersampler_2018",
+          title: "No Starch Sampler",
+          publisher: "No Starch Press",
+          structs: [{ name: "PDF", web: "samp2.pdf", sha1: "samp2_sha1" }],
+        },
+      ],
+    ),
+  ];
+
+  const totals = { preFilteredDownloads: 0, filteredDownloads: 0 } as Totals;
+  const deduped = filterEbooks(
+    bundles,
+    {
+      downloadFolder: "/tmp/lib",
+      format: ["cbz", "epub", "pdf"],
+      dedup: true,
+      bundleFolders: true,
+      productFolders: true,
+      humanFileNames: true,
+    } as Options,
+    totals,
+    mockProgress,
+  );
+
+  // Old Man's War -> only the migrated Tor Encore edition survives
+  const omw = deduped.filter((d) => d.name === "Old Man's War");
+  assertEquals(omw.length, 1);
+  assertEquals(omw[0].gameKey, "c7a551c0-0c83-4b7d-be1f-61b7d6c6c953");
+
+  // Spawn: Origins Vol. 24 -> CBZ edition wins over newer PDF-only edition
+  const spawn = deduped.filter((d) => /spawn/i.test(d.name));
+  assertEquals(spawn.length, 1);
+  assertEquals(spawn[0].machineName, "spawnoriginsvol24");
+  assertEquals(spawn[0].fileName.endsWith(".cbz"), true);
+
+  // False-positive guards: all distinct books preserved
+  assertEquals(
+    deduped.filter((d) => /head first/i.test(d.name)).length,
+    2,
+  );
+  assertEquals(
+    deduped.filter((d) => d.name === "The Dark").length,
+    2,
+  );
+  assertEquals(
+    deduped.filter((d) => /judge anderson/i.test(d.name)).length,
+    2,
+  );
+  assertEquals(
+    deduped.filter((d) => /no starch sampler/i.test(d.name)).length,
+    2,
+  );
+
+  // --no-dedup still keeps all 12 items
+  const allUnmerged = filterEbooks(
+    bundles,
+    {
+      downloadFolder: "/tmp/lib",
+      format: ["cbz", "epub", "pdf"],
+      dedup: false,
+      bundleFolders: true,
+      productFolders: true,
+      humanFileNames: true,
+    } as Options,
+    totals,
+    mockProgress,
+  );
+  assertEquals(allUnmerged.length, 12);
 });

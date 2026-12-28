@@ -95,6 +95,21 @@ export class AuthError extends Error {
 }
 
 /**
+ * Typed permanent error for pre-migration legacy Humble Bundle orders whose
+ * expired CDN URLs cannot be refreshed until Humble migrates them to `/home/library`.
+ */
+export class LegacyUnmigratedError extends Error {
+  readonly gameKey: string;
+  constructor(bundleName: string, gameKey: string) {
+    super(
+      `Legacy bundle "${bundleName}" (${gameKey}) has not been migrated to Humble's new library yet`,
+    );
+    this.name = "LegacyUnmigratedError";
+    this.gameKey = gameKey;
+  }
+}
+
+/**
  * Typed CLI/config validation error so `options.ts` can be tested and invoked
  * programmatically (e.g. from a future GUI) without calling `Deno.exit()` directly.
  */

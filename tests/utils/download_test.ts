@@ -5,9 +5,11 @@ import { join } from "@std/path";
 import {
   doDownload,
   downloadItems,
+  isPermanentDownloadError,
   recordEmbeddedCbzChecksum,
   verifyItems,
 } from "../../utils/download.ts";
+import { LegacyUnmigratedError } from "../../utils/constants.ts";
 import { runShellHook } from "../../utils/hooks.ts";
 import { LiveTransferTracker } from "../../utils/transferTracker.ts";
 import { checkSignatureMatch } from "../../utils/checksums.ts";
@@ -830,6 +832,89 @@ Deno.test("verifyItems - supports --older-than incremental scrubbing and stamps 
     );
   } finally {
     progress.stop();
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("isPermanentDownloadError - classifies LegacyUnmigratedError as permanent and downloadItems skips retries", async () => {
+  assertEquals(
+    isPermanentDownloadError(
+      new LegacyUnmigratedError("Humble eBook Bundle", "Eu2756Hf8RT4"),
+    ),
+    true,
+  );
+
+  const dir = await Deno.makeTempDir();
+  const origFetch = globalThis.fetch;
+  const progress = new MultiBarWrapper({ quietTerminal: true });
+  let cdnCalls = 0;
+  let libraryCalls = 0;
+  try {
+    globalThis.fetch = (input) => {
+      const url = typeof input === "string"
+        ? input
+        : input instanceof URL
+        ? input.href
+        : input.url;
+      if (url.includes("/home/library/")) {
+        libraryCalls++;
+        return Promise.resolve(
+          new Response(
+            `0:{"P":null}\n20:E{"digest":"NEXT_HTTP_ERROR_FALLBACK;404"}\n`,
+            { status: 200, headers: { "content-type": "text/x-component" } },
+          ),
+        );
+      }
+      cdnCalls++;
+      return Promise.resolve(new Response("Forbidden", { status: 403 }));
+    };
+
+    const dl: DownloadInfo = {
+      name: "Save Yourself, Mammal!",
+      bundle: "Humble eBook Bundle",
+      gameKey: "Eu2756Hf8RT4",
+      machineName: "saveyourselfmammal",
+      fileName: "Save Yourself, Mammal!.hd.pdf",
+      downloadPath: dir,
+      filePath: join(dir, "Save Yourself, Mammal!.hd.pdf"),
+      url: new URL("https://cdn.humble.com/mammal-high.pdf?expired=1"),
+      structName: "PDF (HD)",
+      date: new Date("2012-10-10T00:00:00Z"),
+    };
+    const totals = makeTotals();
+    const queues: Queues = {
+      fileCheck: newQueue(1),
+      orderInfo: newQueue(1),
+      downloads: newQueue(1),
+    };
+    downloadItems(
+      [dl],
+      progress,
+      {},
+      queues,
+      totals,
+      undefined,
+      {
+        downloadFolder: dir,
+        authToken: "legacy_perm_test_token",
+        retries: 4,
+      } as Options,
+    );
+    await queues.fileCheck.done();
+    await queues.downloads.done();
+
+    assertEquals(cdnCalls, 1);
+    assertEquals(libraryCalls, 1);
+    assertEquals(totals.failedDownloads?.length, 1);
+    assertEquals(totals.failedDownloads?.[0].permanent, true);
+    assert(
+      totals.failedDownloads?.[0].error.includes(
+        "has not been migrated to Humble's new library yet",
+      ),
+    );
+  } finally {
+    progress.stop();
+    globalThis.fetch = origFetch;
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
 });
