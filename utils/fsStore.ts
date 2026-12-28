@@ -42,17 +42,20 @@ export async function renameWithWindowsRetry(
   from: string,
   to: string,
 ): Promise<void> {
-  const maxAttempts = Deno.build.os === "windows" ? 4 : 1;
+  const maxAttempts = Deno.build.os === "windows" ? 5 : 1;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       await Deno.rename(from, to);
       return;
     } catch (err) {
-      if (
-        attempt < maxAttempts &&
-        err instanceof Deno.errors.PermissionDenied
-      ) {
-        await new Promise((r) => setTimeout(r, attempt * 50));
+      const msg = err instanceof Error ? err.message : String(err);
+      const isRetryableWindowsErr =
+        err instanceof Deno.errors.PermissionDenied ||
+        err instanceof Deno.errors.Busy ||
+        /os error (?:5|32|33)\b|sharing violation|being used by another process/i
+          .test(msg);
+      if (attempt < maxAttempts && isRetryableWindowsErr) {
+        await new Promise((r) => setTimeout(r, attempt * 60));
         continue;
       }
       throw err;
@@ -157,7 +160,11 @@ export async function writeAll(
 ): Promise<void> {
   let offset = 0;
   while (offset < data.byteLength) {
-    offset += await file.write(data.subarray(offset));
+    const n = await file.write(data.subarray(offset));
+    if (n <= 0) {
+      throw new Error("Short write: wrote 0 bytes");
+    }
+    offset += n;
   }
 }
 
@@ -171,32 +178,6 @@ export async function writeJsonFile(
 ): Promise<void> {
   const filePath = resolve(folder, sanitizeFilename(file));
   await writeFileAtomic(filePath, JSON.stringify(contents, null, 2));
-}
-
-/**
- * Serializes and writes an object as JSON synchronously and atomically (used during signal exits).
- */
-export function writeJsonFileSync(
-  folder: string,
-  file: string,
-  contents: unknown,
-): void {
-  const filePath = resolve(folder, sanitizeFilename(file));
-  const tmpPath = `${filePath}.${Deno.pid}.${
-    crypto.randomUUID().slice(0, 6)
-  }.tmp`;
-  try {
-    Deno.mkdirSync(folder, { recursive: true });
-    Deno.writeTextFileSync(tmpPath, JSON.stringify(contents, null, 2));
-    Deno.renameSync(tmpPath, filePath);
-  } catch (err) {
-    try {
-      Deno.removeSync(tmpPath);
-    } catch {
-      // Ignore cleanup errors
-    }
-    throw err;
-  }
 }
 
 export interface DownloadLockHandle {
@@ -247,6 +228,108 @@ export function isProcessAlive(pid: number): boolean {
 // Track active in-process lock handles (kernel flock is per-open-file-description on Linux/BSD,
 // but POSIX fcntl/Windows locks or same-process tests expect contention to be rejected too)
 const inProcessLocks = new Set<string>();
+
+/**
+ * Probes whether `.humble-dl.lock` in `downloadFolder` exists and is currently held
+ * by a live process using kernel `FsFile.tryLock(true)` (works reliably on Windows too,
+ * where `isProcessAlive` cannot safely inspect arbitrary external PIDs).
+ */
+export async function probeLockHeld(downloadFolder: string): Promise<{
+  exists: boolean;
+  held: boolean;
+  lockPath: string;
+  pid?: number;
+  command?: string;
+  createdAt?: string;
+}> {
+  const lockPath = resolve(downloadFolder, LOCK_FILE_NAME);
+  let exists = false;
+  try {
+    const st = await Deno.stat(lockPath);
+    exists = st.isFile;
+  } catch {
+    return { exists: false, held: false, lockPath };
+  }
+  if (!exists) return { exists: false, held: false, lockPath };
+
+  let pid: number | undefined;
+  let command: string | undefined;
+  let createdAt: string | undefined;
+  try {
+    const parsed = JSON.parse(
+      await Deno.readTextFile(lockPath),
+    ) as Partial<LockFilePayload>;
+    if (typeof parsed.pid === "number") pid = parsed.pid;
+    if (typeof parsed.command === "string") command = parsed.command;
+    if (typeof parsed.createdAt === "string") createdAt = parsed.createdAt;
+  } catch {
+    // Corrupt lockfile payload
+  }
+
+  const lockMapKey = normalizeFsKey(lockPath);
+  if (inProcessLocks.has(lockMapKey)) {
+    return { exists: true, held: true, lockPath, pid, command, createdAt };
+  }
+
+  let file: Deno.FsFile | undefined;
+  try {
+    file = await Deno.open(lockPath, { read: true, write: true });
+    const tryLockFn = (file as unknown as {
+      tryLock?: (exclusive?: boolean) => Promise<boolean>;
+    }).tryLock;
+    if (typeof tryLockFn === "function") {
+      const acquired = await tryLockFn.call(file, true);
+      if (acquired) {
+        try {
+          file.unlockSync();
+        } catch {
+          // ignore
+        }
+        // Kernel lock was NOT held. On POSIX, also double-check un-flocked legacy lock PIDs.
+        if (
+          Deno.build.os !== "windows" &&
+          typeof pid === "number" &&
+          isProcessAlive(pid)
+        ) {
+          const createdMs = createdAt ? Date.parse(createdAt) : NaN;
+          const ageMs = Number.isFinite(createdMs)
+            ? Date.now() - createdMs
+            : Infinity;
+          if (ageMs < STALE_LOCK_MAX_AGE_MS) {
+            return {
+              exists: true,
+              held: true,
+              lockPath,
+              pid,
+              command,
+              createdAt,
+            };
+          }
+        }
+        return { exists: true, held: false, lockPath, pid, command, createdAt };
+      }
+      return { exists: true, held: true, lockPath, pid, command, createdAt };
+    }
+  } catch (err) {
+    // On Windows, opening a locked file for write can throw PermissionDenied/Busy
+    if (
+      err instanceof Deno.errors.PermissionDenied ||
+      err instanceof Deno.errors.Busy
+    ) {
+      return { exists: true, held: true, lockPath, pid, command, createdAt };
+    }
+  } finally {
+    try {
+      file?.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  // Fallback if tryLock is unavailable on this FS
+  const alive = typeof pid === "number" && isProcessAlive(pid);
+  return { exists: true, held: alive, lockPath, pid, command, createdAt };
+}
 
 /**
  * Acquires an advisory lockfile (`<downloadFolder>/.humble-dl.lock`).
@@ -434,7 +517,7 @@ export async function acquireDownloadLock(
         createNew: true,
       });
       try {
-        await f.write(encoded);
+        await writeAll(f, encoded);
       } finally {
         f.close();
       }

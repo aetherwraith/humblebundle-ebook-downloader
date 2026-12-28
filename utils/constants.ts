@@ -116,6 +116,8 @@ export const COMMANDS = {
   all: "all",
   audio: "audio",
   bundles: "bundles",
+  calibreImport: "calibreimport",
+  cbr2cbz: "cbr2cbz",
   checksums: "checksums",
   choices: "choices",
   cleanup: "cleanup",
@@ -130,6 +132,7 @@ export const COMMANDS = {
   duplicates: "duplicates",
   ebooks: "ebooks",
   export: "export",
+  history: "history",
   repair: "repair",
   restoreTrash: "restoretrash",
   search: "search",
@@ -159,8 +162,6 @@ export interface CommandSchemaEntry {
   skipChecksumLoad?: boolean;
   printsJsonDirectly?: boolean;
   offlineCacheable?: boolean;
-  allowWithoutTokenAlways?: boolean;
-  allowWithoutTokenWithCache?: boolean;
   /** Whether the command writes library state and should acquire `.humble-dl.lock`. */
   requiresLock?: boolean;
   /** Whether the command supports `--watch <interval>` daemon mode (default true). */
@@ -198,6 +199,11 @@ export const COMMAND_ALIASES: Record<string, string> = {
   diagnose: COMMANDS.doctor,
   dupes: COMMANDS.duplicates,
   dedup: COMMANDS.duplicates,
+  "calibre-import": COMMANDS.calibreImport,
+  calibre: COMMANDS.calibreImport,
+  "cbr-to-cbz": COMMANDS.cbr2cbz,
+  "convert-cbr": COMMANDS.cbr2cbz,
+  runs: COMMANDS.history,
   "restore-trash": COMMANDS.restoreTrash,
   untrash: COMMANDS.restoreTrash,
   opds: COMMANDS.serve,
@@ -241,7 +247,7 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     authMode: "always",
   },
   [COMMANDS.trove]: {
-    description: "Download Humble Trove catalog items",
+    description: "Download Humble Vault (formerly Trove) catalog items",
     requiresLock: true,
     supportsWatch: true,
     supportsExportSums: true,
@@ -249,12 +255,11 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
   },
   [COMMANDS.verify]: {
     description:
-      "Re-hash local files from disk to verify integrity against Humble Bundle",
+      "Re-hash local files from disk to verify integrity (--older-than, --sample, --deep)",
     readOnly: true,
     requiresLock: true,
     supportsWatch: true,
     offlineCacheable: true,
-    allowWithoutTokenWithCache: true,
     authMode: "withoutCache",
   },
   [COMMANDS.repair]: {
@@ -268,12 +273,11 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
   },
   [COMMANDS.bundles]: {
     description:
-      "List purchased bundles with date, gamekey, completion status, and size",
+      "List purchased bundles with date, gamekey, completion status, and size (--not-in-calibre)",
     readOnly: true,
     skipChecksumSave: true,
     printsJsonDirectly: true,
     offlineCacheable: true,
-    allowWithoutTokenWithCache: true,
     supportsWatch: false,
     authMode: "withoutCache",
   },
@@ -284,19 +288,17 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     skipChecksumSave: true,
     printsJsonDirectly: true,
     offlineCacheable: true,
-    allowWithoutTokenWithCache: true,
     supportsWatch: false,
     authMode: "withoutCache",
   },
   [COMMANDS.search]: {
     description:
-      "Search across all purchased bundles, downloadable items, and game keys",
+      "Search across all purchased bundles, downloadable items, and game keys (SQLite FTS5)",
     readOnly: true,
     skipChecksumSave: true,
     skipChecksumLoad: true,
     printsJsonDirectly: true,
     offlineCacheable: true,
-    allowWithoutTokenWithCache: true,
     supportsWatch: false,
     authMode: "withoutCache",
   },
@@ -318,30 +320,27 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     skipChecksumLoad: true,
     printsJsonDirectly: true,
     offlineCacheable: true,
-    allowWithoutTokenWithCache: true,
     supportsWatch: false,
     authMode: "withoutCache",
   },
   [COMMANDS.stats]: {
     description:
-      "Display library breakdown, format statistics, and top publishers",
+      "Display library breakdown, format statistics, top publishers (--storage, --calibre)",
     readOnly: true,
     skipChecksumSave: true,
     printsJsonDirectly: true,
     offlineCacheable: true,
-    allowWithoutTokenWithCache: true,
     supportsWatch: false,
     authMode: "withoutCache",
   },
   [COMMANDS.export]: {
     description:
-      "Export searchable catalog.json, catalog.csv, and optional OPDS 1.2 feed (--opds)",
+      "Export catalog.json, catalog.csv, optional OPDS 1.2 feed (--opds), or SQLite snapshot (--db-snapshot)",
     readOnly: true,
     requiresLock: true,
     skipChecksumSave: true,
     skipChecksumLoad: true,
     offlineCacheable: true,
-    allowWithoutTokenWithCache: true,
     supportsWatch: true,
     supportsExportSums: true,
     authMode: "withoutCache",
@@ -353,7 +352,6 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     skipChecksumSave: true,
     skipChecksumLoad: true,
     offlineCacheable: true,
-    allowWithoutTokenWithCache: true,
     supportsWatch: false,
     authMode: "withoutCache",
   },
@@ -363,9 +361,37 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     readOnly: true,
     requiresLock: true,
     offlineCacheable: true,
-    allowWithoutTokenWithCache: true,
     supportsWatch: false,
     authMode: "withoutCache",
+  },
+  [COMMANDS.calibreImport]: {
+    description:
+      "Incrementally import downloaded ebooks/comics into Calibre (--calibre or --calibre-autoadd)",
+    readOnly: true,
+    requiresLock: true,
+    printsJsonDirectly: true,
+    offlineCacheable: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
+  },
+  [COMMANDS.cbr2cbz]: {
+    description:
+      "Convert local .cbr archives to Stored .cbz (optionally embedding ComicInfo.xml & preserving API hash)",
+    readOnly: true,
+    requiresLock: true,
+    printsJsonDirectly: true,
+    offlineCacheable: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
+  },
+  [COMMANDS.history]: {
+    description: "Display recent command run history stored in library.db",
+    readOnly: true,
+    skipChecksumSave: true,
+    skipChecksumLoad: true,
+    printsJsonDirectly: true,
+    supportsWatch: false,
+    authMode: "never",
   },
   [COMMANDS.doctor]: {
     description:
@@ -374,7 +400,6 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     skipChecksumSave: true,
     skipChecksumLoad: true,
     printsJsonDirectly: true,
-    allowWithoutTokenAlways: true,
     supportsWatch: false,
     authMode: "optional",
   },
@@ -382,9 +407,7 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     description:
       "Find identical files across bundles and optionally replace duplicates with hardlinks (--dedup-disk)",
     readOnly: true,
-    skipChecksumSave: true,
     printsJsonDirectly: true,
-    allowWithoutTokenAlways: true,
     supportsWatch: false,
     authMode: "never",
   },
@@ -393,7 +416,6 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
       "Calculate and cache checksums of all existing files in download folder",
     readOnly: true,
     requiresLock: true,
-    allowWithoutTokenAlways: true,
     supportsWatch: true,
     supportsExportSums: true,
     authMode: "never",
@@ -404,7 +426,6 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     cleanupOnly: true,
     requiresLock: true,
     offlineCacheable: true,
-    allowWithoutTokenWithCache: true,
     supportsWatch: true,
     authMode: "withoutCache",
   },
@@ -413,7 +434,6 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     cleanupOnly: true,
     requiresLock: true,
     offlineCacheable: true,
-    allowWithoutTokenWithCache: true,
     supportsWatch: true,
     authMode: "withoutCache",
   },
@@ -422,7 +442,6 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     cleanupOnly: true,
     requiresLock: true,
     offlineCacheable: true,
-    allowWithoutTokenWithCache: true,
     supportsWatch: true,
     authMode: "withoutCache",
   },
@@ -432,7 +451,6 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     requiresLock: true,
     skipChecksumSave: true,
     skipChecksumLoad: true,
-    allowWithoutTokenAlways: true,
     supportsWatch: false,
     authMode: "never",
   },
@@ -443,16 +461,14 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     requiresLock: true,
     skipChecksumSave: true,
     skipChecksumLoad: true,
-    allowWithoutTokenAlways: true,
     supportsWatch: false,
     authMode: "never",
   },
   [COMMANDS.cleanupTrove]: {
-    description: "Clean up Trove downloads",
+    description: "Clean up Vault/Trove downloads",
     cleanupOnly: true,
     requiresLock: true,
     offlineCacheable: true,
-    allowWithoutTokenWithCache: true,
     supportsWatch: true,
     authMode: "withoutCache",
   },
@@ -461,7 +477,6 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     cleanupOnly: true,
     requiresLock: true,
     offlineCacheable: true,
-    allowWithoutTokenWithCache: true,
     supportsWatch: true,
     authMode: "withoutCache",
   },
@@ -470,7 +485,6 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
     readOnly: true,
     skipChecksumSave: true,
     skipChecksumLoad: true,
-    allowWithoutTokenAlways: true,
     supportsWatch: false,
     authMode: "never",
   },
@@ -491,7 +505,6 @@ export interface OptionSchemaEntry {
   alias?: string | string[];
   description: string;
   required?: boolean;
-  noSave?: boolean;
   env?: string;
 }
 
@@ -525,14 +538,12 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     type: "boolean",
     default: false,
     alias: "u",
-    noSave: true,
     description:
       "Fetch newly added bundle details from the API (incremental update)",
   },
   forceUpdate: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Discard cached bundle details in library.db and re-fetch all bundle details from the API",
   },
@@ -540,14 +551,12 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     type: "boolean",
     default: false,
     alias: "n",
-    noSave: true,
     description:
       "Preview downloads and cleanups without modifying files on disk",
   },
   showConfig: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Print the effective merged configuration (with authToken redacted) and exit",
   },
@@ -555,191 +564,162 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     type: "boolean",
     default: false,
     alias: "V",
-    noSave: true,
     description: "Print the application version and exit",
   },
   diff: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Show a summary of new bundles, migrated orders, changed hashes, and files to be removed",
   },
   backupReplaced: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Move files removed during cleanup into <downloadFolder>/.trash/ instead of deleting them",
   },
   trashMaxAge: {
     type: "number",
     default: 30,
-    noSave: true,
     description:
       "Maximum age in days for files in <downloadFolder>/.trash/ when running cleanuptrash (default 30; 0 purges all)",
   },
   prune: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Remove stale checksum entries from library.db whose files no longer exist on disk (during checksums)",
   },
   opf: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Generate Calibre/Komga/Kavita .opf metadata sidecar files alongside downloads",
   },
   nfo: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Generate Kodi/Jellyfin/Plex .nfo metadata sidecar files alongside audio and video downloads",
   },
   covers: {
     type: "boolean",
     default: false,
-    noSave: true,
     description: "Download cover art images (.jpg/.png) alongside items",
   },
   externalLinks: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Write .url / .desktop bookmark sidecars for external-link-only items",
   },
   torrent: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Download .torrent files instead of direct web downloads when available",
   },
   extract: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Automatically extract .zip and .tar.* archives into a subfolder after download",
   },
   extractClean: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Delete archive files after successful extraction (implies --extract)",
   },
   playlists: {
     type: "boolean",
     default: false,
-    noSave: true,
     description: "Generate .m3u8 playlists for audio downloads in each folder",
   },
   preserveMtime: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Set downloaded file modification timestamps to their Humble Bundle publication/upload date",
   },
   linkDuplicates: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Hardlink (or copy) already-downloaded identical files instead of re-downloading when --no-dedup is used",
   },
   deep: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Perform deep structural archive/ebook validation (PDF/ZIP/EPUB/CBZ/CBR headers & trailers) during verify/repair",
   },
   strictChecksums: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Fail and quarantine downloads whose SHA-1/MD5 does not match Humble Bundle API metadata",
   },
   webhook: {
     type: "string",
-    noSave: true,
     description:
       "POST run summary JSON to this URL when a sync/repair run completes",
   },
   webhookFormat: {
     type: "string",
     default: "generic",
-    noSave: true,
     description:
       "Webhook payload format: generic, discord, slack, ntfy, or gotify (default generic)",
   },
   rateLimit: {
     type: "string",
     alias: "r",
-    noSave: true,
     description:
       "Maximum total download bandwidth speed across workers (e.g. 5MB, 500KB)",
   },
   httpTimeout: {
     type: "number",
     default: 30,
-    noSave: true,
     description:
       "HTTP request timeout in seconds for API metadata calls (0 disables)",
   },
   retries: {
     type: "number",
-    noSave: true,
     description: "Maximum retry attempts for failed downloads and API calls",
   },
   sort: {
     type: "string",
     default: "size",
-    noSave: true,
     description: "Sort order for downloads (size, date, name)",
   },
   limit: {
     type: "number",
-    noSave: true,
     description: "Maximum number of files to download in a single run",
   },
   maxBytes: {
     type: "string",
-    noSave: true,
     description:
       "Maximum total bytes to download in a single run (e.g. 500MB, 5GB)",
   },
   minFreeSpace: {
     type: "string",
-    noSave: true,
     description:
       "Abort downloads if free disk space falls below this threshold (e.g. 5GB, 500MB)",
   },
   opds: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Also generate a static OPDS 1.2 XML feed (opds.xml) during export",
   },
   config: {
     type: "string",
     alias: "c",
-    noSave: true,
     description: "Path to a JSON config file (overrides .humblerc.json)",
   },
   checkAuth: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Verify Humble Bundle session/cookie validity and exit (0=valid, 2=invalid)",
   },
@@ -752,7 +732,6 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     type: "boolean",
     default: false,
     alias: "j",
-    noSave: true,
     description:
       "Output machine-readable JSON to stdout (stats, list, bundles, details, search, choices, unclaimed, duplicates, verify, doctor, diff, show-config, check-auth, version)",
   },
@@ -760,12 +739,10 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     type: "boolean",
     default: false,
     alias: "v",
-    noSave: true,
     description: "Show detailed debug and diagnostic logs in the terminal",
   },
   logFile: {
     type: "string",
-    noSave: true,
     description:
       "Custom file path for detailed logs (defaults to <downloadFolder>/humblebundle.log)",
   },
@@ -773,52 +750,44 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     type: "string[]",
     default: [] as string[],
     alias: "k",
-    noSave: true,
     description:
       "Target specific bundle gamekey(s) or Humble download URL(s) (repeatable)",
   },
   filter: {
     type: "string",
     alias: "s",
-    noSave: true,
     description:
       "Case-insensitive substring or regex to filter bundle or item names",
   },
   exclude: {
     type: "string",
     alias: "x",
-    noSave: true,
     description:
       "Case-insensitive substring or regex to exclude bundle or item names",
   },
   since: {
     type: "string",
-    noSave: true,
     description:
       "Only include bundles/items created or updated on or after this date (e.g. 2025-01-01)",
   },
   before: {
     type: "string",
-    noSave: true,
     description:
       "Only include bundles/items created or updated on or before this date (e.g. 2025-12-31)",
   },
   maxSize: {
     type: "string",
     alias: "m",
-    noSave: true,
     description: "Maximum file size to download (e.g. 500MB, 2GB)",
   },
   minSize: {
     type: "string",
-    noSave: true,
     description: "Minimum file size to download (e.g. 1MB, 50KB)",
   },
   downloadFolder: {
     type: "string",
     alias: "d",
     required: true,
-    noSave: true,
     description: "Download folder",
   },
   parallel: {
@@ -830,7 +799,6 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
   authToken: {
     type: "string",
     alias: "t",
-    noSave: true,
     description:
       "Authentication cookie string or Netscape cookies.txt path (ory_session_* / _simpleauth_sess)",
   },
@@ -866,58 +834,49 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     type: "boolean",
     default: false,
     alias: "h",
-    noSave: true,
     description: "Display usage help and exit",
   },
   profile: {
     type: "string",
-    noSave: true,
     description:
       'Named configuration profile from "profiles" in .humblerc.json (e.g. --profile comics)',
   },
   stallTimeout: {
     type: "number",
     default: 60,
-    noSave: true,
     description:
       "Abort and retry a download stream if no bytes arrive for this many seconds (default 60; 0 disables)",
   },
   webhookHeader: {
     type: "string[]",
-    noSave: true,
     description:
       'Custom HTTP header for --webhook in "Name: Value" format (repeatable, e.g. --webhook-header "X-API-Key: secret")',
   },
   onDownload: {
     type: "string",
-    noSave: true,
     description:
       "Shell command executed after each completed download (supports {file}, {dir}, {bundle}, {product}, {format})",
   },
   postSync: {
     type: "string",
-    noSave: true,
     description:
       "Shell command executed after sync/repair completes (supports {folder}, {downloaded}, {failed}, {command})",
   },
   retryFailed: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Only process failed items recorded in library.db from a previous failed run",
   },
   comicInfo: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Generate ComicInfo.xml metadata sidecars alongside .cbz/.cbr comic downloads (for Komga, Kavita, Mylar)",
   },
   field: {
     type: "string[]",
     default: [] as string[],
-    noSave: true,
     description:
       "Select specific output columns for `bundles` as CSV/lines or projected JSON (key, name, date, size, downloaded, total, claimed, legacy)",
   },
@@ -925,142 +884,173 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     type: "string[]",
     default: [] as string[],
     alias: "i",
-    noSave: true,
     description:
       "Select specific 1-based item indices or ranges to download (e.g. -i 1,3,5-10; matches `details` numbering when used with -k)",
   },
   watch: {
     type: "string",
-    noSave: true,
     description:
       "Run continuously in watch/daemon mode at this interval (e.g. 6h, 30m, 1d; minimum 1m)",
   },
   dedupDisk: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Replace duplicate files on disk with hardlinks to save space (for the `duplicates` command)",
   },
   exportSums: {
     type: "string",
-    noSave: true,
     description:
       "Export GNU coreutils checksum manifests (SHA1SUMS / MD5SUMS): sha1, md5, or both (for `checksums` or `export`)",
   },
   cookiesFromBrowser: {
     type: "string",
-    noSave: true,
     description:
       "Import Humble Bundle cookies directly from a local browser profile (firefox, librewolf, waterfox, floorp, zen, chrome, chromium, brave, edge, vivaldi, opera; optional :profile or :path)",
   },
   publisher: {
     type: "string",
-    noSave: true,
     description:
       'Case-insensitive substring or regex to filter items by publisher/payee name (e.g. "O\'Reilly|No Starch")',
   },
   fix: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Auto-repair stale lockfiles, orphaned .part files, and corrupt cache backups during `doctor`",
   },
   embedComicInfo: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Embed ComicInfo.xml directly inside downloaded .cbz comic archives (pure Deno, no recompression)",
   },
   seriesJson: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Generate Komga/Kavita folder-level series.json metadata alongside bundle folders",
   },
   port: {
     type: "number",
     default: 8080,
-    noSave: true,
     description: "Port for the built-in OPDS/library HTTP server (`serve`)",
   },
   host: {
     type: "string",
     default: "127.0.0.1",
-    noSave: true,
     description:
       "Bind address for the built-in OPDS/library HTTP server (`serve`, default 127.0.0.1)",
   },
   hashParallel: {
     type: "number",
-    noSave: true,
     description:
       "Maximum concurrent disk hashing / deep-verify worker threads (decoupled from network --parallel)",
   },
   requireExistingCache: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "USB/NAS mount guard: abort if downloadFolder lacks an existing library.db / .humble-dl.mount-id sentinel",
   },
   serveAuth: {
     type: "string",
-    noSave: true,
     description:
       "Require HTTP Basic or Bearer auth for `serve` (format: user:pass or bearer token)",
   },
   ui: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Enable interactive web control UI (SSE live events, cover browser, cookie upload, action triggers) in `serve`",
   },
   webhookOnChange: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "Only send --webhook when files were downloaded, repaired, or failed (quiet idle watch cycles)",
   },
   rateLimitSchedule: {
     type: "string",
-    noSave: true,
     description:
       'Time-of-day bandwidth schedule, e.g. "08:00-23:00=2MB,23:00-08:00=0"',
   },
   watchRetryFailed: {
     type: "boolean",
     default: false,
-    noSave: true,
     description:
       "In --watch mode, automatically retry transient failed items once their exponential cooldown expires",
   },
   notifyKomga: {
     type: "string",
-    noSave: true,
     description:
       "Trigger a Komga library scan on new downloads (format: url|libraryId|apiKey or url:libraryId)",
   },
   notifyKavita: {
     type: "string",
-    noSave: true,
     description:
       "Trigger a Kavita library scan on new downloads (format: url|libraryId|apiKey or url:libraryId)",
   },
   notifyAbs: {
     type: "string",
-    noSave: true,
     description:
       "Trigger an Audiobookshelf library scan on new downloads (format: url|libraryId|token or url:libraryId)",
+  },
+  calibre: {
+    type: "string",
+    description:
+      "Path to a Calibre library folder (reads metadata.db read-only for `stats --calibre` or imports via `calibre-import`)",
+  },
+  notInCalibre: {
+    type: "string",
+    description:
+      "Filter `bundles` output to bundles with items missing from this Calibre library folder",
+  },
+  calibreAutoadd: {
+    type: "string",
+    description:
+      "Stage newly downloaded/updated books into this Calibre Auto-Add watched folder (`calibre-import` or post-sync)",
+  },
+  storage: {
+    type: "boolean",
+    default: false,
+    description:
+      "Show detailed disk footprint & overlap breakdown by bundle, publisher, and format (`stats --storage`)",
+  },
+  olderThan: {
+    type: "string",
+    description:
+      "Only re-verify files not verified within this duration (e.g. 30d, 12h; for incremental `verify` bitrot scrubbing)",
+  },
+  sample: {
+    type: "number",
+    description:
+      "Verify a percentage (1-100) of least-recently-verified files (`verify --sample 10`)",
+  },
+  dbSnapshot: {
+    type: "string",
+    description:
+      "Write a compact, single-file offline SQLite snapshot via VACUUM INTO (`export --db-snapshot <path>`)",
+  },
+  overwrite: {
+    type: "boolean",
+    default: false,
+    description:
+      "Overwrite existing outputs (`sidecars --overwrite`, `cbr2cbz --overwrite`, `calibre-import --overwrite`)",
+  },
+  deleteOriginal: {
+    type: "boolean",
+    default: false,
+    description:
+      "Delete source `.cbr` file after successful verified conversion (`cbr2cbz --delete-original`)",
   },
 };
 
 const CAMEL_TO_KEBAB_CONST_RE = /([A-Z])/g;
+
+export function toKebabCase(key: string): string {
+  return key.replace(CAMEL_TO_KEBAB_CONST_RE, "-$1").toLowerCase();
+}
 
 export const argBooleans: string[] = [];
 export const argDefaults: Record<string, unknown> = {};
@@ -1069,7 +1059,15 @@ export const argAlias: Record<string, string | string[]> = {};
 const argCollect: string[] = [];
 export const argDescriptions: Record<string, string> = {};
 export const argRequired: string[] = [];
-export const argNoSave: string[] = [];
+
+export function getAliasList(key: string): string[] {
+  const alias = argAlias[key];
+  return Array.isArray(alias) ? alias : alias ? [alias] : [];
+}
+
+export function getShortAlias(key: string): string | undefined {
+  return getAliasList(key).find((a) => a.length === 1);
+}
 
 for (const [key, schema] of Object.entries(OPTION_SCHEMA)) {
   if (schema.type === "boolean") argBooleans.push(key);
@@ -1080,9 +1078,8 @@ for (const [key, schema] of Object.entries(OPTION_SCHEMA)) {
   if (schema.type === "string[]") argCollect.push(key);
   argDescriptions[key] = schema.description;
   if (schema.required) argRequired.push(key);
-  if (schema.noSave) argNoSave.push(key);
 
-  const kebab = key.replace(CAMEL_TO_KEBAB_CONST_RE, "-$1").toLowerCase();
+  const kebab = toKebabCase(key);
   const aliases = new Set<string>(
     Array.isArray(schema.alias)
       ? schema.alias

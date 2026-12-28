@@ -17,17 +17,19 @@ import {
   readCookiesFromBrowser,
 } from "./browserCookies.ts";
 import {
-  argAlias,
   argBooleans,
   argDefaults,
   argDescriptions,
   argRequired,
   AuthError,
+  CliOptionError,
   COMMAND_ALIASES,
   COMMAND_DESCRIPTIONS,
   COMMAND_SCHEMA,
   COMMANDS,
   EXIT_CODES,
+  getAliasList,
+  getShortAlias,
   INVALID_COMMAND_ERROR,
   MISSING_AUTH_TOKEN_ERROR,
   MISSING_DOWNLOAD_FOLDER_ERROR,
@@ -38,30 +40,16 @@ import {
   SUPPORTED_FORMATS,
   SUPPORTED_VIDEO_QUALITIES,
   SUPPORTED_WEBHOOK_FORMATS,
+  toKebabCase,
   version,
 } from "./constants.ts";
 import { readJsonFileStrict } from "./fsStore.ts";
-import { SQLITE_CATALOG_FILENAME } from "./sqliteCatalog.ts";
+import { hasSqliteCachedCatalog } from "./sqliteCatalog.ts";
 
 import { BundleRule, Options } from "../types/general.ts";
 import { Platform } from "../types/bundle.ts";
 import { parseBandwidthSchedule } from "./streamProgress.ts";
 import { TrovePlatform } from "../types/trove.ts";
-
-const CAMEL_TO_KEBAB_RE = /([A-Z])/g;
-
-function toKebabCase(key: string): string {
-  return key.replace(CAMEL_TO_KEBAB_RE, "-$1").toLowerCase();
-}
-
-function getAliasList(key: string): string[] {
-  const alias = argAlias[key];
-  return Array.isArray(alias) ? alias : alias ? [alias] : [];
-}
-
-function getShortAlias(key: string): string | undefined {
-  return getAliasList(key).find((a) => a.length === 1);
-}
 
 const VALUE_TAKING_FLAGS: ReadonlySet<string> = (() => {
   const set = new Set<string>();
@@ -827,26 +815,35 @@ export function validateInitialOptions(options: Options): void {
   const cmdSchema = COMMAND_SCHEMA[commandArg];
   let hasCachedCatalog = false;
   if (options.downloadFolder && !options.update) {
-    const legacyCacheFile = commandArg === COMMANDS.trove ||
-        commandArg === COMMANDS.cleanupTrove
-      ? "troves.json"
-      : "bundles.json";
-    for (const candidate of [SQLITE_CATALOG_FILENAME, legacyCacheFile]) {
+    const isTroveKind = commandArg === COMMANDS.trove ||
+      commandArg === COMMANDS.cleanupTrove;
+    if (
+      hasSqliteCachedCatalog(
+        options.downloadFolder,
+        isTroveKind ? "troves" : "bundles",
+      )
+    ) {
+      hasCachedCatalog = true;
+    } else {
+      const legacyCacheFile = isTroveKind ? "troves.json" : "bundles.json";
       try {
-        const st = Deno.statSync(resolve(options.downloadFolder, candidate));
+        const st = Deno.statSync(
+          resolve(options.downloadFolder, legacyCacheFile),
+        );
         if (st.isFile && st.size > 2) {
           hasCachedCatalog = true;
-          break;
         }
       } catch {
-        // keep checking
+        // No legacy cache either
       }
     }
   }
+  const authMode = cmdSchema?.authMode ?? "always";
   const canRunWithoutToken = Boolean(options.showConfig) ||
     Boolean(options.checkAuth) ||
-    Boolean(cmdSchema?.allowWithoutTokenAlways) ||
-    (hasCachedCatalog && Boolean(cmdSchema?.allowWithoutTokenWithCache));
+    authMode === "never" ||
+    authMode === "optional" ||
+    (hasCachedCatalog && authMode === "withoutCache");
 
   const allowsExtraPositional = commandArg === COMMANDS.choices ||
     commandArg === COMMANDS.details ||
@@ -1167,6 +1164,52 @@ export function processOptions(
       optionError(err instanceof Error ? err.message : String(err));
     }
   }
+  if (options.olderThan !== undefined && options.olderThan !== "") {
+    const olderMs = parseDurationMs(options.olderThan);
+    if (olderMs === undefined || olderMs <= 0) {
+      optionError(
+        `Invalid --older-than duration: "${options.olderThan}" (expected e.g. 7d, 30d, 12h)`,
+      );
+    }
+  }
+  if (options.sample !== undefined) {
+    if (
+      typeof options.sample !== "number" ||
+      !Number.isFinite(options.sample) ||
+      options.sample <= 0 ||
+      options.sample > 100
+    ) {
+      optionError(
+        `Invalid --sample percentage: "${options.sample}" (expected 1-100)`,
+      );
+    }
+  }
+  if (options.host !== undefined && !String(options.host).trim()) {
+    optionError(`Invalid --host value: "${options.host}"`);
+  }
+  for (
+    const [flagName, rawSpec] of [
+      ["--notify-komga", options.notifyKomga],
+      ["--notify-kavita", options.notifyKavita],
+      ["--notify-abs", options.notifyAbs],
+    ] as const
+  ) {
+    if (rawSpec !== undefined && rawSpec !== "") {
+      const trimmed = rawSpec.trim();
+      const basePart = trimmed.includes("|")
+        ? trimmed.split("|")[0].trim()
+        : trimmed.slice(0, trimmed.lastIndexOf(":")).trim();
+      const valid = /^https?:\/\/[^/\s]+/i.test(basePart) &&
+        (trimmed.includes("|")
+          ? Boolean(trimmed.split("|")[1]?.trim())
+          : trimmed.lastIndexOf(":") > 7);
+      if (!valid) {
+        optionError(
+          `Invalid ${flagName} value: "${rawSpec}" (expected url|libraryId|apiKey or url:libraryId)`,
+        );
+      }
+    }
+  }
 
   for (const key of Object.keys(OPTION_SCHEMA)) {
     if (normalizedArrayKeys.has(key)) {
@@ -1249,12 +1292,11 @@ export function isOptionExplicitlySet(
 }
 
 /**
- * Logs an error message, outputs usage instructions, and terminates execution.
+ * Throws a typed `CliOptionError` so `index.ts` exits cleanly with `EXIT_CODES.CLI_ERROR`
+ * while programmatic callers and unit tests can catch validation failures without process exit.
  */
-function optionError(message: string): void {
-  console.error(red(`Error: ${message}`));
-  usage();
-  Deno.exit(EXIT_CODES.CLI_ERROR);
+function optionError(message: string): never {
+  throw new CliOptionError(message, EXIT_CODES.CLI_ERROR, true);
 }
 
 /**

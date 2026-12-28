@@ -33,6 +33,8 @@ export class CryptoWorkerPool {
   private readonly minOffloadBytes: number;
   private slots: WorkerSlot[] = [];
   private queue: PendingTask[] = [];
+  private queueHead = 0;
+  private totalCompletedCount = 0;
   private nextId = 1;
   private closed = false;
   private workersDisabled = false;
@@ -49,10 +51,31 @@ export class CryptoWorkerPool {
   }
 
   private drainQueueToMainThread(): void {
-    const remaining = this.queue.splice(0, this.queue.length);
+    const remaining = this.queue.slice(this.queueHead);
+    this.queue = [];
+    this.queueHead = 0;
     for (const task of remaining) {
       task.fallback().then(task.resolve, task.reject);
     }
+  }
+
+  private disableWorkersAndDrain(): void {
+    this.workersDisabled = true;
+    const activeSlots = this.slots.splice(0, this.slots.length);
+    for (const sibling of activeSlots) {
+      const siblingTask = sibling.current;
+      sibling.current = undefined;
+      sibling.busy = false;
+      try {
+        sibling.worker.terminate();
+      } catch {
+        // ignore
+      }
+      if (siblingTask) {
+        siblingTask.fallback().then(siblingTask.resolve, siblingTask.reject);
+      }
+    }
+    this.drainQueueToMainThread();
   }
 
   private trySpawnSlot(): WorkerSlot | undefined {
@@ -66,6 +89,7 @@ export class CryptoWorkerPool {
         slot.current = undefined;
         slot.busy = false;
         slot.completedCount++;
+        this.totalCompletedCount++;
         if (task) {
           if (event.data.ok) {
             task.resolve(event.data.result);
@@ -97,14 +121,13 @@ export class CryptoWorkerPool {
         } catch {
           // ignore
         }
-        // If a fresh worker failed before completing any task (e.g. module load / permission error),
-        // permanently disable workers and fall back to the main thread instead of respawn-looping.
-        if (slot.completedCount === 0) {
-          this.workersDisabled = true;
+        // Only permanently disable workers if the entire pool has never completed a task
+        // (e.g. module load / permission error), and terminate sibling slots cleanly.
+        if (this.totalCompletedCount === 0) {
           if (task) {
             task.fallback().then(task.resolve, task.reject);
           }
-          this.drainQueueToMainThread();
+          this.disableWorkersAndDrain();
           return;
         }
         if (task) {
@@ -116,9 +139,22 @@ export class CryptoWorkerPool {
       this.slots.push(slot);
       return slot;
     } catch {
-      this.workersDisabled = true;
+      this.disableWorkersAndDrain();
       return undefined;
     }
+  }
+
+  private shiftQueue(): PendingTask | undefined {
+    if (this.queueHead >= this.queue.length) return undefined;
+    const task = this.queue[this.queueHead++];
+    if (this.queueHead >= 64 && this.queueHead * 2 >= this.queue.length) {
+      this.queue = this.queue.slice(this.queueHead);
+      this.queueHead = 0;
+    } else if (this.queueHead === this.queue.length) {
+      this.queue = [];
+      this.queueHead = 0;
+    }
+    return task;
   }
 
   private pump(): void {
@@ -127,7 +163,7 @@ export class CryptoWorkerPool {
       this.drainQueueToMainThread();
       return;
     }
-    while (this.queue.length > 0) {
+    while (this.queueHead < this.queue.length) {
       let idle = this.slots.find((s) => !s.busy);
       if (!idle && this.slots.length < this.maxWorkers) {
         idle = this.trySpawnSlot();
@@ -138,7 +174,7 @@ export class CryptoWorkerPool {
         }
         return;
       }
-      const task = this.queue.shift()!;
+      const task = this.shiftQueue()!;
       idle.busy = true;
       idle.current = task;
       try {
@@ -155,7 +191,7 @@ export class CryptoWorkerPool {
     buildReq: (id: number) => WorkerRequest,
     fallback: () => Promise<T>,
   ): Promise<T> {
-    if (this.closed || this.workersDisabled || this.maxWorkers <= 1) {
+    if (this.closed || this.workersDisabled) {
       return fallback();
     }
     if (this.slots.length === 0 && !this.trySpawnSlot()) {
@@ -214,10 +250,11 @@ export class CryptoWorkerPool {
     if (this.closed) return;
     this.closed = true;
     const err = new Error("CryptoWorkerPool closed");
-    for (const task of this.queue) {
-      task.reject(err);
+    for (let i = this.queueHead; i < this.queue.length; i++) {
+      this.queue[i].reject(err);
     }
     this.queue = [];
+    this.queueHead = 0;
     for (const slot of this.slots) {
       if (slot.current) {
         slot.current.reject(err);

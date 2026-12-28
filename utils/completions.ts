@@ -3,6 +3,8 @@ import {
   argDescriptions,
   COMMAND_DESCRIPTIONS,
   COMMANDS,
+  getAliasList,
+  getShortAlias,
   OPTION_SCHEMA,
   SUPPORTED_AUDIO_FORMATS,
   SUPPORTED_BROWSERS,
@@ -11,25 +13,10 @@ import {
   SUPPORTED_FORMATS,
   SUPPORTED_VIDEO_QUALITIES,
   SUPPORTED_WEBHOOK_FORMATS,
+  toKebabCase,
 } from "./constants.ts";
 import { Platform } from "../types/bundle.ts";
 import { TrovePlatform } from "../types/trove.ts";
-
-const CAMEL_TO_KEBAB_RE = /([A-Z])/g;
-
-function toKebabCase(str: string): string {
-  return str.replace(CAMEL_TO_KEBAB_RE, "-$1").toLowerCase();
-}
-
-function getAliasList(key: string): string[] {
-  const schema = OPTION_SCHEMA[key];
-  if (!schema?.alias) return [];
-  return Array.isArray(schema.alias) ? schema.alias : [schema.alias];
-}
-
-function getShortAlias(key: string): string | undefined {
-  return getAliasList(key).find((a) => a.length === 1);
-}
 
 function sanitizeProgramVar(name: string): string {
   return name.replace(/[^a-zA-Z0-9_]/g, "_");
@@ -99,9 +86,15 @@ export function generateShellCompletion(
       const isValueFlag = OPTION_SCHEMA[key]?.type !== "boolean";
       const valPart = valWords
         ? ` -xa "${valWords}"`
-        : key === "downloadFolder"
+        : key === "downloadFolder" ||
+            key === "calibre" ||
+            key === "notInCalibre" ||
+            key === "calibreAutoadd"
         ? ` -xa "(__fish_complete_directories)"`
-        : key === "logFile" || key === "config" || key === "authToken"
+        : key === "logFile" ||
+            key === "config" ||
+            key === "authToken" ||
+            key === "dbSnapshot"
         ? " -rF"
         : isValueFlag
         ? " -r"
@@ -135,9 +128,15 @@ export function generateShellCompletion(
       const isValueFlag = OPTION_SCHEMA[key]?.type !== "boolean";
       const action = valWords
         ? `:value:(${valWords})`
-        : key === "downloadFolder"
+        : key === "downloadFolder" ||
+            key === "calibre" ||
+            key === "notInCalibre" ||
+            key === "calibreAutoadd"
         ? ":folder:_files -/"
-        : key === "logFile" || key === "config" || key === "authToken"
+        : key === "logFile" ||
+            key === "config" ||
+            key === "authToken" ||
+            key === "dbSnapshot"
         ? ":file:_files"
         : isValueFlag
         ? ":value:"
@@ -197,11 +196,11 @@ ${fnName}() {
       COMPREPLY=( $(compgen -W "${valueCompletions.videoQuality}" -- "\${cur}") )
       return 0
       ;;
-    -d|--download-folder)
+    -d|--download-folder|--calibre|--not-in-calibre|--calibre-autoadd)
       COMPREPLY=( $(compgen -d -- "\${cur}") )
       return 0
       ;;
-    --log-file|-c|--config|-t|--auth-token)
+    --log-file|-c|--config|-t|--auth-token|--db-snapshot)
       COMPREPLY=( $(compgen -f -- "\${cur}") )
       return 0
       ;;

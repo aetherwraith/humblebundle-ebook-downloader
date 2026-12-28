@@ -1,12 +1,17 @@
 import { cyan, green, red, yellow } from "@std/fmt/colors";
 import { getExtractedDirPath, isExtractableArchive } from "./archives.ts";
 import {
+  CalibreDiffReport,
+  diffAgainstCalibre,
+  readCalibreLibrary,
+} from "./calibre.ts";
+import {
   getChecksumCacheKey,
   getExpectedApiHashFingerprint,
   hasExpectedHash,
   isHashVerified,
 } from "./checksums.ts";
-import { formatBytes } from "./formatNumbers.ts";
+import { formatBytes, formatTime } from "./formatNumbers.ts";
 import { statFilesBatched, walkExistingFiles } from "./fsWalk.ts";
 import {
   compileItemFilters,
@@ -19,6 +24,11 @@ import {
   progressLog,
   writeRawStdout,
 } from "./progressWrapper.ts";
+import {
+  type RunHistoryRecord,
+  type SqliteCombinedSearchResult,
+  unwrapChecksumsMap,
+} from "./sqliteCatalog.ts";
 import {
   buildAllowedCleanPaths,
   isPathAllowedForClean,
@@ -112,11 +122,23 @@ async function checkItemsExistOnDisk(
 
 export async function printLibraryStats(
   filteredBundles: DownloadInfo[],
-  _checksums: Record<string, Checksums>,
-  _downloadFolder: string,
+  checksums: Record<string, Checksums>,
+  downloadFolder: string,
   totalBundlesCount: number,
   jsonOutput = false,
+  options?: Partial<Options>,
 ): Promise<void> {
+  if (options?.storage) {
+    await printStorageReport(
+      filteredBundles,
+      checksums,
+      downloadFolder,
+      totalBundlesCount,
+      jsonOutput,
+    );
+    return;
+  }
+
   let totalBytes = 0;
   let downloadedBytes = 0;
   let downloadedCount = 0;
@@ -158,6 +180,17 @@ export async function printLibraryStats(
     .sort((a, b) => b[1].count - a[1].count || b[1].bytes - a[1].bytes)
     .slice(0, 10);
 
+  let calibreReport: CalibreDiffReport | undefined;
+  let calibreError: string | undefined;
+  if (options?.calibre) {
+    try {
+      const calibreIdx = readCalibreLibrary(options.calibre);
+      calibreReport = diffAgainstCalibre(filteredBundles, calibreIdx);
+    } catch (err) {
+      calibreError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   if (jsonOutput) {
     writeRawStdout(
       `${
@@ -172,6 +205,20 @@ export async function printLibraryStats(
             missingBytes: Math.max(0, totalBytes - downloadedBytes),
             formats: Object.fromEntries(sortedFormats),
             topPublishers: Object.fromEntries(sortedPublishers),
+            ...(calibreReport
+              ? {
+                calibre: {
+                  libraryDir: calibreReport.calibreLibraryDir,
+                  calibreTotalBooks: calibreReport.calibreTotalBooks,
+                  inCalibreCount: calibreReport.inCalibreCount,
+                  missingFromCalibreCount:
+                    calibreReport.missingFromCalibreCount,
+                  coveragePct: calibreReport.coveragePct,
+                },
+              }
+              : calibreError
+              ? { calibreError }
+              : {}),
           },
           null,
           2,
@@ -199,6 +246,25 @@ export async function printLibraryStats(
     } (${formatBytes(Math.max(0, totalBytes - downloadedBytes))})`,
   );
 
+  if (calibreReport) {
+    console.log(`\n${cyan("--- Calibre Library Coverage ---")}`);
+    console.log(
+      `  Calibre Library:  ${calibreReport.calibreLibraryDir} (${calibreReport.calibreTotalBooks} total books)`,
+    );
+    console.log(
+      `  In Calibre:       ${
+        green(String(calibreReport.inCalibreCount))
+      } / ${calibreReport.matchedItems} (${calibreReport.coveragePct}%)`,
+    );
+    console.log(
+      `  Not in Calibre:   ${
+        yellow(String(calibreReport.missingFromCalibreCount))
+      }`,
+    );
+  } else if (calibreError) {
+    console.log(`\n${yellow(`Calibre check error: ${calibreError}`)}`);
+  }
+
   if (sortedFormats.length > 0) {
     console.log(`\n${cyan("--- Breakdown by Format ---")}`);
     for (const [fmt, info] of sortedFormats) {
@@ -219,6 +285,304 @@ export async function printLibraryStats(
         } items (${formatBytes(info.bytes)})`,
       );
     }
+  }
+  console.log("");
+}
+
+/**
+ * Storage footprint audit (`stats --storage`): breaks down actual local disk usage
+ * and catalog footprint by bundle, publisher, format, and potential overlap/duplicate bloat.
+ */
+export async function printStorageReport(
+  filteredBundles: DownloadInfo[],
+  checksums: Record<string, Checksums>,
+  downloadFolder: string,
+  totalBundlesCount: number,
+  jsonOutput = false,
+): Promise<void> {
+  const paths = filteredBundles.map((d) => d.filePath);
+  const statMap = await statFilesBatched(paths);
+  const rawChecksums = unwrapChecksumsMap(checksums);
+
+  let catalogBytes = 0;
+  let localBytes = 0;
+  let localCount = 0;
+  let embeddedCbzCount = 0;
+  let duplicateHashCount = 0;
+  let duplicateHashBytes = 0;
+  const seenContentHashes = new Set<string>();
+  const byBundle = new Map<
+    string,
+    { count: number; localCount: number; bytes: number; localBytes: number }
+  >();
+  const byPublisher = new Map<
+    string,
+    { count: number; localBytes: number; bytes: number }
+  >();
+  const byFormat = new Map<
+    string,
+    { count: number; localBytes: number; bytes: number }
+  >();
+
+  for (const item of filteredBundles) {
+    const apiSize = item.file_size ?? 0;
+    catalogBytes += apiSize;
+    const st = statMap.get(item.filePath);
+    const onDiskSize = st?.isFile ? st.size : 0;
+    if (onDiskSize > 0) {
+      localCount++;
+      localBytes += onDiskSize;
+    }
+
+    const ck = getChecksumCacheKey(
+      item.filePath,
+      item.fileName,
+      downloadFolder,
+    );
+    const cached = rawChecksums[ck];
+    if (cached?.embeddedComicInfo) embeddedCbzCount++;
+
+    const hashId = (cached?.sha1 || item.sha1 || cached?.md5 || item.md5 || "")
+      .trim()
+      .toLowerCase();
+    if (hashId && onDiskSize > 0) {
+      if (seenContentHashes.has(hashId)) {
+        duplicateHashCount++;
+        duplicateHashBytes += onDiskSize;
+      } else {
+        seenContentHashes.add(hashId);
+      }
+    }
+
+    const bKey = item.bundle || item.gameKey;
+    const bEnt = byBundle.get(bKey) ?? {
+      count: 0,
+      localCount: 0,
+      bytes: 0,
+      localBytes: 0,
+    };
+    bEnt.count++;
+    bEnt.bytes += apiSize;
+    if (onDiskSize > 0) {
+      bEnt.localCount++;
+      bEnt.localBytes += onDiskSize;
+    }
+    byBundle.set(bKey, bEnt);
+
+    const pKey = item.publisher || "Unknown Publisher";
+    const pEnt = byPublisher.get(pKey) ?? { count: 0, localBytes: 0, bytes: 0 };
+    pEnt.count++;
+    pEnt.bytes += apiSize;
+    pEnt.localBytes += onDiskSize;
+    byPublisher.set(pKey, pEnt);
+
+    const fKey = item.structName.toUpperCase();
+    const fEnt = byFormat.get(fKey) ?? { count: 0, localBytes: 0, bytes: 0 };
+    fEnt.count++;
+    fEnt.bytes += apiSize;
+    fEnt.localBytes += onDiskSize;
+    byFormat.set(fKey, fEnt);
+  }
+
+  const topBundles = [...byBundle.entries()]
+    .sort((a, b) =>
+      (b[1].localBytes || b[1].bytes) - (a[1].localBytes || a[1].bytes)
+    )
+    .slice(0, 15);
+  const topPublishers = [...byPublisher.entries()]
+    .sort((a, b) =>
+      (b[1].localBytes || b[1].bytes) - (a[1].localBytes || a[1].bytes)
+    )
+    .slice(0, 10);
+  const sortedFormats = [...byFormat.entries()].sort(
+    (a, b) => (b[1].localBytes || b[1].bytes) - (a[1].localBytes || a[1].bytes),
+  );
+
+  if (jsonOutput) {
+    writeRawStdout(
+      `${
+        JSON.stringify(
+          {
+            totalBundles: totalBundlesCount,
+            matchedItems: filteredBundles.length,
+            localCount,
+            catalogBytes,
+            localBytes,
+            embeddedCbzCount,
+            duplicateHashCount,
+            duplicateHashBytes,
+            formats: Object.fromEntries(sortedFormats),
+            topBundles: Object.fromEntries(topBundles),
+            topPublishers: Object.fromEntries(topPublishers),
+          },
+          null,
+          2,
+        )
+      }\n`,
+    );
+    return;
+  }
+
+  console.log(`\n${cyan("=== Storage Footprint Audit ===")}`);
+  console.log(
+    `  Local Disk Footprint: ${
+      green(formatBytes(localBytes))
+    } (${localCount}/${filteredBundles.length} items on disk)`,
+  );
+  console.log(
+    `  Full Catalog Size:    ${
+      yellow(formatBytes(catalogBytes))
+    } across ${totalBundlesCount} bundles`,
+  );
+  if (embeddedCbzCount > 0) {
+    console.log(`  Embedded ComicInfo:   ${embeddedCbzCount} CBZ archive(s)`);
+  }
+  if (duplicateHashCount > 0) {
+    console.log(
+      `  Cross-Bundle Overlap: ${
+        yellow(String(duplicateHashCount))
+      } duplicate file(s) (${
+        formatBytes(duplicateHashBytes)
+      }; run \`duplicates --dedup-disk\`)`,
+    );
+  }
+
+  if (sortedFormats.length > 0) {
+    console.log(`\n${cyan("--- Storage by Format ---")}`);
+    for (const [fmt, info] of sortedFormats) {
+      console.log(
+        `  ${fmt.padEnd(12)} : ${
+          formatBytes(info.localBytes).padStart(10)
+        } on disk / ${
+          formatBytes(info.bytes).padStart(10)
+        } catalog (${info.count} items)`,
+      );
+    }
+  }
+
+  if (topBundles.length > 0) {
+    console.log(`\n${cyan("--- Largest Bundles ---")}`);
+    for (const [name, info] of topBundles) {
+      console.log(
+        `  ${name.slice(0, 38).padEnd(38)} : ${
+          formatBytes(info.localBytes || info.bytes).padStart(10)
+        } (${info.localCount}/${info.count} local)`,
+      );
+    }
+  }
+
+  if (topPublishers.length > 0) {
+    console.log(`\n${cyan("--- Largest Publishers ---")}`);
+    for (const [pub, info] of topPublishers) {
+      console.log(
+        `  ${pub.slice(0, 30).padEnd(30)} : ${
+          formatBytes(info.localBytes || info.bytes).padStart(10)
+        } (${info.count} items)`,
+      );
+    }
+  }
+  console.log("");
+}
+
+/**
+ * Prints recent command run history from SQLite `run_history` (`history` command).
+ */
+export function printRunHistory(
+  records: RunHistoryRecord[],
+  jsonOutput = false,
+): void {
+  if (jsonOutput) {
+    writeRawStdout(`${JSON.stringify(records, null, 2)}\n`);
+    return;
+  }
+  console.log(`\n${cyan(`=== Recent Run History (${records.length}) ===`)}`);
+  if (records.length === 0) {
+    console.log("  No recorded runs yet.\n");
+    return;
+  }
+  for (const r of records) {
+    const status = r.exitCode === 0
+      ? green("OK  ")
+      : red(`E${String(r.exitCode).padEnd(3)}`);
+    const when = r.startedAt.replace("T", " ").slice(0, 19);
+    const dur = formatTime(r.durationMs / 1000);
+    const bytes = r.downloadedBytes > 0
+      ? ` (${formatBytes(r.downloadedBytes)})`
+      : "";
+    const failedStr = r.failed > 0 ? ` | ${red(`${r.failed} failed`)}` : "";
+    console.log(
+      `  ${when} | ${status} | ${r.command.padEnd(14)} | ${dur.padStart(6)} | ${
+        String(r.downloaded).padStart(5)
+      } items${bytes}${failedStr}`,
+    );
+  }
+  console.log("");
+}
+
+/**
+ * Formats fast SQLite FTS5 `searchAll` output (`items_fts` + `unredeemed_keys_fts`)
+ * with the same shape as `printSearchResults`.
+ */
+export function printSqliteSearchResults(
+  result: SqliteCombinedSearchResult,
+  query: string,
+  jsonOutput = false,
+): void {
+  const combined: SearchResultEntry[] = [
+    ...result.items.map((i) => ({
+      kind: "download" as const,
+      bundle: i.bundleTitle,
+      gameKey: i.gamekey,
+      date: formatIsoDate(i.created),
+      product: i.name,
+      platforms: i.platform ? i.platform.split(",").filter(Boolean) : [],
+      formats: i.formats ? i.formats.split(",").filter(Boolean) : [],
+      bytes: i.fileSize,
+    })),
+    ...result.keys.map((k) => ({
+      kind: "key" as const,
+      bundle: k.bundleTitle,
+      gameKey: k.gamekey,
+      date: formatIsoDate(k.created),
+      product: k.keyName,
+      platforms: [k.platform || "key"],
+      formats: [],
+      bytes: 0,
+    })),
+  ];
+
+  if (jsonOutput) {
+    writeRawStdout(`${JSON.stringify(combined, null, 2)}\n`);
+    return;
+  }
+
+  console.log(
+    `\n${
+      cyan(
+        `=== Search Results${
+          query ? ` for "${query}"` : ""
+        } (${combined.length}) ===`,
+      )
+    }`,
+  );
+  if (combined.length === 0) {
+    console.log("  No matching products or keys found.\n");
+    return;
+  }
+  for (let i = 0; i < combined.length; i++) {
+    const r = combined[i];
+    const rawTag = r.kind === "key" ? "[KEY]" : `#${i + 1}`;
+    const paddedTag = r.kind === "key"
+      ? yellow(rawTag.padEnd(6))
+      : green(rawTag.padEnd(6));
+    const detail = r.kind === "key"
+      ? "unredeemed key"
+      : `${r.formats.join(", ") || r.platforms.join(", ")} | ${
+        formatBytes(r.bytes)
+      }`;
+    console.log(
+      `  ${paddedTag} | ${r.product} (${detail}) — ${r.bundle} [${r.gameKey}]`,
+    );
   }
   console.log("");
 }
@@ -262,9 +626,19 @@ export async function printBundlesList(
   options?: Partial<Options>,
 ): Promise<void> {
   const filters = options ? compileItemFilters(options) : undefined;
-  const visibleBundles = filters
+  let visibleBundles = filters
     ? bundles.filter((b) => bundleMatchesFilters(b, filters))
     : bundles;
+
+  let calibreMissingByGameKey: Map<string, number> | undefined;
+  if (options?.notInCalibre) {
+    const calibreIdx = readCalibreLibrary(options.notInCalibre);
+    const diff = diffAgainstCalibre(filteredBundles, calibreIdx);
+    calibreMissingByGameKey = diff.bundlesMissingItems;
+    visibleBundles = visibleBundles.filter((b) =>
+      (calibreMissingByGameKey!.get(b.gamekey) ?? 0) > 0
+    );
+  }
 
   const selectedFields = options?.field?.filter(Boolean) ?? [];
   // Skip thousands of disk `stat()` calls when `--field` doesn't request `downloaded`
@@ -313,6 +687,9 @@ export async function printBundlesList(
       choicesRemaining: b.choices_remaining ?? 0,
       claimed,
       unmigratedLegacy: isUnmigratedLegacyBundle(b),
+      ...(calibreMissingByGameKey
+        ? { missingFromCalibre: calibreMissingByGameKey.get(b.gamekey) ?? 0 }
+        : {}),
     };
   });
 
@@ -392,10 +769,14 @@ export async function printBundlesList(
     const legacyBadge = r.unmigratedLegacy
       ? ` ${cyan("[Unmigrated Legacy]")}`
       : "";
+    const calibreBadge =
+      "missingFromCalibre" in r && typeof r.missingFromCalibre === "number"
+        ? ` ${yellow(`[${r.missingFromCalibre} not in Calibre]`)}`
+        : "";
     console.log(
       `  ${r.date} | ${r.gameKey.padEnd(16)} | ${statusColor(statusStr)} (${
         formatBytes(r.bytes).padStart(9)
-      }) | ${r.name}${choiceBadge}${legacyBadge}`,
+      }) | ${r.name}${choiceBadge}${legacyBadge}${calibreBadge}`,
     );
   }
   console.log("");
@@ -1012,13 +1393,14 @@ export async function computeAndPrintDiff(
       item.fileName,
       options.downloadFolder,
     );
-    const cached = checksums[cacheKey];
+    const cached = unwrapChecksumsMap(checksums)[cacheKey];
     if (cached && hasExpectedHash(item)) {
       const expectedFp = getExpectedApiHashFingerprint(item);
       const isEmbeddedCbz = cached.embeddedComicInfo === true &&
         (!cached.originalApiHash || cached.originalApiHash === expectedFp);
       const skipRecordedMismatch = Boolean(
-        cached.hashErrors &&
+        !options.strictChecksums &&
+          cached.hashErrors &&
           cached.hashErrors > 0 &&
           cached.acceptedApiMismatch !== false &&
           (!cached.failedApiHash || cached.failedApiHash === expectedFp),
@@ -1164,6 +1546,11 @@ export function printRunSummary(totals: Totals, jsonOutput = false): void {
   if (totals.skippedDownloads) {
     console.log(
       `Skipped (Budget):    ${yellow(totals.skippedDownloads.toString())}`,
+    );
+  }
+  if (totals.skippedFresh) {
+    console.log(
+      `Skipped (Fresh):     ${cyan(totals.skippedFresh.toString())}`,
     );
   }
   if (totals.hashErrors > 0) {

@@ -417,6 +417,9 @@ export function expandFormatPreferences(formats: string[]): string[] {
  * @param format Raw format string
  * @returns Canonical format string
  */
+const FORMAT_PARENS_RE =
+  /^\.?(cbz|cbr|cb7|cbt|cba|epub|pdf|mobi|azw3)\s*\(([^)]+)\)$/;
+
 export function normalizeFormat(format: string): string {
   const lower = format.trim().toLowerCase();
   switch (lower) {
@@ -425,14 +428,28 @@ export function normalizeFormat(format: string): string {
     case ".cb7":
     case ".cbt":
     case ".cba":
+    case ".epub":
+    case ".pdf":
+    case ".mobi":
+    case ".azw3":
       return lower.slice(1);
     case "pdf (hq)":
     case "pdf (hd)":
       return "pdf_hd";
     case "download":
       return "pdf";
-    default:
+    default: {
+      const m = FORMAT_PARENS_RE.exec(lower);
+      if (m) {
+        const base = m[1];
+        const qual = m[2].trim();
+        if (base === "pdf" && (qual === "hd" || qual === "hq")) {
+          return "pdf_hd";
+        }
+        return base;
+      }
       return lower;
+    }
   }
 }
 
@@ -1140,8 +1157,20 @@ export function formatHumanFilename(
   suffix = "",
   fallback = "file",
 ): string {
-  const safeSuffix = suffix ? sanitizeFilename(suffix) : "";
   const safeBase = sanitizeFilename(baseTitle) || fallback;
+  const extBytes = textEncoder.encode(ext).length;
+  // Cap suffix length so extreme suffixes can never push the file extension past 255 bytes
+  const maxSuffixBytes = Math.max(0, 255 - extBytes - 32);
+  let safeSuffix = suffix ? sanitizeFilename(suffix) : "";
+  if (safeSuffix && textEncoder.encode(safeSuffix).length > maxSuffixBytes) {
+    const closingParen = safeSuffix.endsWith(")") ? ")" : "";
+    const budget = Math.max(0, maxSuffixBytes - closingParen.length);
+    safeSuffix = budget > 0
+      ? `${
+        sanitizeFilename(truncateUtf8Bytes(safeSuffix, budget))
+      }${closingParen}`
+      : "";
+  }
   const suffixAndExt = `${safeSuffix}${ext}`;
   const tailBytes = textEncoder.encode(suffixAndExt).length;
   const maxBaseBytes = Math.max(1, 255 - tailBytes);

@@ -753,3 +753,83 @@ Deno.test("downloadItems - fails fast on permanent HTTP 404 without wasting retr
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
 });
+
+Deno.test("verifyItems - supports --older-than incremental scrubbing and stamps lastVerifiedAt", async () => {
+  const dir = await Deno.makeTempDir();
+  const progress = new MultiBarWrapper({ quietTerminal: true });
+  try {
+    const freshPath = join(dir, "fresh.epub");
+    const stalePath = join(dir, "stale.epub");
+    await Deno.writeTextFile(freshPath, "Hello World");
+    await Deno.writeTextFile(stalePath, "Hello World");
+    const validSha1 = "0a4d55a8d778e5022fab701977c5d840bbc486d0";
+
+    const checksums: Record<string, Checksums> = {
+      "fresh.epub": {
+        sha1: validSha1,
+        verifiedSize: 11,
+        lastVerifiedAt: Date.now() - 60_000, // verified 1m ago
+      },
+      "stale.epub": {
+        sha1: validSha1,
+        verifiedSize: 11,
+        lastVerifiedAt: Date.now() - 40 * 86_400_000, // verified 40d ago
+      },
+    };
+    const items: DownloadInfo[] = [
+      {
+        name: "Fresh",
+        bundle: "B",
+        gameKey: "gk",
+        machineName: "fresh",
+        fileName: "fresh.epub",
+        downloadPath: dir,
+        filePath: freshPath,
+        url: new URL("https://example.com/fresh.epub"),
+        structName: "EPUB",
+        sha1: validSha1,
+        date: new Date("2026-01-01T00:00:00Z"),
+      },
+      {
+        name: "Stale",
+        bundle: "B",
+        gameKey: "gk",
+        machineName: "stale",
+        fileName: "stale.epub",
+        downloadPath: dir,
+        filePath: stalePath,
+        url: new URL("https://example.com/stale.epub"),
+        structName: "EPUB",
+        sha1: validSha1,
+        date: new Date("2026-01-01T00:00:00Z"),
+      },
+    ];
+    const totals = makeTotals();
+    const queues: Queues = {
+      fileCheck: newQueue(2),
+      orderInfo: newQueue(1),
+      downloads: newQueue(1),
+    };
+    verifyItems(
+      items,
+      progress,
+      checksums,
+      queues,
+      totals,
+      undefined,
+      { downloadFolder: dir, olderThan: "30d" } as Options,
+      false,
+    );
+    await queues.fileCheck.done();
+
+    assertEquals(totals.skippedFresh, 1);
+    assertEquals(totals.doneDownloads, 1);
+    assertEquals(totals.checksums, 1);
+    assert(
+      (checksums["stale.epub"]?.lastVerifiedAt ?? 0) > Date.now() - 60_000,
+    );
+  } finally {
+    progress.stop();
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});

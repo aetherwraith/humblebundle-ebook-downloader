@@ -276,5 +276,89 @@ Deno.test("opdsServer - serves HTML index, OPDS 1.2 feed with local covers & ?q=
       ).status,
       200,
     );
+
+    // 10. CSRF protection, /api/history, /covers/<idx>, and live refresh callback
+    let refreshFn: ((next: DownloadInfo[]) => Promise<void>) | undefined;
+    const { writeStoredZip } = await import("../../utils/zipReader.ts");
+    const cbzPath = join(bundleDir, "Comic.cbz");
+    await writeStoredZip(cbzPath, [
+      { name: "001.jpg", data: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]) },
+    ]);
+    const cbzItem: DownloadInfo = {
+      ...items[0],
+      name: "Comic Issue 1",
+      fileName: "Comic.cbz",
+      filePath: cbzPath,
+      structName: "CBZ",
+    };
+    const csrfHandler = createOpdsHttpHandler([cbzItem], dir, new Map(), {
+      enableUi: true,
+      onStartJob: () => Promise.resolve({ ok: true, message: "ok" }),
+      getRunHistory: () => [
+        {
+          id: 1,
+          command: "verify",
+          startedAt: "2026-01-01T00:00:00Z",
+          finishedAt: "2026-01-01T00:00:05Z",
+          durationMs: 5000,
+          exitCode: 0,
+          bundles: 1,
+          downloaded: 1,
+          downloadedBytes: 0,
+          failed: 0,
+        },
+      ],
+      onRegisterRefresh: (fn) => {
+        refreshFn = fn;
+      },
+    });
+
+    // Cross-origin POST /api/jobs must be rejected with 403
+    const evilOrigin = await csrfHandler(
+      new Request("http://127.0.0.1:8080/api/jobs", {
+        method: "POST",
+        headers: {
+          origin: "https://evil.example",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ action: "verify" }),
+      }),
+    );
+    assertEquals(evilOrigin.status, 403);
+
+    // Non-JSON Content-Type on POST /api/jobs blocked (CSRF form guard)
+    const formCsrf = await csrfHandler(
+      new Request("http://127.0.0.1:8080/api/jobs", {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: JSON.stringify({ action: "verify" }),
+      }),
+    );
+    assertEquals(formCsrf.status, 403);
+
+    // GET /api/history returns run_history rows
+    const histRes = await csrfHandler(
+      new Request("http://127.0.0.1:8080/api/history"),
+    );
+    assertEquals(histRes.status, 200);
+    const histJson = await histRes.json();
+    assertEquals(histJson.length, 1);
+    assertEquals(histJson[0].command, "verify");
+
+    // On-the-fly CBZ cover extraction at /covers/0
+    const coverRes = await csrfHandler(
+      new Request("http://127.0.0.1:8080/covers/0"),
+    );
+    assertEquals(coverRes.status, 200);
+    assertEquals(coverRes.headers.get("content-type"), "image/jpeg");
+    assertEquals((await coverRes.bytes()).byteLength, 4);
+
+    // Live refresh updates catalog & allowlist dynamically
+    assert(Boolean(refreshFn));
+    await refreshFn!([items[0], cbzItem]);
+    const refreshedStatus = await (await csrfHandler(
+      new Request("http://127.0.0.1:8080/api/status"),
+    )).json();
+    assertEquals(refreshedStatus.items, 2);
   });
 });

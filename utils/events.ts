@@ -25,10 +25,13 @@ export type SyncEvent =
   }
   | {
     type: "transfer:progress";
-    fileName: string;
+    fileName?: string;
     bytesDone: number;
     bytesTotal: number;
-    resumed: boolean;
+    resumed?: boolean;
+    active?: number;
+    bytesPerSec?: number;
+    failed?: number;
   }
   | {
     type: "transfer:complete";

@@ -1,18 +1,26 @@
 import { newQueue } from "@henrygd/queue";
 import { delay } from "@std/async/delay";
 import { parseArgs } from "@std/cli/parse-args";
-import { WalkEntry } from "@std/fs/walk";
+import { red } from "@std/fmt/colors";
 import { resolve } from "@std/path";
 
-import { readCookiesFromBrowser } from "./utils/browserCookies.ts";
 import {
-  checksum,
-  getChecksumCacheKey,
-  pruneMissingChecksums,
-} from "./utils/checksums.ts";
+  runCalibreImportCommand,
+  runCbr2CbzCommand,
+  runChecksumsCommand,
+  runCleanupTrashCommand,
+  runDuplicatesCommand,
+  runHistoryCommand,
+  runRestoreTrashCommand,
+  runSidecarsCommand,
+} from "./commands/maintenance.ts";
+import { runServeCommand } from "./commands/serve.ts";
+import { readCookiesFromBrowser } from "./utils/browserCookies.ts";
+import { importToCalibre } from "./utils/calibre.ts";
 import { generateShellCompletion } from "./utils/completions.ts";
 import {
   AuthError,
+  CliOptionError,
   COMMAND_SCHEMA,
   COMMANDS,
   CommandSchemaEntry,
@@ -20,22 +28,16 @@ import {
   logFileName,
   parseOptions,
 } from "./utils/constants.ts";
-import {
-  exportChecksumManifests,
-  findAndDedupDuplicates,
-} from "./utils/dedup.ts";
+import { exportChecksumManifests } from "./utils/dedup.ts";
 import { MOUNT_SENTINEL_FILE, runDoctorDiagnostics } from "./utils/doctor.ts";
 import {
   cleanupActivePartFilesSync,
   clearExtractionQueue,
-  createChecksumFlusher,
   downloadItems,
-  recordEmbeddedCbzChecksum,
   verifyItems,
   waitForExtractions,
 } from "./utils/download.ts";
 import {
-  CallbackEventSink,
   createRunContext,
   EventSink,
   NullEventSink,
@@ -48,11 +50,7 @@ import {
   ensureDirCached,
   readJsonFile,
 } from "./utils/fsStore.ts";
-import {
-  deleteEmptyFolders,
-  statFilesBatched,
-  walkExistingFiles,
-} from "./utils/fsWalk.ts";
+import { deleteEmptyFolders } from "./utils/fsWalk.ts";
 import {
   hasSubsetFilter,
   parseCookieExpiry,
@@ -60,12 +58,8 @@ import {
   parseDurationMs,
   parseItemIndexRanges,
 } from "./utils/generic.ts";
-import { applyPostDownloadSidecars, runShellHook } from "./utils/hooks.ts";
-import {
-  exportCatalog,
-  serveOpdsCatalog,
-  UiJobAction,
-} from "./utils/opdsServer.ts";
+import { runShellHook } from "./utils/hooks.ts";
+import { exportCatalog } from "./utils/opdsServer.ts";
 import {
   checkOptions,
   getDetectedBrowserCookieError,
@@ -73,6 +67,7 @@ import {
   getDetectedCookieFilePath,
   handleUnknownCliArg,
   isOptionExplicitlySet,
+  usage,
 } from "./utils/options.ts";
 import {
   filterAudio,
@@ -89,6 +84,7 @@ import {
   printLibraryStats,
   printRunSummary,
   printSearchResults,
+  printSqliteSearchResults,
   printUnclaimedReport,
 } from "./utils/reports.ts";
 import {
@@ -102,7 +98,7 @@ import {
   openLibraryStateStore,
   SQLITE_CATALOG_FILENAME,
 } from "./utils/sqliteCatalog.ts";
-import { clean, pruneTrash, restoreTrash } from "./utils/trashAndClean.ts";
+import { clean } from "./utils/trashAndClean.ts";
 import { filterTroves } from "./utils/troves.ts";
 import {
   checkAuthStatus,
@@ -111,6 +107,7 @@ import {
   getAllTroves,
   setDefaultHttpRetries,
   setDefaultHttpTimeoutSeconds,
+  setWebStateStore,
 } from "./utils/web.ts";
 import {
   sendAlertWebhook,
@@ -629,6 +626,9 @@ async function runCycle(
   watchCycle = 1,
   sink: EventSink = new NullEventSink(),
 ): Promise<number> {
+  const startedAtIso = new Date().toISOString();
+  const startedPerfMs = performance.now();
+
   const queues: Queues = {
     fileCheck: newQueue(options.parallel),
     orderInfo: newQueue(Math.max(1, Math.min(options.parallel, 5))),
@@ -672,6 +672,17 @@ async function runCycle(
     logFilePath: resolvedLogFile,
     quietTerminal: Boolean(options.json || isMachineReadableFieldOutput),
   });
+  // Forward progress.log() to EventSink (e.g. serve --ui SSE live stream) when subscribed
+  if (!(sink instanceof NullEventSink)) {
+    const origLog = progress.log.bind(progress);
+    progress.log = (...msgs: unknown[]) => {
+      origLog(...msgs);
+      const text = msgs
+        .map((m) => (typeof m === "string" ? m : String(m)))
+        .join(" ");
+      sink.emit({ type: "log", level: "info", message: text });
+    };
+  }
   activeProgress = progress;
 
   sink.emit({ type: "cycle:start", command, cycle: watchCycle });
@@ -686,6 +697,7 @@ async function runCycle(
   const stateStore = shouldOpenStateStore
     ? await openLibraryStateStore(options.downloadFolder)
     : undefined;
+  setWebStateStore(stateStore);
 
   const shouldSkipChecksumLoad = Boolean(
     behavior.skipChecksumLoad && !options.exportSums,
@@ -752,152 +764,27 @@ async function runCycle(
 
   try {
     if (command === COMMANDS.cleanupTrash) {
-      const removed = await pruneTrash(
-        options.downloadFolder,
-        options.trashMaxAge,
-        Boolean(options.dryRun),
-        progress,
-      );
-      totals.removedFiles += removed;
-      progress.log(
-        `${
-          options.dryRun ? "[Dry Run] Would remove" : "Removed"
-        } ${removed} file(s) from .trash`,
-      );
+      await runCleanupTrashCommand(options, totals, progress, stateStore);
     } else if (command === COMMANDS.restoreTrash) {
-      const { restored, skipped } = await restoreTrash(
-        options.downloadFolder,
-        options,
-        progress,
-      );
-      if (options.json) {
-        writeRawStdout(
-          `${
-            JSON.stringify(
-              { restored, skipped, dryRun: Boolean(options.dryRun) },
-              null,
-              2,
-            )
-          }\n`,
-        );
-        printedJson = true;
-      } else {
-        progress.log(
-          `${
-            options.dryRun ? "[Dry Run] Would restore" : "Restored"
-          } ${restored} file(s) from .trash${
-            skipped > 0 ? ` (${skipped} skipped)` : ""
-          }`,
-        );
-      }
+      const res = await runRestoreTrashCommand(options, progress, stateStore);
+      printedJson = res.printedJson;
     } else if (command === COMMANDS.duplicates) {
-      progress.stop();
-      await findAndDedupDuplicates(
-        checksums,
-        options.downloadFolder,
-        options,
-        progress,
-      );
-      if (options.json) printedJson = true;
+      const res = await runDuplicatesCommand(checksums, options, progress);
+      printedJson = res.printedJson;
+    } else if (command === COMMANDS.history) {
+      const res = runHistoryCommand(options, progress, stateStore);
+      printedJson = res.printedJson;
     } else if (command === COMMANDS.checksums) {
-      progress.log(
-        `Calculating checksums of all files in ${options.downloadFolder}`,
-      );
-      const checksumProgress = progress.create(0, 0, {
-        file: "File Hash Queue",
-      });
-      const maybeFlushChecksums = createChecksumFlusher(
+      await runChecksumsCommand(
         options,
         checksums,
+        queues,
+        totals,
+        progress,
+        signal,
+        workerPool,
         stateStore,
       );
-
-      const seenCacheKeys = new Set<string>();
-      const processFile = (file: WalkEntry) => {
-        checksumProgress.setTotal(checksumProgress.getTotal() + 1);
-        const cacheKey = getChecksumCacheKey(
-          file.path,
-          file.name,
-          options.downloadFolder,
-        );
-        queues.fileCheck.add(async () => {
-          try {
-            if (signal.aborted) return;
-            const existing = checksums[cacheKey];
-            const st = await Deno.stat(file.path);
-            seenCacheKeys.add(cacheKey);
-            if (
-              !options.update &&
-              existing?.sha1 &&
-              existing?.md5 &&
-              (existing.verifiedSize === undefined ||
-                existing.verifiedSize === st.size) &&
-              (existing.verifiedMtime === undefined ||
-                !st.mtime ||
-                existing.verifiedMtime === st.mtime.getTime())
-            ) {
-              if (
-                existing.verifiedSize === undefined ||
-                (existing.verifiedMtime === undefined && st.mtime)
-              ) {
-                checksums[cacheKey] = {
-                  ...existing,
-                  verifiedSize: st.size,
-                  ...(st.mtime ? { verifiedMtime: st.mtime.getTime() } : {}),
-                };
-              }
-              return;
-            }
-
-            const computed = workerPool
-              ? await workerPool.hashFile(file.path, st.size, {
-                sha1: true,
-                md5: true,
-              })
-              : await checksum(file.path, progress, st.size);
-            checksums[cacheKey] = {
-              sha1: computed.sha1,
-              md5: computed.md5,
-              verifiedSize: st.size,
-              ...(st.mtime ? { verifiedMtime: st.mtime.getTime() } : {}),
-            };
-            totals.checksums++;
-            await maybeFlushChecksums();
-          } catch (err) {
-            progress.debug(
-              `Skipping checksum for ${file.path}: ${
-                err instanceof Error ? err.message : String(err)
-              }`,
-            );
-          } finally {
-            checksumProgress.increment();
-          }
-        })?.catch(() => {});
-      };
-
-      for await (const file of walkExistingFiles(options)) {
-        if (signal.aborted) break;
-        processFile(file);
-      }
-
-      if (options.prune && !signal.aborted) {
-        await queues.fileCheck.done();
-        if (!signal.aborted) {
-          const pruned = await pruneMissingChecksums(
-            checksums,
-            options.downloadFolder,
-            Boolean(options.dryRun),
-            progress,
-            seenCacheKeys,
-          );
-          totals.removedChecksums += pruned;
-          progress.log(
-            `${
-              options.dryRun ? "[Dry Run] Would prune" : "Pruned"
-            } ${pruned} stale checksum entry(ies)`,
-          );
-        }
-      }
     } else {
       let printedDiffJson = false;
       let previousBundlesForDiff: Bundle[] = [];
@@ -910,7 +797,7 @@ async function runCycle(
             "troves.json",
           )) || []);
         const prevList = Array.isArray(previousTroves) ? previousTroves : [];
-        const troves = await getAllTroves(options);
+        const troves = await getAllTroves(options, stateStore);
         allTroves = troves;
         totals.bundles = troves.length;
 
@@ -987,7 +874,10 @@ async function runCycle(
           : allBundles;
         if (command !== COMMANDS.unclaimed && command !== COMMANDS.search) {
           if (
-            command === COMMANDS.ebooks || command === COMMANDS.cleanupEbooks
+            command === COMMANDS.ebooks ||
+            command === COMMANDS.cleanupEbooks ||
+            command === COMMANDS.calibreImport ||
+            command === COMMANDS.cbr2cbz
           ) {
             filteredBundles = filterEbooks(
               bundlesForFilter,
@@ -1142,6 +1032,22 @@ async function runCycle(
       }
 
       if (command === COMMANDS.export) {
+        if (options.dbSnapshot) {
+          if (options.dryRun) {
+            progress.log(
+              `[Dry Run] Would export portable SQLite snapshot to ${
+                resolve(options.dbSnapshot)
+              }`,
+            );
+          } else if (stateStore) {
+            const dest = await stateStore.exportSnapshot(options.dbSnapshot);
+            progress.log(`Exported portable SQLite snapshot to ${dest}`);
+          } else {
+            progress.log(
+              "Warning: Cannot export --db-snapshot because library.db is not initialized.",
+            );
+          }
+        }
         if (options.dryRun) {
           progress.log(
             `[Dry Run] Would export ${filteredBundles.length} items to catalog.json, catalog.csv${
@@ -1159,212 +1065,65 @@ async function runCycle(
           );
         }
       } else if (command === COMMANDS.serve) {
-        progress.stop();
-        // Close read store before serving so UI-triggered jobs can acquire write lock cleanly
-        stateStore?.close();
-        activeState.stateStore = undefined;
-
-        const eventSink = new CallbackEventSink();
-        let activeJobCtrl: AbortController | undefined;
-        let activeJobAction: UiJobAction | undefined;
-
-        const startUiJob = (
-          action: UiJobAction,
-        ): Promise<{ ok: boolean; message: string }> => {
-          if (activeJobCtrl && !activeJobCtrl.signal.aborted) {
-            return Promise.resolve({
-              ok: false,
-              message: `Job "${activeJobAction}" is already running`,
-            });
-          }
-          const mappedCmd = action === "sync" ? COMMANDS.ebooks : action;
-          const mappedBehavior = COMMAND_SCHEMA[mappedCmd] ??
-            { description: "" };
-          const jobCtrl = new AbortController();
-          const combinedSignal = AbortSignal.any([signal, jobCtrl.signal]);
-          activeJobCtrl = jobCtrl;
-          activeJobAction = action;
-
-          // Reload cookie.txt if user updated cookies via Web UI before starting sync
-          const runJob = async () => {
-            let jobOptions = { ...options, command: mappedCmd };
-            try {
-              const uiCookie = await Deno.readTextFile(
-                resolve(options.downloadFolder, "cookie.txt"),
-              );
-              const header = parseCookieInput(uiCookie);
-              if (header) jobOptions = { ...jobOptions, authToken: header };
-            } catch {
-              // keep existing token
-            }
-            if (action === "sync") {
-              jobOptions = { ...jobOptions, update: true };
-            }
-            const jobState: ActiveCycleState = {};
-            try {
-              const exitCode = await runCycle(
-                jobOptions,
-                mappedCmd,
-                mappedBehavior,
-                combinedSignal,
-                jobState,
-                1,
-                eventSink,
-              );
-              eventSink.emit({
-                type: "cycle:complete",
-                command: mappedCmd,
-                totals: jobState.totals ?? totals,
-                exitCode,
-              });
-            } catch (err) {
-              eventSink.emit({
-                type: "log",
-                level: "error",
-                message: `Job ${action} failed: ${
-                  err instanceof Error ? err.message : String(err)
-                }`,
-              });
-            } finally {
-              if (activeJobCtrl === jobCtrl) {
-                activeJobCtrl = undefined;
-                activeJobAction = undefined;
-              }
-            }
-          };
-
-          void runJob();
-          return Promise.resolve({
-            ok: true,
-            message: `Started ${action} job`,
-          });
-        };
-
-        await serveOpdsCatalog(
+        return await runServeCommand({
           filteredBundles,
-          options.downloadFolder,
           options,
+          totals,
+          progress,
           signal,
-          {
-            onSubscribeEvents: (listener) => eventSink.subscribe(listener),
-            onCookiesUpdated: (cookiePath) => {
-              eventSink.emit({
-                type: "log",
-                level: "info",
-                message: `Cookies updated via Web UI (${cookiePath})`,
-              });
-            },
-            onStartJob: startUiJob,
-            onCancelJob: () => {
-              if (!activeJobCtrl) {
-                return { ok: false, message: "No active job to cancel" };
-              }
-              const name = activeJobAction ?? "job";
-              activeJobCtrl.abort(new Error("Cancelled from Web UI"));
-              return { ok: true, message: `Cancelling ${name}...` };
-            },
-            getActiveJob: () => ({
-              running: Boolean(activeJobCtrl && !activeJobCtrl.signal.aborted),
-              ...(activeJobAction ? { action: activeJobAction } : {}),
-            }),
+          stateStore,
+          clearActiveStateStore: () => {
+            activeState.stateStore = undefined;
           },
-        );
-        return EXIT_CODES.OK;
+          runCycleFn: (
+            jobOptions,
+            mappedCmd,
+            mappedBehavior,
+            combinedSignal,
+            eventSink,
+          ) =>
+            runCycle(
+              jobOptions,
+              mappedCmd,
+              mappedBehavior,
+              combinedSignal,
+              {},
+              1,
+              eventSink,
+            ),
+        });
       } else if (command === COMMANDS.sidecars) {
-        const hasAnySidecarFlag = Boolean(
-          options.covers ||
-            options.opf ||
-            options.nfo ||
-            options.comicInfo ||
-            options.embedComicInfo ||
-            options.seriesJson ||
-            options.playlists ||
-            options.externalLinks,
+        await runSidecarsCommand(
+          allBundles,
+          filteredBundles,
+          checksums,
+          queues,
+          totals,
+          options,
+          progress,
+          signal,
+          stateStore,
         );
-        if (!hasAnySidecarFlag) {
-          progress.log(
-            "No sidecar flags specified (pass any of --covers, --opf, --nfo, --comic-info, --embed-comic-info, --series-json, --playlists, --external-links).",
-          );
-        } else {
-          const statMap = await statFilesBatched(
-            filteredBundles.map((d) => d.filePath),
-          );
-          const existingLocal = filteredBundles.filter((d) => {
-            const st = statMap.get(d.filePath);
-            return Boolean(st?.isFile && st.size > 0);
-          });
-          progress.log(
-            `${
-              options.dryRun ? "[Dry Run] Would backfill" : "Backfilling"
-            } sidecars for ${existingLocal.length} existing local file(s)...`,
-          );
-          if (!options.dryRun) {
-            const sidecarBar = progress.create(existingLocal.length, 0, {
-              file: "Sidecar Backfill",
-            });
-            const maybeFlushChecksums = createChecksumFlusher(
-              options,
-              checksums,
-              stateStore,
-            );
-            const overwriteSidecars = Boolean(
-              options.overwrite || options.update,
-            );
-            for (const item of existingLocal) {
-              queues.fileCheck.add(async () => {
-                try {
-                  if (signal.aborted) return;
-                  const res = await applyPostDownloadSidecars(
-                    item,
-                    overwriteSidecars,
-                    options,
-                    signal,
-                  );
-                  if (res.cbzModified) {
-                    const cacheKey = getChecksumCacheKey(
-                      item.filePath,
-                      item.fileName,
-                      options.downloadFolder,
-                    );
-                    await recordEmbeddedCbzChecksum(
-                      item,
-                      checksums,
-                      cacheKey,
-                      options,
-                    ).catch(() => {});
-                    await maybeFlushChecksums();
-                  }
-                  totals.doneDownloads++;
-                } finally {
-                  sidecarBar.increment();
-                }
-              })?.catch(() => {});
-            }
-            if (options.playlists) {
-              const generated = await generateAudioPlaylists(
-                existingLocal,
-                false,
-              );
-              if (generated.length > 0) {
-                progress.log(
-                  `Generated ${generated.length} M3U8 playlist(s)`,
-                );
-              }
-            }
-            if (options.externalLinks && allBundles.length > 0) {
-              const linkCount = await writeExternalLinkSidecars(
-                allBundles,
-                options,
-                progress,
-              );
-              if (linkCount > 0) {
-                progress.log(
-                  `Wrote ${linkCount} external link (.url) sidecar(s)`,
-                );
-              }
-            }
-          }
-        }
+      } else if (command === COMMANDS.calibreImport) {
+        const res = await runCalibreImportCommand(
+          filteredBundles,
+          checksums,
+          totals,
+          options,
+          progress,
+          signal,
+        );
+        printedJson = res.printedJson;
+      } else if (command === COMMANDS.cbr2cbz) {
+        const res = await runCbr2CbzCommand(
+          filteredBundles,
+          checksums,
+          totals,
+          options,
+          progress,
+          signal,
+        );
+        printedJson = res.printedJson;
       } else if (command === COMMANDS.stats) {
         progress.stop();
         if (!printedDiffJson) {
@@ -1374,6 +1133,7 @@ async function runCycle(
             options.downloadFolder,
             totals.bundles,
             Boolean(options.json),
+            options,
           );
           if (options.json) printedJson = true;
         }
@@ -1412,12 +1172,28 @@ async function runCycle(
           const positionalQuery = options._?.slice(1).map(String).join(" ") ??
             "";
           const query = positionalQuery || options.filter || "";
-          printSearchResults(
-            allBundles,
-            query,
-            Boolean(options.json),
-            options,
-          );
+          // Use sub-ms SQLite FTS5 index when querying a populated library.db
+          if (
+            query.trim() &&
+            stateStore &&
+            stateStore.countBundles() > 0 &&
+            !options.update &&
+            !options.forceUpdate
+          ) {
+            const ftsRes = stateStore.searchAll(query, {
+              ...options,
+              filter: undefined,
+              limit: options.limit ?? 200,
+            });
+            printSqliteSearchResults(ftsRes, query, Boolean(options.json));
+          } else {
+            printSearchResults(
+              allBundles,
+              query,
+              Boolean(options.json),
+              options,
+            );
+          }
           if (options.json) printedJson = true;
         }
       } else if (command === COMMANDS.unclaimed) {
@@ -1505,7 +1281,22 @@ async function runCycle(
           totals,
           progress,
           ctx.activePartFiles,
+          stateStore,
         );
+      }
+      if (
+        options.calibreAutoadd &&
+        !options.dryRun &&
+        !behavior.cleanupOnly &&
+        filteredBundles.length > 0
+      ) {
+        await importToCalibre(
+          filteredBundles,
+          checksums,
+          options,
+          progress,
+          signal,
+        ).catch(() => {});
       }
     }
 
@@ -1577,19 +1368,15 @@ async function runCycle(
       }
     }
 
-    // Also update local_path links in SQLite items table after mutating runs
+    // Targeted UPDATE for local_path links in SQLite items table (zero FTS5 rebuild / QLC write amp)
     if (
       stateStore &&
       !options.dryRun &&
       !behavior.readOnly &&
-      allBundles.length > 0 &&
       filteredBundles.length > 0 &&
       !subsetFilterActive
     ) {
-      stateStore.syncBundles(allBundles, {
-        filteredItems: filteredBundles,
-        pruneMissing: false,
-      });
+      stateStore.updateItemLocalPaths(filteredBundles);
     }
     void allTroves;
 
@@ -1658,9 +1445,48 @@ async function runCycle(
     const exitCode = (totals.failedDownloads?.length ?? 0) > 0
       ? EXIT_CODES.PARTIAL_FAILURE
       : EXIT_CODES.OK;
+
+    // Persist completed run summary into SQLite `run_history`
+    if (
+      stateStore &&
+      !options.dryRun &&
+      command !== COMMANDS.history &&
+      (!behavior.readOnly ||
+        command === COMMANDS.verify ||
+        command === COMMANDS.repair ||
+        command === COMMANDS.sidecars ||
+        command === COMMANDS.calibreImport ||
+        command === COMMANDS.cbr2cbz ||
+        command === COMMANDS.checksums)
+    ) {
+      try {
+        stateStore.recordRunHistory({
+          command,
+          startedAt: startedAtIso,
+          finishedAt: new Date().toISOString(),
+          durationMs: Math.round(performance.now() - startedPerfMs),
+          exitCode,
+          bundles: totals.bundles,
+          downloaded: totals.doneDownloads,
+          downloadedBytes: totals.downloadedBytes ?? 0,
+          failed: totals.failedDownloads?.length ?? 0,
+          summaryJson: JSON.stringify({
+            downloads: totals.downloads,
+            movedFiles: totals.movedFiles ?? 0,
+            linkedFiles: totals.linkedFiles ?? 0,
+            removedFiles: totals.removedFiles,
+            hashErrors: totals.hashErrors,
+          }),
+        });
+      } catch {
+        // Non-fatal
+      }
+    }
+
     sink.emit({ type: "cycle:complete", command, totals, exitCode });
     return exitCode;
   } finally {
+    setWebStateStore(undefined);
     workerPool?.close();
     if (activeState.workerPool === workerPool) {
       activeState.workerPool = undefined;
@@ -1689,6 +1515,11 @@ if (import.meta.main) {
     activeProgress = undefined;
     activeLock?.release();
     activeLock = undefined;
+    if (err instanceof CliOptionError) {
+      console.error(red(`Error: ${err.message}`));
+      if (err.showUsage) usage();
+      Deno.exit(err.exitCode);
+    }
     const msg = err instanceof Error ? err.message : String(err);
     console.error(msg);
     Deno.exit(

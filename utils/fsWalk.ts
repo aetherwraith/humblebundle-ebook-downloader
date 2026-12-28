@@ -1,15 +1,21 @@
 import { WalkEntry } from "@std/fs/walk";
-import { resolve } from "@std/path";
+import { dirname, resolve } from "@std/path";
 import { forgetEnsuredDir, LOCK_FILE_NAME, normalizeFsKey } from "./fsStore.ts";
 import { Options } from "../types/general.ts";
 
-const SKIP_FILE_EXT_RE = /\.(?:json|log|tmp|lock|ndjson)$/i;
-const SKIP_FILE_WITH_PART_EXT_RE = /\.(?:json|log|tmp|lock|ndjson|part)$/i;
+const SKIP_FILE_EXT_RE = /\.(?:json|log|tmp|lock|ndjson|bak)$/i;
+const SKIP_FILE_WITH_PART_EXT_RE =
+  /\.(?:json|log|tmp|lock|ndjson|bak|part|part\.meta)$/i;
+const ROTATED_LOG_RE = /^humblebundle\.log\.\d+$/i;
 export const CHECKSUM_MANIFEST_FILES = new Set(["SHA1SUMS", "MD5SUMS"]);
-const INTERNAL_SQLITE_FILES = new Set([
+export const MOUNT_SENTINEL_FILE_NAME = ".humble-dl.mount-id";
+const INTERNAL_ROOT_FILES = new Set([
   "library.db",
   "library.db-wal",
   "library.db-shm",
+  "library.db-journal",
+  "cookie.txt",
+  MOUNT_SENTINEL_FILE_NAME,
 ]);
 
 const WALK_DIR_CONCURRENCY = 8;
@@ -108,9 +114,12 @@ export async function* walkExistingFiles(
           if (
             entry.name === LOCK_FILE_NAME ||
             extSkipRe.test(entry.name) ||
+            lowerName.endsWith(".part.meta") ||
+            lowerName.endsWith(".tail.bak") ||
             (dir === rootDir &&
               (CHECKSUM_MANIFEST_FILES.has(entry.name.toUpperCase()) ||
-                INTERNAL_SQLITE_FILES.has(lowerName)))
+                INTERNAL_ROOT_FILES.has(lowerName) ||
+                ROTATED_LOG_RE.test(lowerName)))
           ) {
             continue;
           }
@@ -232,35 +241,73 @@ export async function deleteEmptyFolders(
 }
 
 /**
+ * Walks up from `targetDir` until an existing directory is found (so disk-space
+ * checks succeed even when a brand-new download folder has not been created yet).
+ */
+async function findExistingAncestor(targetDir: string): Promise<string> {
+  let cur = resolve(targetDir);
+  while (true) {
+    try {
+      await Deno.stat(cur);
+      return cur;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return cur;
+      cur = parent;
+    }
+  }
+}
+
+/**
  * Returns available free disk space (in bytes) on the filesystem containing `targetDir`,
- * or `undefined` if it cannot be determined. Handles mount names with spaces on POSIX/macOS.
+ * or `undefined` if it cannot be determined. Handles mount names with spaces on POSIX/macOS,
+ * non-existent child folders, and Windows drive letters + UNC shares.
  */
 export async function getAvailableDiskSpaceBytes(
   targetDir: string,
 ): Promise<number | undefined> {
-  const resolved = resolve(targetDir);
+  const existingPath = await findExistingAncestor(targetDir);
   try {
     if (Deno.build.os === "windows") {
-      const driveMatch = resolved.match(/^([A-Za-z]):/);
-      if (!driveMatch) return undefined;
-      const driveLetter = driveMatch[1].toUpperCase();
-      const { success, stdout } = await new Deno.Command("powershell", {
-        args: [
-          "-NoProfile",
-          "-Command",
-          `(Get-PSDrive -Name '${driveLetter}').Free`,
-        ],
-        stdin: "null",
-        stdout: "piped",
-        stderr: "null",
-      }).output();
-      if (!success) return undefined;
-      const num = Number(textDecoder.decode(stdout).trim());
-      return Number.isFinite(num) && num >= 0 ? num : undefined;
+      const driveMatch = existingPath.match(/^([A-Za-z]):/);
+      if (driveMatch) {
+        const driveLetter = driveMatch[1].toUpperCase();
+        const { success, stdout } = await new Deno.Command("powershell", {
+          args: [
+            "-NoProfile",
+            "-Command",
+            `(Get-PSDrive -Name '${driveLetter}').Free`,
+          ],
+          stdin: "null",
+          stdout: "piped",
+          stderr: "null",
+        }).output();
+        if (!success) return undefined;
+        const num = Number(textDecoder.decode(stdout).trim());
+        return Number.isFinite(num) && num >= 0 ? num : undefined;
+      }
+      // UNC path (`\\server\share\...`)
+      if (existingPath.startsWith("\\\\")) {
+        const escaped = existingPath.replaceAll("'", "''");
+        const { success, stdout } = await new Deno.Command("powershell", {
+          args: [
+            "-NoProfile",
+            "-Command",
+            `$fso = New-Object -ComObject Scripting.FileSystemObject; $fso.GetDrive($fso.GetDriveName('${escaped}')).AvailableSpace`,
+          ],
+          stdin: "null",
+          stdout: "piped",
+          stderr: "null",
+        }).output();
+        if (!success) return undefined;
+        const num = Number(textDecoder.decode(stdout).trim());
+        return Number.isFinite(num) && num >= 0 ? num : undefined;
+      }
+      return undefined;
     }
 
     const { success, stdout } = await new Deno.Command("df", {
-      args: ["-Pk", resolved],
+      args: ["-Pk", existingPath],
       stdin: "null",
       stdout: "piped",
       stderr: "null",

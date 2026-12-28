@@ -1,16 +1,16 @@
 import { cyan, green, red, yellow } from "@std/fmt/colors";
 import { resolve } from "@std/path";
 import { formatBytes } from "./formatNumbers.ts";
-import {
-  isProcessAlive,
-  LOCK_FILE_NAME,
-  readJsonFileStrict,
-} from "./fsStore.ts";
+import { probeLockHeld, readJsonFileStrict } from "./fsStore.ts";
 import { getAvailableDiskSpaceBytes, statFilesBatched } from "./fsWalk.ts";
 import { CookieExpiryInfo, parseSize } from "./generic.ts";
 import { getHashBackendInfo } from "./hasher.ts";
 import { writeRawStdout } from "./progressWrapper.ts";
-import { checkSqliteIntegrity } from "./sqliteCatalog.ts";
+import {
+  checkpointSqliteWal,
+  checkSqliteIntegrity,
+  getSqliteFailedCount,
+} from "./sqliteCatalog.ts";
 import { Options } from "../types/general.ts";
 
 export const MOUNT_SENTINEL_FILE = ".humble-dl.mount-id";
@@ -149,28 +149,25 @@ export async function runDoctorDiagnostics(
     });
   }
 
-  // 3. Check advisory lockfile BEFORE running any `--fix` mutations so we never delete
-  //    in-flight `.part` files or JSON caches belonging to a live sync process.
-  const lockPath = resolve(rootDir, LOCK_FILE_NAME);
-  const lockRes = await readJsonFileStrict<
-    { pid?: number; createdAt?: string; command?: string }
-  >(lockPath);
+  // 3. Probe advisory lockfile via kernel `tryLock(true)` (works on Windows, macOS, and Linux)
+  const lockProbe = await probeLockHeld(rootDir);
   let activeLiveLock = false;
   let lockCheckItem: DoctorCheckItem;
 
-  if (lockRes.exists) {
-    const pid = lockRes.data?.pid;
-    const isDead = typeof pid !== "number" || !isProcessAlive(pid);
-    if (!isDead) {
+  if (lockProbe.exists) {
+    const pid = lockProbe.pid;
+    if (lockProbe.held) {
       activeLiveLock = true;
       lockCheckItem = {
         name: "lockfile",
         status: "warn",
-        detail: `Active lockfile present at ${lockPath} (live PID ${pid})`,
+        detail: `Active lockfile present at ${lockProbe.lockPath} (live PID ${
+          pid ?? "unknown"
+        })`,
       };
     } else if (requestedFix) {
       try {
-        await Deno.remove(lockPath);
+        await Deno.remove(lockProbe.lockPath);
         fixesApplied.push(
           `Removed stale lockfile (dead PID ${pid ?? "unknown"})`,
         );
@@ -184,14 +181,15 @@ export async function runDoctorDiagnostics(
         lockCheckItem = {
           name: "lockfile",
           status: "warn",
-          detail: `Stale lockfile at ${lockPath} could not be removed`,
+          detail:
+            `Stale lockfile at ${lockProbe.lockPath} could not be removed`,
         };
       }
     } else {
       lockCheckItem = {
         name: "lockfile",
         status: "warn",
-        detail: `Stale lockfile present at ${lockPath} (dead PID ${
+        detail: `Stale lockfile present at ${lockProbe.lockPath} (dead PID ${
           pid ?? "unknown"
         }; run \`doctor --fix\` to remove)`,
       };
@@ -266,14 +264,29 @@ export async function runDoctorDiagnostics(
 
   checks.push(lockCheckItem);
 
-  // 5. SQLite catalog integrity (`library.db`)
+  // 5. SQLite catalog integrity (`library.db`) + pending failed_downloads + WAL checkpoint on `--fix`
   const sqliteCheck = await checkSqliteIntegrity(rootDir);
   if (sqliteCheck.exists) {
+    let walFixed = false;
+    if (applyFix && sqliteCheck.ok && checkpointSqliteWal(rootDir)) {
+      walFixed = true;
+      fixesApplied.push("Checkpointed and optimized library.db WAL");
+    }
     checks.push({
       name: "library.db",
       status: sqliteCheck.ok ? "ok" : "error",
       detail: sqliteCheck.detail,
+      ...(walFixed ? { fixed: true } : {}),
     });
+    const failedInDb = getSqliteFailedCount(rootDir);
+    if (failedInDb !== undefined && failedInDb > 0) {
+      checks.push({
+        name: "failedDownloads",
+        status: "warn",
+        detail:
+          `${failedInDb} failed item(s) recorded in library.db (run with --retry-failed)`,
+      });
+    }
   }
 
   // 6. USB mount sentinel check
@@ -313,7 +326,8 @@ export async function runDoctorDiagnostics(
           } else if (
             !inTrash &&
             (entry.name.endsWith(".extract.tmp") ||
-              entry.name.endsWith(".old.tmp"))
+              entry.name.endsWith(".old.tmp") ||
+              entry.name.endsWith(".cbr2cbz.tmp"))
           ) {
             tempDirs.push(full);
           } else {
@@ -326,6 +340,8 @@ export async function runDoctorDiagnostics(
             entry.name.endsWith(".part") ||
             entry.name.endsWith(".part.meta") ||
             entry.name.endsWith(".zip.tmp") ||
+            entry.name.endsWith(".hlink.tmp") ||
+            entry.name.endsWith(".snap.tmp") ||
             entry.name.endsWith(".tail.bak")
           ) {
             partPaths.push(full);

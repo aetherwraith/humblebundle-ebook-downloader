@@ -741,3 +741,81 @@ Deno.test("getRequiredHashOptions & checkSignatureMatch - SHA-1 fast path with l
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
 });
+
+Deno.test("checkSignatureMatch - stale cache entry that actually matches disk returns true after rehash", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const filePath = `${dir}/book.epub`;
+    await Deno.writeTextFile(filePath, "Hello World");
+    const st = await Deno.stat(filePath);
+    const checksums: Record<string, Checksums> = {
+      "book.epub": {
+        // Stale wrong SHA-1 cached with matching size
+        sha1: "0000000000000000000000000000000000000000",
+        verifiedSize: st.size,
+      },
+    };
+    const totals = { checksums: 0, hashErrors: 0 } as Totals;
+    const ok = await checkSignatureMatch(
+      {
+        fileName: "book.epub",
+        filePath,
+        sha1: "0a4d55a8d778e5022fab701977c5d840bbc486d0",
+      } as DownloadInfo,
+      checksums,
+      new MultiBarWrapper({ quietTerminal: true }),
+      totals,
+      dir,
+    );
+    assertEquals(ok, true);
+    assertEquals(totals.hashErrors, 0);
+    assertEquals(
+      checksums["book.epub"]?.sha1,
+      "0a4d55a8d778e5022fab701977c5d840bbc486d0",
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("tryRelocateExistingFile - relocates acceptedApiMismatch files via failedApiHash without re-downloading", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const oldPath = `${dir}/old_name.pdf`;
+    const newPath = `${dir}/Human Title.pdf`;
+    await Deno.writeTextFile(oldPath, "actual-cdn-pdf-bytes");
+    const st = await Deno.stat(oldPath);
+    const staleApiSha1 = "1111111111111111111111111111111111111111";
+    const checksums: Record<string, Checksums> = {
+      "old_name.pdf": {
+        sha1: "9999999999999999999999999999999999999999",
+        verifiedSize: st.size,
+        hashErrors: 1,
+        failedApiHash: `${staleApiSha1}|`,
+        acceptedApiMismatch: true,
+      },
+    };
+    const hashIndex = buildChecksumHashIndex(checksums);
+    const totals = { movedFiles: 0 } as Totals;
+    const relocated = await tryRelocateExistingFile(
+      {
+        fileName: "Human Title.pdf",
+        filePath: newPath,
+        downloadPath: dir,
+        sha1: staleApiSha1,
+      } as DownloadInfo,
+      checksums,
+      new MultiBarWrapper({ quietTerminal: true }),
+      totals,
+      dir,
+      false,
+      hashIndex,
+    );
+    assertEquals(relocated, true);
+    assertEquals(totals.movedFiles, 1);
+    assertEquals(await Deno.readTextFile(newPath), "actual-cdn-pdf-bytes");
+    assertEquals(checksums["Human Title.pdf"]?.acceptedApiMismatch, true);
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});

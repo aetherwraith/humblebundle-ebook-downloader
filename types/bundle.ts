@@ -14,6 +14,12 @@ export interface Checksums {
   embeddedComicInfo?: boolean;
   /** API hash fingerprint (`sha1|md5`) verified before embedding `ComicInfo.xml` so sync/verify detects upstream updates. */
   originalApiHash?: string;
+  /** Epoch ms timestamp when this file last passed `verify` (used by `--older-than` / `--sample` bitrot scrubbing). */
+  lastVerifiedAt?: number;
+  /** Epoch ms timestamp when this file was last imported into Calibre via `calibre-import` / `--calibre-autoadd`. */
+  calibreImportedAt?: number;
+  /** Hash/size fingerprint at Calibre import time so updated editions re-import automatically. */
+  calibreImportedHash?: string;
 }
 
 export interface Bundle {

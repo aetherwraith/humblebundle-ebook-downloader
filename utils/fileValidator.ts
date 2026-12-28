@@ -96,62 +96,63 @@ export async function validateFileStructure(
       if (size < 22) {
         return { valid: false, reason: "ZIP/EPUB/CBZ archive too small" };
       }
-      const head = await readChunk(0, 4);
-      const isLocalHeader = head[0] === 0x50 && head[1] === 0x4b &&
-        head[2] === 0x03 && head[3] === 0x04;
-      const isEmptyArchive = head[0] === 0x50 && head[1] === 0x4b &&
-        head[2] === 0x05 && head[3] === 0x06;
-      if (!isLocalHeader && !isEmptyArchive) {
-        return { valid: false, reason: "Missing PKZIP magic header" };
-      }
-      // Fast 4 KiB tail probe first (99%+ of ZIPs have no comment), falling back to 64 KiB
-      const quickLen = Math.min(size, 4096);
-      let eocd = findZipEocd(await readChunk(size - quickLen, quickLen));
-      if (!eocd && size > quickLen) {
-        const tailLen = Math.min(size, 65558);
-        eocd = findZipEocd(await readChunk(size - tailLen, tailLen));
-      }
-      if (!eocd) {
-        return {
-          valid: false,
-          reason:
-            "Missing ZIP End of Central Directory record (truncated archive)",
-        };
-      }
-      if (!isEmptyArchive) {
-        if (
-          eocd.cdSize !== 0xffffffff &&
-          eocd.cdOffset !== 0xffffffff &&
-          eocd.cdSize > 0
-        ) {
-          if (eocd.cdOffset + eocd.cdSize > size) {
-            return {
-              valid: false,
-              reason: "ZIP Central Directory offset out of bounds",
-            };
-          }
-          const cdHead = await readChunk(eocd.cdOffset, 4);
-          if (
-            cdHead.length < 4 ||
-            cdHead[0] !== 0x50 ||
-            cdHead[1] !== 0x4b ||
-            cdHead[2] !== 0x01 ||
-            cdHead[3] !== 0x02
-          ) {
-            return {
-              valid: false,
-              reason: "Corrupt ZIP Central Directory header",
-            };
-          }
-        }
-      }
       if (deepArchiveCheck) {
+        // Defer directly to single-open pure-Deno / worker-pool verifier instead of double-opening
         pendingDeepCheck = {
           kind: "zip",
           isEpub: lower.endsWith(".epub"),
-          isEmptyArchive,
+          isEmptyArchive: false,
         };
       } else {
+        const head = await readChunk(0, 4);
+        const isLocalHeader = head[0] === 0x50 && head[1] === 0x4b &&
+          head[2] === 0x03 && head[3] === 0x04;
+        const isEmptyArchive = head[0] === 0x50 && head[1] === 0x4b &&
+          head[2] === 0x05 && head[3] === 0x06;
+        if (!isLocalHeader && !isEmptyArchive) {
+          return { valid: false, reason: "Missing PKZIP magic header" };
+        }
+        // Fast 4 KiB tail probe first (99%+ of ZIPs have no comment), falling back to 64 KiB
+        const quickLen = Math.min(size, 4096);
+        let eocd = findZipEocd(await readChunk(size - quickLen, quickLen));
+        if (!eocd && size > quickLen) {
+          const tailLen = Math.min(size, 65558);
+          eocd = findZipEocd(await readChunk(size - tailLen, tailLen));
+        }
+        if (!eocd) {
+          return {
+            valid: false,
+            reason:
+              "Missing ZIP End of Central Directory record (truncated archive)",
+          };
+        }
+        if (!isEmptyArchive) {
+          if (
+            eocd.cdSize !== 0xffffffff &&
+            eocd.cdOffset !== 0xffffffff &&
+            eocd.cdSize > 0
+          ) {
+            if (eocd.cdOffset + eocd.cdSize > size) {
+              return {
+                valid: false,
+                reason: "ZIP Central Directory offset out of bounds",
+              };
+            }
+            const cdHead = await readChunk(eocd.cdOffset, 4);
+            if (
+              cdHead.length < 4 ||
+              cdHead[0] !== 0x50 ||
+              cdHead[1] !== 0x4b ||
+              cdHead[2] !== 0x01 ||
+              cdHead[3] !== 0x02
+            ) {
+              return {
+                valid: false,
+                reason: "Corrupt ZIP Central Directory header",
+              };
+            }
+          }
+        }
         return { valid: true };
       }
     } else if (lower.endsWith(".cbr")) {
@@ -227,10 +228,6 @@ export async function validateFileStructure(
       }
     } else if (lower.endsWith(".tar")) {
       if (size < 512) return { valid: false, reason: "TAR archive too small" };
-      const ustar = latin1Decoder.decode(await readChunk(257, 5));
-      if (ustar !== "ustar" && !deepArchiveCheck) {
-        return { valid: true };
-      }
       if (deepArchiveCheck) {
         pendingDeepCheck = { kind: "tar", flag: "-tf" };
       } else {

@@ -162,17 +162,33 @@ export class LiveTransferTracker {
     if (this.windowBytes < 0) this.windowBytes = 0;
   }
 
-  getTotals(): {
+  getTotals(now = performance.now()): {
     active: number;
     currentBytes: number;
     expectedBytes: number;
     registered: number;
+    bytesPerSec: number;
   } {
+    this.pruneSamples(now);
+    let bytesPerSec = 0;
+    if (
+      this.activeCount > 0 &&
+      this.windowBytes > 0 &&
+      this.firstTransferMs !== undefined
+    ) {
+      const windowStart = Math.max(
+        this.firstTransferMs,
+        now - SPEED_WINDOW_MS,
+      );
+      const spanSec = Math.max((now - windowStart) / 1000, 0.25);
+      bytesPerSec = this.windowBytes / spanSec;
+    }
     return {
       active: this.activeCount,
       currentBytes: Math.max(0, this.totalCurrentBytes),
       expectedBytes: Math.max(0, this.totalExpectedBytes),
       registered: this.slots.size,
+      bytesPerSec,
     };
   }
 

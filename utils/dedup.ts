@@ -203,7 +203,9 @@ export async function findAndDedupDuplicates(
   interface ScannedFile {
     path: string;
     relativePath: string;
+    cacheKey: string;
     size: number;
+    mtime?: number;
     dev: number | null;
     ino: number | null;
     sha1?: string;
@@ -247,7 +249,9 @@ export async function findAndDedupDuplicates(
     scanned.push({
       path: file.path,
       relativePath: file.relPosix,
+      cacheKey,
       size: stat.size,
+      mtime: stat.mtime?.getTime(),
       dev: stat.dev,
       ino: stat.ino,
       sha1: cacheTrusted && cached?.sha1
@@ -283,7 +287,19 @@ export async function findAndDedupDuplicates(
                 sha1: true,
                 md5: false,
               });
-            if (digest.sha1) f.sha1 = digest.sha1.toLowerCase();
+            if (digest.sha1) {
+              f.sha1 = digest.sha1.toLowerCase();
+              // Persist newly computed SHA-1 into tracked checksums so subsequent runs skip re-hashing
+              if (!options.dryRun) {
+                const prev = rawChecksumsForDedup[f.cacheKey];
+                checksums[f.cacheKey] = {
+                  ...prev,
+                  sha1: f.sha1,
+                  verifiedSize: f.size,
+                  ...(f.mtime !== undefined ? { verifiedMtime: f.mtime } : {}),
+                };
+              }
+            }
           } catch {
             // Ignore unreadable file
           }
@@ -327,6 +343,7 @@ export async function findAndDedupDuplicates(
   let reclaimedBytes = 0;
   let hardlinkedFiles = 0;
   const dryRun = Boolean(options.dryRun);
+  let hardlinksUnsupported = false;
 
   for (const group of byHashKey.values()) {
     if (group.files.length < 2) continue;
@@ -375,7 +392,7 @@ export async function findAndDedupDuplicates(
         totalWastedBytes += dup.size;
       }
 
-      if (!linkedToCanonical && options.dedupDisk) {
+      if (!linkedToCanonical && options.dedupDisk && !hardlinksUnsupported) {
         if (dryRun) {
           groupDeduped++;
           hardlinkedFiles++;
@@ -398,6 +415,17 @@ export async function findAndDedupDuplicates(
           try {
             await Deno.link(canonical.path, tmpLink);
             await renameWithWindowsRetry(tmpLink, dup.path);
+            // Update duplicate's cached verifiedMtime to match canonical inode's mtime
+            if (
+              canonical.mtime !== undefined &&
+              rawChecksumsForDedup[dup.cacheKey]
+            ) {
+              checksums[dup.cacheKey] = {
+                ...rawChecksumsForDedup[dup.cacheKey],
+                verifiedSize: canonical.size,
+                verifiedMtime: canonical.mtime,
+              };
+            }
             groupDeduped++;
             hardlinkedFiles++;
             if (isNewInodeCluster) reclaimedBytes += dup.size;
@@ -410,14 +438,27 @@ export async function findAndDedupDuplicates(
             continue;
           } catch (err) {
             await Deno.remove(tmpLink).catch(() => {});
-            progressLog(
-              progress,
-              yellow(
-                `Warning: Could not hardlink ${dup.relativePath}: ${
-                  err instanceof Error ? err.message : String(err)
-                }`,
-              ),
-            );
+            const errMsg = err instanceof Error ? err.message : String(err);
+            if (
+              err instanceof Deno.errors.NotSupported ||
+              /\b(ENOTSUP|EOPNOTSUPP|EPERM|EXDEV)\b|Operation not supported|not supported/i
+                .test(errMsg)
+            ) {
+              hardlinksUnsupported = true;
+              progressLog(
+                progress,
+                yellow(
+                  `Warning: Filesystem does not support hardlinks (${errMsg}); stopping --dedup-disk replacements.`,
+                ),
+              );
+            } else {
+              progressLog(
+                progress,
+                yellow(
+                  `Warning: Could not hardlink ${dup.relativePath}: ${errMsg}`,
+                ),
+              );
+            }
           }
         }
       }
