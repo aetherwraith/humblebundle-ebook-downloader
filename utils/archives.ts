@@ -20,6 +20,20 @@ const inFlightExtractions = new Map<string, Promise<ExtractArchiveResult>>();
 const activeStagingDirs = new Set<string>();
 
 /**
+ * Registers a temporary staging directory for synchronous cleanup on SIGINT/SIGTERM.
+ */
+export function registerActiveStagingDir(dir: string): void {
+  activeStagingDirs.add(dir);
+}
+
+/**
+ * Unregisters a temporary staging directory once finalized or cleaned up.
+ */
+export function unregisterActiveStagingDir(dir: string): void {
+  activeStagingDirs.delete(dir);
+}
+
+/**
  * Removes any in-flight extraction staging directories synchronously during SIGINT/SIGTERM.
  */
 export function cleanupActiveStagingDirsSync(): void {
@@ -292,14 +306,19 @@ async function runArchiveExtraction(
 
     if (dirExistedBefore) {
       const backupDir = `${destDir}.${crypto.randomUUID().slice(0, 8)}.old.tmp`;
-      activeStagingDirs.add(backupDir);
+      let swapCompleted = false;
       try {
         forgetEnsuredDir(destDir);
         await renameWithWindowsRetry(destDir, backupDir);
         await renameWithWindowsRetry(stagingDir, destDir);
+        swapCompleted = true;
+        // Only register backupDir for signal cleanup AFTER destDir is safely populated
+        activeStagingDirs.add(backupDir);
         await Deno.remove(backupDir, { recursive: true }).catch(() => {});
       } catch {
-        await renameWithWindowsRetry(backupDir, destDir).catch(() => {});
+        if (!swapCompleted) {
+          await renameWithWindowsRetry(backupDir, destDir).catch(() => {});
+        }
         await Deno.remove(stagingDir, { recursive: true }).catch(() => {});
         return "failed";
       } finally {

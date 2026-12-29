@@ -20,6 +20,91 @@ const utf16BeDecoder = new TextDecoder("utf-16be");
 const utf16LeDecoder = new TextDecoder("utf-16le");
 const numericCollator = new Intl.Collator(undefined, { numeric: true });
 
+// PDFDocEncoding 0x80..0x9F character map (PDF Reference Appendix D.2)
+const PDF_DOC_EXT_CHARS: Record<number, string> = {
+  0x80: "\u2022",
+  0x81: "\u2020",
+  0x82: "\u2021",
+  0x83: "\u2026",
+  0x84: "\u2014",
+  0x85: "\u2013",
+  0x86: "\u0192",
+  0x87: "\u2044",
+  0x88: "\u2039",
+  0x89: "\u203a",
+  0x8a: "\u2212",
+  0x8b: "\u2030",
+  0x8c: "\u201e",
+  0x8d: "\u201c",
+  0x8e: "\u201d",
+  0x8f: "\u2018",
+  0x90: "\u2019",
+  0x91: "\u201a",
+  0x92: "\u2122",
+  0x93: "\ufb01",
+  0x94: "\ufb02",
+  0x95: "\u0141",
+  0x96: "\u0152",
+  0x97: "\u0160",
+  0x98: "\u0178",
+  0x99: "\u017d",
+  0x9a: "\u0131",
+  0x9b: "\u0142",
+  0x9c: "\u0153",
+  0x9d: "\u0161",
+  0x9e: "\u017e",
+  0xa0: "\u20ac",
+};
+
+// Precompiled ComicInfo.xml tag extractors (avoids allocating RegExp per file x tag)
+const COMIC_INFO_TAG_RES: Record<string, RegExp> = Object.fromEntries(
+  [
+    "Title",
+    "Series",
+    "Number",
+    "Volume",
+    "Summary",
+    "Publisher",
+    "Writer",
+    "Penciller",
+    "Year",
+    "Month",
+    "Day",
+    "LanguageISO",
+    "Genre",
+  ].map((tag) => [
+    tag,
+    new RegExp(`<${tag}\\b(?![^>]*\\/>)[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"),
+  ]),
+);
+
+/**
+ * Validates a normalized ISBN-10 (9 digits + digit or trailing 'X' with mod-11 check digit)
+ * or ISBN-13 (13 digits starting with 978/979 with mod-10 check digit).
+ */
+export function isValidIsbn(raw: string): string | undefined {
+  const clean = raw.replace(/[^0-9Xx]/g, "").toUpperCase();
+  if (clean.length === 13) {
+    if (!/^(?:978|979)\d{10}$/.test(clean)) return undefined;
+    let sum = 0;
+    for (let i = 0; i < 12; i++) {
+      sum += (clean.charCodeAt(i) - 48) * (i % 2 === 0 ? 1 : 3);
+    }
+    const check = (10 - (sum % 10)) % 10;
+    return check === clean.charCodeAt(12) - 48 ? clean : undefined;
+  }
+  if (clean.length === 10) {
+    if (!/^\d{9}[\dX]$/.test(clean)) return undefined;
+    let sum = 0;
+    for (let i = 0; i < 10; i++) {
+      const val = i === 9 && clean[9] === "X" ? 10 : clean.charCodeAt(i) - 48;
+      sum += val * (10 - i);
+    }
+    return sum % 11 === 0 ? clean : undefined;
+  }
+  return undefined;
+}
+
 export function decodeXmlEntities(str: string): string {
   const withoutCdata = str.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").trim();
   return withoutCdata
@@ -83,6 +168,14 @@ export interface AudioEmbeddedTags {
   year?: string;
 }
 
+export interface CbzArchiveSummary {
+  hasComicInfo: boolean;
+  comicInfoXml?: string;
+  pageCount: number;
+  coverEntryPath?: string;
+  coverExt?: string;
+}
+
 const MAX_METADATA_CACHE_SIZE = 2000;
 const epubInfoCache = new Map<
   string,
@@ -95,6 +188,10 @@ const pdfInfoCache = new Map<
 const cbzInfoCache = new Map<
   string,
   Promise<CbzComicInfo | undefined>
+>();
+const cbzSummaryCache = new Map<
+  string,
+  Promise<CbzArchiveSummary | undefined>
 >();
 const audioTagsCache = new Map<
   string,
@@ -148,7 +245,7 @@ function parseOpfXml(
     /<(?:dc:)?language\b(?![^>]*\/>)[^>]*>([\s\S]*?)<\/(?:dc:)?language>/i,
   );
 
-  // Extract ISBN from `<dc:identifier>`
+  // Extract strictly validated ISBN-10 / ISBN-13 from `<dc:identifier>`
   let isbn: string | undefined;
   for (
     const m of opfXml.matchAll(
@@ -157,17 +254,14 @@ function parseOpfXml(
   ) {
     const attrs = m[1] ?? "";
     const text = decodeXmlEntities(m[2]).replace(/^urn:isbn:/i, "").trim();
-    const digits = text.replace(/[^0-9Xx]/g, "");
-    if (
-      /isbn/i.test(attrs) ||
-      /isbn/i.test(m[2]) ||
-      digits.length === 13 ||
-      digits.length === 10
-    ) {
-      if (digits.length === 13 || digits.length === 10) {
-        isbn = digits;
-        break;
-      }
+    const isExplicitIsbn = /isbn/i.test(attrs) || /isbn/i.test(m[2]);
+    const valid = isValidIsbn(text);
+    if (valid && (isExplicitIsbn || valid.length === 13)) {
+      isbn = valid;
+      break;
+    }
+    if (valid && !isbn) {
+      isbn = valid;
     }
   }
 
@@ -296,6 +390,57 @@ export async function readEpubEmbeddedInfo(
 }
 
 /**
+ * Reads a CBZ archive's Central Directory once to collect page count, first cover entry,
+ * and optional `ComicInfo.xml` content, cached by `(path, size, mtime)`.
+ */
+export async function readCbzArchiveSummary(
+  cbzPath: string,
+): Promise<CbzArchiveSummary | undefined> {
+  if (!cbzPath.toLowerCase().endsWith(".cbz")) return undefined;
+  const cacheKey = await getStatFingerprint(cbzPath);
+  const cached = cbzSummaryCache.get(cacheKey);
+  if (cached) return await cached;
+
+  const promise = withZipArchive(cbzPath, async (archive) => {
+    const hasComicInfo = archive.hasEntry("ComicInfo.xml", true);
+    let comicInfoXml: string | undefined;
+    if (hasComicInfo) {
+      const bytes = await archive.readEntry("ComicInfo.xml");
+      if (bytes && bytes.byteLength > 0) {
+        comicInfoXml = utf8Decoder.decode(bytes);
+      }
+    }
+    const imageEntries = archive.listEntries()
+      .filter((name) => {
+        if (!name || name.endsWith("/") || name.startsWith("__MACOSX/")) {
+          return false;
+        }
+        const base = name.slice(name.lastIndexOf("/") + 1);
+        if (base.startsWith("._")) return false;
+        return COVER_EXTENSIONS.includes(extname(base).toLowerCase());
+      })
+      .sort((a, b) => numericCollator.compare(a, b));
+    return {
+      hasComicInfo,
+      comicInfoXml,
+      pageCount: imageEntries.length,
+      coverEntryPath: imageEntries[0],
+      coverExt: imageEntries[0]
+        ? extname(imageEntries[0]).toLowerCase()
+        : undefined,
+    };
+  }).then((summary) => {
+    if (!summary && cbzSummaryCache.get(cacheKey) === promise) {
+      cbzSummaryCache.delete(cacheKey);
+    }
+    return summary;
+  });
+
+  setBoundedCache(cbzSummaryCache, cacheKey, promise);
+  return await promise;
+}
+
+/**
  * Extracts embedded `ComicInfo.xml` metadata from a `.cbz` archive, cached by `(path, size, mtime)`.
  */
 export async function readCbzComicInfo(
@@ -306,15 +451,13 @@ export async function readCbzComicInfo(
   const cached = cbzInfoCache.get(cacheKey);
   if (cached) return await cached;
 
-  const promise = withZipArchive(cbzPath, async (archive) => {
-    if (!archive.hasEntry("ComicInfo.xml", true)) return undefined;
-    const bytes = await archive.readEntry("ComicInfo.xml");
-    if (!bytes || bytes.byteLength === 0) return undefined;
-    const xml = utf8Decoder.decode(bytes);
+  const promise = (async (): Promise<CbzComicInfo | undefined> => {
+    const summary = await readCbzArchiveSummary(cbzPath);
+    const xml = summary?.comicInfoXml;
+    if (!xml) return undefined;
     const getTag = (tag: string): string | undefined => {
-      const m = xml.match(
-        new RegExp(`<${tag}\\b(?![^>]*\\/>)[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"),
-      );
+      const re = COMIC_INFO_TAG_RES[tag];
+      const m = re ? xml.match(re) : null;
       const val = m?.[1] ? decodeXmlEntities(m[1]) : "";
       return val || undefined;
     };
@@ -356,7 +499,7 @@ export async function readCbzComicInfo(
       genre: getTag("Genre"),
     };
     return Object.values(info).some((v) => v !== undefined) ? info : undefined;
-  }).then((info) => {
+  })().then((info) => {
     if (!info && cbzInfoCache.get(cacheKey) === promise) {
       cbzInfoCache.delete(cacheKey);
     }
@@ -459,7 +602,25 @@ function decodePdfBytes(bytes: Uint8Array): string {
       // fall through
     }
   }
-  return latin1Decoder.decode(bytes).replace(/\0/g, "").trim();
+  // PDFDocEncoding: map 0x80-0x9F & 0xA0 special bytes when present
+  let hasPdfDocExt = false;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if ((b >= 0x80 && b <= 0x9f) || b === 0xa0) {
+      hasPdfDocExt = true;
+      break;
+    }
+  }
+  if (!hasPdfDocExt) {
+    return latin1Decoder.decode(bytes).replace(/\0/g, "").trim();
+  }
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b === 0) continue;
+    out += PDF_DOC_EXT_CHARS[b] ?? String.fromCharCode(b);
+  }
+  return out.trim();
 }
 
 function unescapePdfString(raw: string): string {
@@ -529,7 +690,8 @@ function decodePdfHexString(hexRaw: string): string {
 
 /**
  * Extracts a PDF literal or hex string value after a dictionary key (e.g. `/Author`),
- * skipping indirect references (`/Author 42 0 R`) or empty strings and handling
+ * taking the LAST valid match in the chunk so incremental PDF updates override earlier values,
+ * skipping indirect references (`/Author 42 0 R`) or empty strings, and handling
  * balanced nested parentheses such as `/Author (Jane Doe (Ed.))`.
  */
 function extractPdfBalancedLiteral(
@@ -540,6 +702,7 @@ function extractPdfBalancedLiteral(
     keyPattern.source,
     keyPattern.flags.includes("g") ? keyPattern.flags : `${keyPattern.flags}g`,
   );
+  let lastDecoded: string | undefined;
   let match: RegExpExecArray | null;
   while ((match = globalRe.exec(text)) !== null) {
     let pos = match.index + match[0].length;
@@ -569,7 +732,7 @@ function extractPdfBalancedLiteral(
       }
       if (depth === 0 && raw) {
         const decoded = unescapePdfString(raw);
-        if (decoded) return decoded;
+        if (decoded) lastDecoded = decoded;
       }
     } else if (text[pos] === "<" && text[pos + 1] !== "<") {
       const closeIdx = text.indexOf(">", pos + 1);
@@ -577,12 +740,12 @@ function extractPdfBalancedLiteral(
         const hex = text.slice(pos + 1, closeIdx);
         if (/^[0-9a-fA-F\s]+$/.test(hex)) {
           const decoded = decodePdfHexString(hex);
-          if (decoded) return decoded;
+          if (decoded) lastDecoded = decoded;
         }
       }
     }
   }
-  return undefined;
+  return lastDecoded;
 }
 
 /**
@@ -617,14 +780,16 @@ export async function readPdfEmbeddedInfo(
 
         for (const rawBuf of rawChunks) {
           const text = latin1Decoder.decode(rawBuf);
-          // Decode any embedded XMP XML packet as UTF-8 so non-ASCII authors/descriptions never mojibake
+          // Decode any embedded XMP XML packet as UTF-8 (even if closing tag overflows chunk)
           const xmpStart = text.indexOf("<x:xmpmeta");
           const xmpEnd = xmpStart !== -1
             ? text.indexOf("</x:xmpmeta>", xmpStart)
             : -1;
-          const xmpText = xmpStart !== -1 && xmpEnd !== -1
+          const xmpText = xmpStart !== -1
             ? utf8Decoder.decode(
-              rawBuf.subarray(xmpStart, xmpEnd + "</x:xmpmeta>".length),
+              xmpEnd !== -1
+                ? rawBuf.subarray(xmpStart, xmpEnd + "</x:xmpmeta>".length)
+                : rawBuf.subarray(xmpStart),
             )
             : text;
 
@@ -673,10 +838,37 @@ export async function readPdfEmbeddedInfo(
     } catch {
       return undefined;
     }
-  })();
+  })().then((info) => {
+    if (!info && pdfInfoCache.get(cacheKey) === promise) {
+      pdfInfoCache.delete(cacheKey);
+    }
+    return info;
+  });
 
   setBoundedCache(pdfInfoCache, cacheKey, promise);
   return await promise;
+}
+
+function undoId3Unsync(bytes: Uint8Array): Uint8Array {
+  let hasUnsync = false;
+  for (let i = 0; i + 1 < bytes.byteLength; i++) {
+    if (bytes[i] === 0xff && bytes[i + 1] === 0x00) {
+      hasUnsync = true;
+      break;
+    }
+  }
+  if (!hasUnsync) return bytes;
+  const out = new Uint8Array(bytes.byteLength);
+  let w = 0;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    out[w++] = bytes[i];
+    if (
+      bytes[i] === 0xff && i + 1 < bytes.byteLength && bytes[i + 1] === 0x00
+    ) {
+      i++;
+    }
+  }
+  return out.subarray(0, w);
 }
 
 function decodeId3Text(frameData: Uint8Array): string {
@@ -756,6 +948,7 @@ export async function readAudioEmbeddedTags(
         ) {
           const majorVer = hdr[3];
           const flags = hdr[5];
+          const tagUnsync = (flags & 0x80) !== 0;
           const hasExtendedHeader = (flags & 0x40) !== 0;
           const tagSize = ((hdr[6] & 0x7f) << 21) |
             ((hdr[7] & 0x7f) << 14) |
@@ -818,29 +1011,50 @@ export async function readAudioEmbeddedTags(
               if (frameSize <= 0 || pos + frameSize > tagEnd) break;
 
               if (WANTED_ID3_FRAMES.has(frameId) && frameSize <= 65536) {
-                let payloadOffset = pos;
-                let payloadLen = frameSize;
-                if (
-                  majorVer === 4 && (frameFlagsLo & 0x01) !== 0 &&
-                  payloadLen > 4
-                ) {
-                  payloadOffset += 4;
-                  payloadLen -= 4;
-                }
-                const frameBytes = await readSlice(
-                  payloadOffset,
-                  payloadLen,
-                );
-                const val = decodeId3Text(frameBytes);
-                if (frameId === "TIT2" && val) tags.title = val;
-                else if (frameId === "TPE1" && val) tags.artist = val;
-                else if (frameId === "TPE2" && val) tags.albumArtist = val;
-                else if (frameId === "TALB" && val) tags.album = val;
-                else if ((frameId === "TYER" || frameId === "TDRC") && val) {
-                  tags.year = val.slice(0, 4);
-                } else if (frameId === "TRCK" && val) {
-                  const n = parseInt(val.split("/")[0], 10);
-                  if (Number.isFinite(n)) tags.track = n;
+                const isCompressed = majorVer === 4
+                  ? (frameFlagsLo & 0x08) !== 0
+                  : (frameFlagsLo & 0x80) !== 0;
+                const isEncrypted = majorVer === 4
+                  ? (frameFlagsLo & 0x04) !== 0
+                  : (frameFlagsLo & 0x40) !== 0;
+                if (!isCompressed && !isEncrypted) {
+                  let payloadOffset = pos;
+                  let payloadLen = frameSize;
+                  const hasGroupId = majorVer === 4
+                    ? (frameFlagsLo & 0x40) !== 0
+                    : (frameFlagsLo & 0x20) !== 0;
+                  if (hasGroupId && payloadLen > 1) {
+                    payloadOffset += 1;
+                    payloadLen -= 1;
+                  }
+                  if (
+                    majorVer === 4 && (frameFlagsLo & 0x01) !== 0 &&
+                    payloadLen > 4
+                  ) {
+                    payloadOffset += 4;
+                    payloadLen -= 4;
+                  }
+                  let frameBytes = await readSlice(
+                    payloadOffset,
+                    payloadLen,
+                  );
+                  if (
+                    tagUnsync ||
+                    (majorVer === 4 && (frameFlagsLo & 0x02) !== 0)
+                  ) {
+                    frameBytes = undoId3Unsync(frameBytes);
+                  }
+                  const val = decodeId3Text(frameBytes);
+                  if (frameId === "TIT2" && val) tags.title = val;
+                  else if (frameId === "TPE1" && val) tags.artist = val;
+                  else if (frameId === "TPE2" && val) tags.albumArtist = val;
+                  else if (frameId === "TALB" && val) tags.album = val;
+                  else if ((frameId === "TYER" || frameId === "TDRC") && val) {
+                    tags.year = val.slice(0, 4);
+                  } else if (frameId === "TRCK" && val) {
+                    const n = parseInt(val.split("/")[0], 10);
+                    if (Number.isFinite(n)) tags.track = n;
+                  }
                 }
               }
               pos += frameSize;
@@ -927,7 +1141,12 @@ export async function readAudioEmbeddedTags(
     } finally {
       f.close();
     }
-  })();
+  })().then((info) => {
+    if (!info && audioTagsCache.get(cacheKey) === promise) {
+      audioTagsCache.delete(cacheKey);
+    }
+    return info;
+  });
 
   setBoundedCache(audioTagsCache, cacheKey, promise);
   return await promise;

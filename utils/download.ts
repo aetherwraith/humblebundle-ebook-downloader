@@ -23,6 +23,7 @@ import {
   hasExpectedHash,
   HashOptions,
   isHashVerified,
+  resolveConvertedCbzSibling,
   tryHardlinkExistingFile,
   tryRelocateExistingFile,
   verifyHashWithLazyMd5Fallback,
@@ -182,7 +183,8 @@ function recordFailedDownload(
   });
 }
 
-const extractionQueue = newQueue(2);
+// Cap concurrent archive extractions to 1 to avoid thrashing USB/QLC SLC cache alongside active downloads
+const extractionQueue = newQueue(1);
 const activeExtractionPromises = new Set<Promise<void>>();
 
 export async function waitForExtractions(): Promise<void> {
@@ -257,24 +259,47 @@ function isVaultDownload(download: DownloadInfo): boolean {
   return Boolean(download.subProductId);
 }
 
-const DOWNLOAD_WRITE_BUFFER_SIZE = 256 * 1024; // 256 KiB double-buffered writes
+const DOWNLOAD_WRITE_BUFFER_SIZE = 512 * 1024; // 512 KiB pooled double-buffered writes for QLC alignment
+const freeDownloadWriteBuffers: Uint8Array<ArrayBuffer>[] = [];
+const MAX_POOLED_WRITE_BUFFERS = 8;
+
+function acquireDownloadWriteBuffer(): Uint8Array<ArrayBuffer> {
+  return freeDownloadWriteBuffers.pop() ??
+    new Uint8Array(new ArrayBuffer(DOWNLOAD_WRITE_BUFFER_SIZE));
+}
+
+function releaseDownloadWriteBuffer(buf: Uint8Array<ArrayBuffer>): void {
+  if (
+    buf.byteLength === DOWNLOAD_WRITE_BUFFER_SIZE &&
+    freeDownloadWriteBuffers.length < MAX_POOLED_WRITE_BUFFERS
+  ) {
+    freeDownloadWriteBuffers.push(buf);
+  }
+}
 
 /**
  * Feeds an existing `.part` file prefix into a fresh `StreamHasher` using 1 MiB reads
  * so a resumed HTTP 206 download hashes the full file in a single pass without re-reading
- * the newly downloaded tail.
+ * the newly downloaded tail. Strictly verifies exact prefix length and honors `AbortSignal`.
  */
 async function seedHasherFromPartPrefix(
   partPath: string,
   prefixBytes: number,
   hashOptions: HashOptions,
+  signal?: AbortSignal,
 ): Promise<StreamHasher> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
   const hasher = createStreamHasher(hashOptions);
   const f = await Deno.open(partPath, { read: true });
   const buf = new Uint8Array(1024 * 1024);
   let remaining = prefixBytes;
   try {
     while (remaining > 0) {
+      if (signal?.aborted) {
+        throw signal.reason ?? new DOMException("Aborted", "AbortError");
+      }
       const slice = remaining < buf.byteLength
         ? buf.subarray(0, remaining)
         : buf;
@@ -282,6 +307,11 @@ async function seedHasherFromPartPrefix(
       if (n === null || n === 0) break;
       hasher.update(slice.subarray(0, n));
       remaining -= n;
+    }
+    if (remaining !== 0) {
+      throw new Error(
+        `Partial file ${partPath} shrank during resume prefix hash (${remaining} bytes short)`,
+      );
     }
     return hasher;
   } catch (err) {
@@ -297,8 +327,8 @@ async function seedHasherFromPartPrefix(
 }
 
 /**
- * Single-pass streaming writer + hasher: coalesces small network chunks into 256 KiB
- * double-buffered disk writes and overlaps asynchronous OS writes with synchronous
+ * Single-pass streaming writer + hasher: coalesces small network chunks into 512 KiB
+ * pooled double-buffered disk writes and overlaps asynchronous OS writes with synchronous
  * hardware SHA-1 / native MD5 hashing (supporting both byte-0 and resumed `.part` streams).
  */
 async function writeAndHashSinglePass(
@@ -307,11 +337,20 @@ async function writeAndHashSinglePass(
   hashOptions: HashOptions,
   onAbort?: () => void,
   existingHasher?: StreamHasher,
+  expectedStreamBytes?: number,
 ): Promise<Checksums> {
   const hasher = existingHasher ?? createStreamHasher(hashOptions);
   const reader = downloadStream.getReader();
-  let activeBuf = new Uint8Array(DOWNLOAD_WRITE_BUFFER_SIZE);
-  let flushBuf = new Uint8Array(DOWNLOAD_WRITE_BUFFER_SIZE);
+  const useSmallInlineBuf = expectedStreamBytes !== undefined &&
+    expectedStreamBytes > 0 &&
+    expectedStreamBytes <= 64 * 1024;
+  let activeBuf = useSmallInlineBuf
+    ? new Uint8Array(new ArrayBuffer(expectedStreamBytes))
+    : acquireDownloadWriteBuffer();
+  let flushBuf = useSmallInlineBuf
+    ? new Uint8Array(new ArrayBuffer(expectedStreamBytes))
+    : acquireDownloadWriteBuffer();
+  const bufCap = activeBuf.byteLength;
   let offset = 0;
   let pendingWrite: Promise<void> | undefined;
 
@@ -327,8 +366,7 @@ async function writeAndHashSinglePass(
     flushBuf = toWrite;
     offset = 0;
     const slice = toWrite.subarray(0, len);
-    // Start async OS write first, then hash the exact same L2-hot 256 KiB slice synchronously
-    // (16-64x fewer OpenSSL FFI calls + true DMA/CPU overlap)
+    // Start async OS write first, then hash the exact same L2-hot slice synchronously
     pendingWrite = writeAll(saveFile, slice);
     pendingWrite.catch(() => {});
     hasher.update(slice);
@@ -340,7 +378,7 @@ async function writeAndHashSinglePass(
       if (done) break;
       if (!value || value.byteLength === 0) continue;
 
-      if (value.byteLength >= DOWNLOAD_WRITE_BUFFER_SIZE) {
+      if (value.byteLength >= bufCap) {
         if (offset > 0) await swapAndFlush();
         if (pendingWrite) {
           await pendingWrite;
@@ -350,7 +388,7 @@ async function writeAndHashSinglePass(
         pendingWrite.catch(() => {});
         hasher.update(value);
       } else {
-        if (offset + value.byteLength > DOWNLOAD_WRITE_BUFFER_SIZE) {
+        if (offset + value.byteLength > bufCap) {
           await swapAndFlush();
         }
         activeBuf.set(value, offset);
@@ -377,6 +415,10 @@ async function writeAndHashSinglePass(
   } finally {
     hasher.dispose();
     reader.releaseLock();
+    if (!useSmallInlineBuf) {
+      releaseDownloadWriteBuffer(activeBuf);
+      releaseDownloadWriteBuffer(flushBuf);
+    }
   }
 }
 
@@ -801,15 +843,17 @@ export async function doDownload(
     const hashOptions = getRequiredHashOptions(download);
 
     let hash: Checksums;
+    let stat: Deno.FileInfo;
     if (alreadyCompletePart) {
       hash = await hashFileDirect(partPath, existingPartSize, hashOptions);
+      stat = await Deno.stat(partPath);
     } else {
       if (!req.body) {
         throw new Error("Response body is empty");
       }
 
-      // Seed the `.part` prefix hasher BEFORE creating StreamProgress / arming the stall watchdog
-      // so slow USB prefix reads never falsely trip the network stall timer or leak a progress bar.
+      // Seed the `.part` prefix hasher BEFORE creating StreamProgress / arming the stall watchdog,
+      // honoring effectiveSignal and strictly verifying the exact prefix size on disk.
       let seededHasher: StreamHasher | undefined;
       if (isPartial && partPath === resumePartPath && existingPartSize > 0) {
         try {
@@ -817,6 +861,7 @@ export async function doDownload(
             partPath,
             existingPartSize,
             hashOptions,
+            effectiveSignal,
           );
         } catch (seedErr) {
           await req.body.cancel().catch(() => {});
@@ -828,9 +873,19 @@ export async function doDownload(
         saveFile = await Deno.open(
           partPath,
           isPartial
-            ? { write: true, create: true, append: true }
+            ? { write: true, create: true }
             : { write: true, create: true, truncate: true },
         );
+        if (isPartial) {
+          // Verify exact disk size and seek to existingPartSize (prevents splice corruption)
+          const curStat = await saveFile.stat();
+          if (curStat.size !== existingPartSize) {
+            throw new Error(
+              `Partial file ${partPath} size changed during resume (${curStat.size} != ${existingPartSize})`,
+            );
+          }
+          await saveFile.seek(existingPartSize, Deno.SeekMode.Start);
+        }
       } catch (openErr) {
         seededHasher?.dispose();
         await req.body.cancel().catch(() => {});
@@ -868,7 +923,10 @@ export async function doDownload(
           hashOptions,
           () => stallController.abort(),
           seededHasher,
+          contentLength > 0 ? contentLength : undefined,
         );
+        // fd-based fstat before close avoids an extra path lookup
+        stat = await saveFile.stat();
       } finally {
         try {
           saveFile.close();
@@ -878,8 +936,6 @@ export async function doDownload(
         saveFile = undefined;
       }
     }
-
-    const stat = await Deno.stat(partPath);
     const finalContentEncoding = !alreadyCompletePart
       ? req.headers.get("content-encoding")?.trim().toLowerCase()
       : undefined;
@@ -981,7 +1037,11 @@ export async function doDownload(
     if (options?.preserveMtime && !isNaN(download.date.getTime())) {
       try {
         await Deno.utime(filePath, download.date, download.date);
-        hash.verifiedMtime = download.date.getTime();
+        // Re-stat so exFAT/FAT32 2s mtime quantization matches `verifiedMtime` on next sync
+        const postUtime = await Deno.stat(filePath).catch(() => undefined);
+        hash.verifiedMtime = postUtime?.mtime
+          ? postUtime.mtime.getTime()
+          : download.date.getTime();
       } catch {
         if (stat.mtime) hash.verifiedMtime = stat.mtime.getTime();
       }
@@ -1945,7 +2005,14 @@ export function verifyItems(
       };
 
       try {
+        let targetFilePath = download.filePath;
+        let cacheKey = getChecksumCacheKey(
+          download.filePath,
+          download.fileName,
+          options?.downloadFolder,
+        );
         let stat: Deno.FileInfo;
+        let isConvertedCbzSibling = false;
         try {
           stat = await Deno.stat(download.filePath);
           if (!stat.isFile) {
@@ -1953,96 +2020,133 @@ export function verifyItems(
           }
         } catch (statErr) {
           if (await checkStorageDisconnect(statErr)) return;
-          const cacheKey = getChecksumCacheKey(
-            download.filePath,
-            download.fileName,
+          // Check converted `.cbz` sibling from `cbr2cbz --delete-original` before reporting missing
+          const convertedSibling = await resolveConvertedCbzSibling(
+            download,
+            unwrapChecksumsMap(checksums),
             options?.downloadFolder,
           );
-          if (
-            await isExtractedArchiveVerifiedOnDisk(
-              download,
-              checksums,
-              cacheKey,
-              options,
-            )
-          ) {
-            totals.doneDownloads++;
-            verifyProgress.increment();
+          if (convertedSibling) {
+            targetFilePath = convertedSibling.cbzPath;
+            cacheKey = convertedSibling.cbzCacheKey;
+            stat = convertedSibling.stat;
+            isConvertedCbzSibling = true;
+          } else {
+            if (
+              await isExtractedArchiveVerifiedOnDisk(
+                download,
+                checksums,
+                cacheKey,
+                options,
+              )
+            ) {
+              totals.doneDownloads++;
+              verifyProgress.increment();
+              return;
+            }
+            progressDebug(
+              progress,
+              `Missing file on disk: ${download.filePath}`,
+            );
+            await failOrRepair("missing on disk", "Missing on disk", "missing");
             return;
           }
-          progressDebug(progress, `Missing file on disk: ${download.filePath}`);
-          await failOrRepair("missing on disk", "Missing on disk", "missing");
-          return;
         }
 
         const expectedHashPresent = hasExpectedHash(download);
-        const reqHashOpts = getRequiredHashOptions(download);
+        const reqHashOpts = isConvertedCbzSibling
+          ? { sha1: true, md5: false }
+          : getRequiredHashOptions(download);
         const initialDiskHash = effectivePool
           ? await effectivePool.hashFile(
-            download.filePath,
+            targetFilePath,
             stat.size,
             reqHashOpts,
           )
           : await checksum(
-            download.filePath,
+            targetFilePath,
             progress,
             stat.size,
             reqHashOpts,
           );
         totals.checksums++;
-        const lazyVerify = expectedHashPresent
+
+        const existing = unwrapChecksumsMap(checksums)[cacheKey];
+        const nextMtime = stat.mtime?.getTime();
+        const verifiedNow = Date.now();
+        const expectedFp = getExpectedApiHashFingerprint(download);
+
+        // Check embedded/converted CBZ & known stale-API hash BEFORE triggering a 2nd USB read for lazy MD5!
+        const isEmbeddedCbzBase = (existing?.embeddedComicInfo === true ||
+          isConvertedCbzSibling) &&
+          (!existing?.originalApiHash ||
+            existing.originalApiHash === expectedFp) &&
+          existing?.verifiedSize === stat.size;
+        const isEmbeddedCbzHashMatchPre = isEmbeddedCbzBase &&
+          Boolean(
+            (existing?.sha1 && existing.sha1 === initialDiskHash.sha1) ||
+              (existing?.md5 && existing.md5 === initialDiskHash.md5),
+          );
+        const isEmbeddedCbzPendingHash = isEmbeddedCbzBase &&
+          !existing?.sha1 && !existing?.md5;
+        const isKnownStaleApiHashPre = expectedHashPresent &&
+          !options?.strictChecksums &&
+          existing?.acceptedApiMismatch === true &&
+          (!existing.failedApiHash || existing.failedApiHash === expectedFp) &&
+          (existing.verifiedSize === undefined ||
+            existing.verifiedSize === stat.size) &&
+          Boolean(
+            (existing.sha1 && existing.sha1 === initialDiskHash.sha1) ||
+              (existing.md5 && existing.md5 === initialDiskHash.md5),
+          );
+
+        const lazyVerify = expectedHashPresent &&
+            !isEmbeddedCbzHashMatchPre &&
+            !isEmbeddedCbzPendingHash &&
+            !isKnownStaleApiHashPre
           ? await verifyHashWithLazyMd5Fallback(
             download,
-            download.filePath,
+            targetFilePath,
             stat.size,
             initialDiskHash,
             progress,
             totals,
             effectivePool,
           )
-          : { verified: true, hash: initialDiskHash };
+          : {
+            verified: !expectedHashPresent ||
+              isEmbeddedCbzHashMatchPre ||
+              isEmbeddedCbzPendingHash ||
+              isKnownStaleApiHashPre,
+            hash: initialDiskHash,
+          };
         const diskHash = lazyVerify.hash;
 
-        const cacheKey = getChecksumCacheKey(
-          download.filePath,
-          download.fileName,
-          options?.downloadFolder,
-        );
-        const existing = unwrapChecksumsMap(checksums)[cacheKey];
-        const nextMtime = stat.mtime?.getTime();
-        const verifiedNow = Date.now();
-
-        const expectedFp = getExpectedApiHashFingerprint(download);
-        const isEmbeddedCbzBase = existing?.embeddedComicInfo === true &&
-          (!existing.originalApiHash ||
-            existing.originalApiHash === expectedFp) &&
-          existing.verifiedSize === stat.size;
         const isEmbeddedCbzHashMatch = isEmbeddedCbzBase &&
           Boolean(
-            (existing.sha1 && existing.sha1 === diskHash.sha1) ||
-              (existing.md5 && existing.md5 === diskHash.md5),
+            (existing?.sha1 && existing.sha1 === diskHash.sha1) ||
+              (existing?.md5 && existing.md5 === diskHash.md5),
           );
-        const isEmbeddedCbzPendingHash = isEmbeddedCbzBase &&
-          !existing.sha1 && !existing.md5;
 
         const hashMismatch = expectedHashPresent && !lazyVerify.verified &&
           !isEmbeddedCbzHashMatch && !isEmbeddedCbzPendingHash;
-        const isKnownStaleApiHash = hashMismatch &&
+        const isKnownStaleApiHash = isKnownStaleApiHashPre || (hashMismatch &&
           !options?.strictChecksums &&
           existing?.acceptedApiMismatch === true &&
           (!existing.failedApiHash || existing.failedApiHash === expectedFp) &&
           (existing.verifiedSize === undefined ||
             existing.verifiedSize === stat.size) &&
-          ((existing.sha1 && existing.sha1 === diskHash.sha1) ||
-            (existing.md5 && existing.md5 === diskHash.md5));
+          Boolean(
+            (existing.sha1 && existing.sha1 === diskHash.sha1) ||
+              (existing.md5 && existing.md5 === diskHash.md5),
+          ));
 
         let alreadyDeepValidated = false;
+        let pendingCommitEntry: Checksums | undefined;
 
         if (isEmbeddedCbzPendingHash) {
-          // Validate full ZIP CRC-32 integrity on first verify after zero-read embed,
-          // then cache the computed post-embed hash(es) for future verifies.
           const structure = await validateFileStructure(
-            download.filePath,
+            targetFilePath,
             true,
             effectivePool,
           );
@@ -2056,7 +2160,7 @@ export function verifyItems(
             await failOrRepair(reason, reason, "corrupt");
             return;
           }
-          checksums[cacheKey] = {
+          pendingCommitEntry = {
             ...existing,
             ...(diskHash.sha1 ? { sha1: diskHash.sha1 } : {}),
             ...(diskHash.md5 ? { md5: diskHash.md5 } : {}),
@@ -2064,36 +2168,33 @@ export function verifyItems(
             ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
             lastVerifiedAt: verifiedNow,
           };
-          await maybeFlushChecksums();
           progressDebug(
             progress,
             `Verified and cached post-embed checksum for ComicInfo CBZ: ${download.fileName}`,
           );
         } else if (isEmbeddedCbzHashMatch) {
-          checksums[cacheKey] = {
+          pendingCommitEntry = {
             ...existing,
             verifiedSize: stat.size,
             ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
             lastVerifiedAt: verifiedNow,
           };
-          await maybeFlushChecksums();
           progressDebug(
             progress,
-            `Verified locally-embedded ComicInfo CBZ: ${download.fileName}`,
+            `Verified locally-embedded/converted CBZ: ${download.fileName}`,
           );
         } else if (isKnownStaleApiHash) {
           progressDebug(
             progress,
             `Accepted known stale Humble API checksum for ${download.fileName} (disk file still matches previously verified download)`,
           );
-          checksums[cacheKey] = {
+          pendingCommitEntry = {
             ...existing,
             ...diskHash,
             verifiedSize: stat.size,
             ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
             lastVerifiedAt: verifiedNow,
           };
-          await maybeFlushChecksums();
         } else if (hashMismatch) {
           if (!repair) {
             totals.hashErrors = (totals.hashErrors ?? 0) + 1;
@@ -2104,7 +2205,6 @@ export function verifyItems(
               ...(nextMtime !== undefined ? { verifiedMtime: nextMtime } : {}),
               hashErrors: (existing?.hashErrors ?? 0) + 1,
               failedApiHash: expectedFp,
-              // Never mark a locally corrupted file as an accepted API mismatch
               acceptedApiMismatch: false,
             };
             await maybeFlushChecksums();
@@ -2135,7 +2235,7 @@ export function verifyItems(
             (keepExistingSha1 ? existing?.sha1 : undefined);
           const nextMd5 = diskHash.md5 ??
             (keepExistingMd5 ? existing?.md5 : undefined);
-          const cleanEntry: Checksums = {
+          pendingCommitEntry = {
             sha1: nextSha1,
             md5: nextMd5,
             verifiedSize: stat.size,
@@ -2148,27 +2248,24 @@ export function verifyItems(
               ? { calibreImportedHash: existing.calibreImportedHash }
               : {}),
           };
-          checksums[cacheKey] = cleanEntry;
-          await maybeFlushChecksums();
         }
 
+        // Run structural / deep validation BEFORE stamping `lastVerifiedAt` so corrupt files
+        // are NEVER marked freshly verified for subsequent `verify --older-than` runs!
         if (
           !alreadyDeepValidated &&
           (options?.deep || !expectedHashPresent || isKnownStaleApiHash)
         ) {
           const structure = await validateFileStructure(
-            download.filePath,
+            targetFilePath,
             Boolean(options?.deep),
             effectivePool,
           );
           if (!structure.valid) {
             const reason = structure.reason ?? "Corrupt file structure";
-            if (
-              !repair &&
-              unwrapChecksumsMap(checksums)[cacheKey]?.acceptedApiMismatch
-            ) {
+            if (!repair && existing?.acceptedApiMismatch) {
               checksums[cacheKey] = {
-                ...unwrapChecksumsMap(checksums)[cacheKey],
+                ...existing,
                 acceptedApiMismatch: false,
               };
               await maybeFlushChecksums();
@@ -2180,6 +2277,11 @@ export function verifyItems(
             await failOrRepair(reason, reason, "corrupt");
             return;
           }
+        }
+
+        if (pendingCommitEntry) {
+          checksums[cacheKey] = pendingCommitEntry;
+          await maybeFlushChecksums();
         }
 
         totals.doneDownloads++;

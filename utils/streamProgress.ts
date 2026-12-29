@@ -126,6 +126,10 @@ export class BandwidthLimiter {
     this.nextAvailableMs = 0;
   }
 
+  isActive(): boolean {
+    return this.bytesPerSecond > 0 || this.scheduleRules.length > 0;
+  }
+
   getRate(nowDate?: Date): number {
     if (this.scheduleRules.length === 0) return this.bytesPerSecond;
     return evaluateBandwidthSchedule(
@@ -332,7 +336,7 @@ export class StreamProgress extends TransformStream<Uint8Array, Uint8Array> {
             cleanupBar();
             throw signal.reason ?? new DOMException("Aborted", "AbortError");
           }
-          if (limiter) {
+          if (limiter?.isActive()) {
             pausedInLimiter = true;
             try {
               await limiter.consume(chunk.byteLength, signal);

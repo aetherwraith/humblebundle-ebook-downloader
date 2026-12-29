@@ -715,7 +715,7 @@ Deno.test("writeOpfSidecar - falls back to embedded PDF Author when publisher is
 
     const opf = await Deno.readTextFile(join(dir, "embedded.opf"));
     assert(opf.includes('<dc:creator opf:role="aut">Jane Doe</dc:creator>'));
-    assert(opf.includes("<dc:publisher>Jane Doe</dc:publisher>"));
+    assert(!opf.includes("<dc:publisher>Jane Doe</dc:publisher>"));
   });
 });
 

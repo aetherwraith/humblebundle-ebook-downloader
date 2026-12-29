@@ -70,17 +70,21 @@ export async function renameWithWindowsRetry(
 export async function writeFileAtomic(
   filePath: string,
   data: string | Uint8Array,
+  options?: { mode?: number },
 ): Promise<void> {
   const resolved = resolve(filePath);
   const parent = dirname(resolved);
   const tmpPath = `${resolved}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+  const writeOpts = options?.mode !== undefined && Deno.build.os !== "windows"
+    ? { mode: options.mode }
+    : undefined;
   try {
     try {
       await ensureDirCached(parent);
       if (typeof data === "string") {
-        await Deno.writeTextFile(tmpPath, data);
+        await Deno.writeTextFile(tmpPath, data, writeOpts);
       } else {
-        await Deno.writeFile(tmpPath, data);
+        await Deno.writeFile(tmpPath, data, writeOpts);
       }
     } catch (err) {
       // Directory may have been removed externally since being cached — retry once
@@ -88,13 +92,16 @@ export async function writeFileAtomic(
         forgetEnsuredDir(parent);
         await ensureDirCached(parent);
         if (typeof data === "string") {
-          await Deno.writeTextFile(tmpPath, data);
+          await Deno.writeTextFile(tmpPath, data, writeOpts);
         } else {
-          await Deno.writeFile(tmpPath, data);
+          await Deno.writeFile(tmpPath, data, writeOpts);
         }
       } else {
         throw err;
       }
+    }
+    if (options?.mode !== undefined && Deno.build.os !== "windows") {
+      await Deno.chmod(tmpPath, options.mode).catch(() => {});
     }
     await renameWithWindowsRetry(tmpPath, resolved);
   } catch (err) {
@@ -160,7 +167,8 @@ export async function writeAll(
 ): Promise<void> {
   let offset = 0;
   while (offset < data.byteLength) {
-    const n = await file.write(data.subarray(offset));
+    const slice = offset === 0 ? data : data.subarray(offset);
+    const n = await file.write(slice);
     if (n <= 0) {
       throw new Error("Short write: wrote 0 bytes");
     }
@@ -234,6 +242,35 @@ const inProcessLocks = new Set<string>();
  * by a live process using kernel `FsFile.tryLock(true)` (works reliably on Windows too,
  * where `isProcessAlive` cannot safely inspect arbitrary external PIDs).
  */
+const lockTextDecoder = new TextDecoder();
+
+async function readOpenFileText(
+  file: Deno.FsFile,
+  maxBytes = 16_384,
+): Promise<string> {
+  await file.seek(0, Deno.SeekMode.Start);
+  const buf = new Uint8Array(maxBytes);
+  let total = 0;
+  while (total < maxBytes) {
+    const n = await file.read(buf.subarray(total));
+    if (n === null || n === 0) break;
+    total += n;
+  }
+  return lockTextDecoder.decode(buf.subarray(0, total));
+}
+
+function parseLockPayloadText(raw: string): Partial<LockFilePayload> {
+  if (!raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object"
+      ? (parsed as Partial<LockFilePayload>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 export async function probeLockHeld(downloadFolder: string): Promise<{
   exists: boolean;
   held: boolean;
@@ -255,15 +292,18 @@ export async function probeLockHeld(downloadFolder: string): Promise<{
   let pid: number | undefined;
   let command: string | undefined;
   let createdAt: string | undefined;
-  try {
-    const parsed = JSON.parse(
-      await Deno.readTextFile(lockPath),
-    ) as Partial<LockFilePayload>;
+  const applyPayload = (parsed: Partial<LockFilePayload>) => {
     if (typeof parsed.pid === "number") pid = parsed.pid;
     if (typeof parsed.command === "string") command = parsed.command;
     if (typeof parsed.createdAt === "string") createdAt = parsed.createdAt;
-  } catch {
-    // Corrupt lockfile payload
+  };
+
+  if (Deno.build.os !== "windows") {
+    try {
+      applyPayload(parseLockPayloadText(await Deno.readTextFile(lockPath)));
+    } catch {
+      // ignore
+    }
   }
 
   const lockMapKey = normalizeFsKey(lockPath);
@@ -280,6 +320,11 @@ export async function probeLockHeld(downloadFolder: string): Promise<{
     if (typeof tryLockFn === "function") {
       const acquired = await tryLockFn.call(file, true);
       if (acquired) {
+        try {
+          applyPayload(parseLockPayloadText(await readOpenFileText(file)));
+        } catch {
+          // ignore
+        }
         try {
           file.unlockSync();
         } catch {
@@ -369,29 +414,41 @@ export async function acquireDownloadLock(
   const encoded = new TextEncoder().encode(JSON.stringify(payload, null, 2));
 
   // Primary path: kernel-enforced advisory lock via FsFile.tryLock(true)
+  // Loops up to 3 times to guard against the POSIX `flock + unlink` inode race where
+  // another holder unlinks the old lockfile right between our open() and tryLock().
   let lockFile: Deno.FsFile | undefined;
   try {
-    lockFile = await Deno.open(lockPath, {
-      read: true,
-      write: true,
-      create: true,
-    });
-    const tryLockFn = (lockFile as unknown as {
-      tryLock?: (exclusive?: boolean) => Promise<boolean>;
-    }).tryLock;
+    for (let flockAttempt = 0; flockAttempt < 3; flockAttempt++) {
+      lockFile = await Deno.open(lockPath, {
+        read: true,
+        write: true,
+        create: true,
+      });
+      const tryLockFn = (lockFile as unknown as {
+        tryLock?: (exclusive?: boolean) => Promise<boolean>;
+      }).tryLock;
 
-    if (typeof tryLockFn === "function") {
+      if (typeof tryLockFn !== "function") {
+        lockFile.close();
+        lockFile = undefined;
+        break;
+      }
+
       const acquired = await tryLockFn.call(lockFile, true);
       if (!acquired) {
         let existingPid: number | undefined;
         let existingCmd: string | undefined;
-        try {
-          const raw = await Deno.readTextFile(lockPath);
-          const existing = JSON.parse(raw) as Partial<LockFilePayload>;
-          existingPid = existing.pid;
-          existingCmd = existing.command;
-        } catch {
-          // ignore
+        // On Windows, mandatory LockFileEx blocks reading a locked file even on the same handle
+        if (Deno.build.os !== "windows") {
+          try {
+            const existing = parseLockPayloadText(
+              await readOpenFileText(lockFile),
+            );
+            existingPid = existing.pid;
+            existingCmd = existing.command;
+          } catch {
+            // ignore
+          }
         }
         lockFile.close();
         lockFile = undefined;
@@ -405,27 +462,57 @@ export async function acquireDownloadLock(
         );
       }
 
+      // POSIX inode verification: ensure the locked fd still points to the live directory entry
+      if (Deno.build.os !== "windows") {
+        let sameInode = true;
+        try {
+          const [fdStat, pathStat] = await Promise.all([
+            lockFile.stat(),
+            Deno.stat(lockPath),
+          ]);
+          if (
+            fdStat.ino !== null &&
+            pathStat.ino !== null &&
+            (fdStat.ino !== pathStat.ino || fdStat.dev !== pathStat.dev)
+          ) {
+            sameInode = false;
+          }
+        } catch {
+          sameInode = false;
+        }
+        if (!sameInode) {
+          try {
+            lockFile.unlockSync();
+          } catch {
+            // ignore
+          }
+          lockFile.close();
+          lockFile = undefined;
+          continue;
+        }
+      }
+
       // Guard against stale lockfile with a live external PID written by an older version
-      try {
-        const prevRaw = await Deno.readTextFile(lockPath);
-        if (prevRaw.trim()) {
-          const prev = JSON.parse(prevRaw) as Partial<LockFilePayload>;
+      // Read from the already-open locked handle (safe on both POSIX and Windows).
+      if (Deno.build.os !== "windows") {
+        try {
+          const prev = parseLockPayloadText(await readOpenFileText(lockFile));
           if (
             typeof prev.pid === "number" &&
             prev.pid !== Deno.pid &&
             prev.token &&
-            Deno.build.os !== "windows" &&
             isProcessAlive(prev.pid)
           ) {
-            // Note: because we hold the kernel exclusive lock, any current-version process
-            // would have blocked tryLock above. Only an un-flocked older lockfile with a
-            // live PID reaches here; check age < 24h before failing.
             const createdMs = prev.createdAt ? Date.parse(prev.createdAt) : NaN;
             const ageMs = Number.isFinite(createdMs)
               ? Date.now() - createdMs
               : Infinity;
             if (ageMs < STALE_LOCK_MAX_AGE_MS) {
-              // Check if process cmdline looks like deno/humble (or keep test PIDs respected)
+              try {
+                lockFile.unlockSync();
+              } catch {
+                // ignore
+              }
               lockFile.close();
               lockFile = undefined;
               throw new Error(
@@ -435,12 +522,14 @@ export async function acquireDownloadLock(
               );
             }
           }
+        } catch (err) {
+          if (
+            err instanceof Error && err.message.includes("Another humble-dl")
+          ) {
+            throw err;
+          }
+          // Corrupt or empty previous lockfile — overwrite cleanly
         }
-      } catch (err) {
-        if (err instanceof Error && err.message.includes("Another humble-dl")) {
-          throw err;
-        }
-        // Corrupt or empty previous lockfile — overwrite cleanly
       }
 
       const heldFile = lockFile!;
@@ -496,8 +585,6 @@ export async function acquireDownloadLock(
         },
       };
     }
-    lockFile.close();
-    lockFile = undefined;
   } catch (err) {
     try {
       lockFile?.close();

@@ -10,13 +10,16 @@ import { DownloadInfo, Options } from "../types/general.ts";
 
 const textDecoder = new TextDecoder();
 
-function shellQuote(val: string): string {
+export function shellQuote(val: string, os: string = Deno.build.os): string {
   const safeVal = val.replace(/[\r\n]+/g, " ");
-  if (Deno.build.os === "windows") {
-    // Escape `%` (env var expansion), `!` (delayed expansion), and `"` safely for `cmd /s /c`
+  if (os === "windows") {
+    // Under `cmd /s /c`, quotes cannot be safely escaped inside `"..."` without closing
+    // the string and exposing shell metacharacters (& | < > ^). Neutralize `"`, `%`, and `!`
+    // before wrapping in double quotes so untrusted filenames can never break out.
     const escaped = safeVal
+      .replaceAll('"', "'")
       .replaceAll("%", "%%")
-      .replaceAll('"', '""');
+      .replaceAll("!", "^!");
     return `"${escaped}"`;
   }
   return `'${safeVal.replaceAll("'", "'\\''")}'`;
@@ -138,7 +141,7 @@ export async function applyPostDownloadSidecars(
   }
   if (wantSeriesJson) {
     metadataTasks.push(
-      writeSeriesJsonSidecar(download, false).catch(() => {}),
+      writeSeriesJsonSidecar(download, overwrite).catch(() => {}),
     );
   }
   if (metadataTasks.length > 0) {

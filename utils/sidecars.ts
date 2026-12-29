@@ -3,6 +3,7 @@ import { COVER_EXTENSIONS } from "./checksums.ts";
 import {
   extractEmbeddedCoverFromArchive,
   readAudioEmbeddedTags,
+  readCbzArchiveSummary,
   readCbzComicInfo,
   readEpubEmbeddedInfo,
   readPdfEmbeddedInfo,
@@ -14,12 +15,22 @@ import {
   replaceFileExtension,
   sanitizeFilename,
   stripFileExtension,
+  truncateUtf8Filename,
 } from "./generic.ts";
 import { MultiBarWrapper, progressLog } from "./progressWrapper.ts";
 import { fetchWithRetry } from "./web.ts";
-import { appendOrReplaceZipEntry, withZipArchive } from "./zipReader.ts";
+import { appendOrReplaceZipEntry } from "./zipReader.ts";
 import { Bundle } from "../types/bundle.ts";
 import { DownloadInfo, Options } from "../types/general.ts";
+
+export interface EnrichedOpfMetadata {
+  authors?: string[];
+  publishers?: string[];
+  publishDate?: string;
+  description?: string;
+  subjects?: string[];
+  isbn?: string;
+}
 
 // deno-lint-ignore no-control-regex
 const XML_ILLEGAL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g;
@@ -43,8 +54,6 @@ export async function fileExistsAndNonEmpty(path: string): Promise<boolean> {
   }
 }
 
-const utf8Decoder = new TextDecoder("utf-8");
-
 export function getCoverSidecarPath(
   download: DownloadInfo,
 ): string | undefined {
@@ -62,26 +71,17 @@ export function getCoverSidecarPath(
   return resolve(replaceFileExtension(download.filePath, ext));
 }
 
-function hasExplicitImageExt(urlStr: string): boolean {
-  try {
-    const iconUrl = new URL(urlStr);
-    const parsedExt = extname(basename(iconUrl.pathname)).toLowerCase();
-    return COVER_EXTENSIONS.includes(parsedExt);
-  } catch {
-    return false;
-  }
-}
-
 async function findExistingCoverSidecar(
   filePath: string,
 ): Promise<string | undefined> {
-  for (const ext of COVER_EXTENSIONS) {
-    const candidate = resolve(replaceFileExtension(filePath, ext));
-    if (await fileExistsAndNonEmpty(candidate)) {
-      return candidate;
-    }
-  }
-  return undefined;
+  const candidates = COVER_EXTENSIONS.map((ext) =>
+    resolve(replaceFileExtension(filePath, ext))
+  );
+  const results = await Promise.all(
+    candidates.map((c) => fileExistsAndNonEmpty(c)),
+  );
+  const idx = results.findIndex(Boolean);
+  return idx >= 0 ? candidates[idx] : undefined;
 }
 
 const IMAGE_MIME_TO_EXT: Record<string, string> = {
@@ -139,9 +139,7 @@ export async function downloadCoverArt(
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   if (signal?.aborted) return undefined;
-  const stemKey = `${normalizeFsKey(stripFileExtension(download.filePath))}|${
-    overwrite ? "1" : "0"
-  }`;
+  const stemKey = normalizeFsKey(stripFileExtension(download.filePath));
   const existingTask = inFlightCovers.get(stemKey);
   if (existingTask) {
     const res = await existingTask;
@@ -180,9 +178,9 @@ export async function downloadCoverArt(
           if (!contentType || Object.hasOwn(IMAGE_MIME_TO_EXT, contentType)) {
             const bytes = new Uint8Array(await res.arrayBuffer());
             if (bytes.byteLength > 0) {
+              // Always honor actual HTTP Content-Type (Imgix CDN returns WebP/JPEG for .png?auto=format)
               const mimeExt = IMAGE_MIME_TO_EXT[contentType];
-              const urlHasExt = hasExplicitImageExt(download.icon);
-              const finalPath = mimeExt && !urlHasExt
+              const finalPath = mimeExt
                 ? resolve(replaceFileExtension(download.filePath, mimeExt))
                 : coverPath;
               await writeFileAtomic(finalPath, bytes);
@@ -343,9 +341,10 @@ function buildSidecarMetadata(download: DownloadInfo) {
   const volMatch = rawTitle.match(VOLUME_INDEX_RE);
   const seriesIndex = parsedComic.number ?? volMatch?.[1];
   const volume = parsedComic.volume;
-  const identifier = escapeXml(
-    download.gameKey || download.machineName || download.fileName,
-  );
+  const rawIdentifier = download.gameKey && download.machineName
+    ? `${download.gameKey}:${download.machineName}`
+    : (download.machineName || download.gameKey || download.fileName);
+  const identifier = escapeXml(rawIdentifier);
   return {
     title,
     series,
@@ -370,6 +369,7 @@ export async function writeOpfSidecar(
   download: DownloadInfo,
   overwrite = true,
   knownCoverPath?: string | null,
+  enriched?: EnrichedOpfMetadata,
 ): Promise<void> {
   if (!EBOOK_OPF_EXT_RE.test(download.fileName)) return;
   const opfPath = resolve(replaceFileExtension(download.filePath, ".opf"));
@@ -377,52 +377,43 @@ export async function writeOpfSidecar(
 
   const meta = buildSidecarMetadata(download);
   let creators: string[] = [meta.creator];
+  let hasEmbeddedAuthor = false;
   let publisher = meta.publisher;
   let dateStr = meta.dateStr;
   let seriesName = meta.series;
   let seriesIndex = meta.seriesIndex;
-  let isbnTag = "";
-  let descTag = "";
-  let langTag = "";
+  let isbnValue: string | undefined;
+  let descValue: string | undefined;
+  let langValue: string | undefined;
 
   const lower = download.filePath.toLowerCase();
   if (lower.endsWith(".epub")) {
     const epubInfo = await readEpubEmbeddedInfo(download.filePath);
     if (epubInfo?.creators && epubInfo.creators.length > 0) {
       creators = epubInfo.creators.map((c) => escapeXml(c));
+      hasEmbeddedAuthor = true;
     } else if (epubInfo?.creator) {
       creators = [escapeXml(epubInfo.creator)];
+      hasEmbeddedAuthor = true;
     }
     if (epubInfo?.publisher) publisher = escapeXml(epubInfo.publisher);
     if (epubInfo?.date) dateStr = epubInfo.date;
-    if (epubInfo?.isbn) {
-      isbnTag = `\n    <dc:identifier opf:scheme="ISBN">${
-        escapeXml(epubInfo.isbn)
-      }</dc:identifier>`;
-    }
-    if (epubInfo?.description) {
-      descTag = `\n    <dc:description>${
-        escapeXml(epubInfo.description)
-      }</dc:description>`;
-    }
-    if (epubInfo?.language) {
-      langTag = `\n    <dc:language>${
-        escapeXml(epubInfo.language)
-      }</dc:language>`;
-    }
+    if (epubInfo?.isbn) isbnValue = epubInfo.isbn;
+    if (epubInfo?.description) descValue = epubInfo.description;
+    if (epubInfo?.language) langValue = epubInfo.language;
   } else if (lower.endsWith(".pdf")) {
     const pdfInfo = await readPdfEmbeddedInfo(download.filePath);
-    if (pdfInfo?.author) creators = [escapeXml(pdfInfo.author)];
-    if (pdfInfo?.date) dateStr = pdfInfo.date;
-    if (pdfInfo?.description) {
-      descTag = `\n    <dc:description>${
-        escapeXml(pdfInfo.description)
-      }</dc:description>`;
+    if (pdfInfo?.author) {
+      creators = [escapeXml(pdfInfo.author)];
+      hasEmbeddedAuthor = true;
     }
+    if (pdfInfo?.date) dateStr = pdfInfo.date;
+    if (pdfInfo?.description) descValue = pdfInfo.description;
   } else if (lower.endsWith(".cbz")) {
     const cbzInfo = await readCbzComicInfo(download.filePath);
     if (cbzInfo?.creators && cbzInfo.creators.length > 0) {
       creators = cbzInfo.creators.map((c) => escapeXml(c));
+      hasEmbeddedAuthor = true;
     }
     if (cbzInfo?.publisher) publisher = escapeXml(cbzInfo.publisher);
     if (cbzInfo?.date) dateStr = cbzInfo.date;
@@ -430,17 +421,51 @@ export async function writeOpfSidecar(
     if (cbzInfo?.number ?? cbzInfo?.volume) {
       seriesIndex = cbzInfo.number ?? cbzInfo.volume;
     }
-    if (cbzInfo?.summary) {
-      descTag = `\n    <dc:description>${
-        escapeXml(cbzInfo.summary)
-      }</dc:description>`;
+    if (cbzInfo?.summary) descValue = cbzInfo.summary;
+    if (cbzInfo?.language) langValue = cbzInfo.language;
+  }
+
+  // Merge OpenLibrary / external enrichment where embedded metadata is missing
+  if (enriched) {
+    if (!hasEmbeddedAuthor && enriched.authors && enriched.authors.length > 0) {
+      creators = enriched.authors.map((a) => escapeXml(a));
     }
-    if (cbzInfo?.language) {
-      langTag = `\n    <dc:language>${
-        escapeXml(cbzInfo.language)
-      }</dc:language>`;
+    if (!publisher && enriched.publishers && enriched.publishers.length > 0) {
+      publisher = escapeXml(enriched.publishers[0]);
+    }
+    if (!isbnValue && enriched.isbn) {
+      isbnValue = enriched.isbn;
+    }
+    if (!descValue && enriched.description) {
+      descValue = enriched.description;
+    }
+    if (enriched.publishDate && /^\d{4}/.test(enriched.publishDate)) {
+      dateStr = enriched.publishDate;
     }
   }
+
+  const isbnTag = isbnValue
+    ? `\n    <dc:identifier opf:scheme="ISBN">${
+      escapeXml(isbnValue)
+    }</dc:identifier>`
+    : "";
+  const descTag = descValue
+    ? `\n    <dc:description>${escapeXml(descValue)}</dc:description>`
+    : "";
+  const langTag = langValue
+    ? `\n    <dc:language>${escapeXml(langValue)}</dc:language>`
+    : "";
+
+  const subjects = [meta.bundleSeries];
+  if (enriched?.subjects) {
+    for (const s of enriched.subjects.slice(0, 8)) {
+      const esc = escapeXml(s);
+      if (esc && !subjects.includes(esc)) subjects.push(esc);
+    }
+  }
+  const subjectTags = subjects
+    .map((s) => `    <dc:subject>${s}</dc:subject>`)
+    .join("\n");
 
   const creatorTags = creators
     .map((c) => `    <dc:creator opf:role="aut">${c}</dc:creator>`)
@@ -452,8 +477,9 @@ export async function writeOpfSidecar(
   const coverMime = existingCover
     ? (EXT_TO_IMAGE_MIME[extname(existingCover).toLowerCase()] ?? "image/jpeg")
     : "";
+  // OPF 2.0 spec requires `<meta name="cover" content="<manifest item id>"/>`
   const coverTag = coverBase
-    ? `\n    <meta name="cover" content="${coverBase}"/>`
+    ? `\n    <meta name="cover" content="cover"/>`
     : "";
   const manifestAndGuide = coverBase
     ? `\n  <manifest>\n    <item id="cover" href="${coverBase}" media-type="${coverMime}"/>\n  </manifest>\n  <guide>\n    <reference type="cover" title="Cover" href="${coverBase}"/>\n  </guide>`
@@ -463,9 +489,8 @@ export async function writeOpfSidecar(
       escapeXml(seriesIndex)
     }"/>`
     : "";
-  const resolvedPublisher = publisher || creators[0];
-  const publisherTag = resolvedPublisher
-    ? `\n    <dc:publisher>${resolvedPublisher}</dc:publisher>`
+  const publisherTag = publisher
+    ? `\n    <dc:publisher>${publisher}</dc:publisher>`
     : "";
 
   const opf = `<?xml version="1.0" encoding="utf-8"?>
@@ -476,7 +501,7 @@ export async function writeOpfSidecar(
 ${creatorTags}${publisherTag}${
     dateStr ? `\n    <dc:date>${escapeXml(dateStr)}</dc:date>` : ""
   }${descTag}${langTag}
-    <dc:subject>${meta.bundleSeries}</dc:subject>
+${subjectTags}
     <meta name="calibre:series" content="${seriesName}"/>${seriesIndexTag}${coverTag}
   </metadata>${manifestAndGuide}
 </package>
@@ -511,21 +536,40 @@ export async function writeNfoSidecar(
     const albumTitle = audioTags?.album
       ? escapeXml(audioTags.album)
       : meta.title;
+    const trackTitle = audioTags?.title
+      ? escapeXml(audioTags.title)
+      : meta.title;
     const artist = audioTags?.artist
       ? escapeXml(audioTags.artist)
       : meta.creator;
+    const albumArtist = audioTags?.albumArtist
+      ? escapeXml(audioTags.albumArtist)
+      : artist;
     const year = audioTags?.year
       ? escapeXml(audioTags.year)
       : meta.dateStr
       ? meta.dateStr.slice(0, 4)
       : "";
     const yearTag = year ? `\n  <year>${year}</year>` : "";
+    const trackNumTag = audioTags?.track
+      ? `\n  <track>${audioTags.track}</track>`
+      : "";
 
-    const nfoXml = `<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+    const trackNfoXml = `<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<track>
+  <title>${trackTitle}</title>
+  <album>${albumTitle}</album>
+  <artist>${artist}</artist>
+  <albumartist>${albumArtist}</albumartist>${trackNumTag}
+  <label>${meta.publisher || meta.creator}</label>
+  <tag>${meta.bundleSeries}</tag>${yearTag}${thumbTag}
+</track>
+`;
+    const albumNfoXml = `<?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <album>
   <title>${albumTitle}</title>
   <artist>${artist}</artist>
-  <albumartist>${artist}</albumartist>
+  <albumartist>${albumArtist}</albumartist>
   <label>${meta.publisher || meta.creator}</label>
   <tag>${meta.bundleSeries}</tag>${yearTag}${thumbTag}
 </album>
@@ -534,12 +578,12 @@ export async function writeNfoSidecar(
       replaceFileExtension(download.filePath, ".nfo"),
     );
     if (overwrite || !(await fileExistsAndNonEmpty(trackNfoPath))) {
-      await writeFileAtomic(trackNfoPath, nfoXml);
+      await writeFileAtomic(trackNfoPath, trackNfoXml);
     }
     const albumNfoPath = resolve(download.downloadPath, "album.nfo");
     await withFolderSidecarLock(albumNfoPath, async () => {
       if (overwrite || !(await fileExistsAndNonEmpty(albumNfoPath))) {
-        await writeFileAtomic(albumNfoPath, nfoXml);
+        await writeFileAtomic(albumNfoPath, albumNfoXml);
       }
     });
     return;
@@ -619,7 +663,7 @@ export function buildComicInfoXml(
 `;
 }
 
-const PRESERVED_COMICINFO_TAGS = [
+const PRESERVED_COMICINFO_REGEXES: Array<{ tag: string; re: RegExp }> = [
   "Summary",
   "Writer",
   "Penciller",
@@ -643,14 +687,15 @@ const PRESERVED_COMICINFO_TAGS = [
   "AlternateSeries",
   "AlternateNumber",
   "Pages",
-];
+].map((tag) => ({
+  tag,
+  re: new RegExp(`<${tag}\\b(?![^>]*\\/>)[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"),
+}));
 
 function extractPreservedComicInfoTags(existingXml: string): string[] {
   const kept: string[] = [];
-  for (const tag of PRESERVED_COMICINFO_TAGS) {
-    const m = existingXml.match(
-      new RegExp(`<${tag}\\b(?![^>]*\\/>)[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"),
-    );
+  for (const { tag, re } of PRESERVED_COMICINFO_REGEXES) {
+    const m = existingXml.match(re);
     if (m?.[1]?.trim()) {
       kept.push(`<${tag}>${m[1].trim()}</${tag}>`);
     }
@@ -661,8 +706,8 @@ function extractPreservedComicInfoTags(existingXml: string): string[] {
 /**
  * Writes an external `<fileStem>.xml` ComicInfo sidecar (when `writeExternalXml` is true)
  * and/or embeds `ComicInfo.xml` directly inside `.cbz` archives in pure Deno (when `embedInCbz` is true).
- * Counts comic page images for `<PageCount>`, preserves existing embedded creator/summary/manga tags,
- * and fast-exits without scanning pages or rewriting when `ComicInfo.xml` already exists and `!embedOverwrite`.
+ * Reuses cached CBZ archive summaries to avoid duplicate ZIP opens, preserves publisher-embedded
+ * creator/summary/manga tags, and fast-exits when `ComicInfo.xml` already exists and `!embedOverwrite`.
  */
 export async function writeComicInfoSidecar(
   download: DownloadInfo,
@@ -679,36 +724,14 @@ export async function writeComicInfoSidecar(
   const isCbz = download.filePath.toLowerCase().endsWith(".cbz");
 
   if (isCbz) {
-    let earlySkip = false;
-    await withZipArchive(download.filePath, async (archive) => {
-      if (archive.hasEntry("ComicInfo.xml", true)) {
-        alreadyHasComicInfo = true;
-        // Fast path: when only embedding (no external XML) and not force-overwriting publisher XML,
-        // stop immediately after checking Central Directory (zero entry reads / zero page scan).
-        if (!embedOverwrite && !writeExternalXml) {
-          earlySkip = true;
-          return;
-        }
-        const existingBytes = await archive.readEntry("ComicInfo.xml");
-        if (existingBytes) {
-          existingEmbeddedXml = utf8Decoder.decode(existingBytes);
-        }
+    const summary = await readCbzArchiveSummary(download.filePath);
+    if (summary) {
+      alreadyHasComicInfo = summary.hasComicInfo;
+      if (alreadyHasComicInfo && !embedOverwrite && !writeExternalXml) {
+        return { cbzModified: false };
       }
-      let pages = 0;
-      for (const name of archive.listEntries()) {
-        if (!name || name.endsWith("/") || name.startsWith("__MACOSX/")) {
-          continue;
-        }
-        const base = name.slice(name.lastIndexOf("/") + 1);
-        if (base.startsWith("._")) continue;
-        if (COVER_EXTENSIONS.includes(extname(base).toLowerCase())) {
-          pages++;
-        }
-      }
-      if (pages > 0) pageCount = pages;
-    });
-    if (earlySkip) {
-      return { cbzModified: false };
+      existingEmbeddedXml = summary.comicInfoXml;
+      if (summary.pageCount > 0) pageCount = summary.pageCount;
     }
   }
 
@@ -822,7 +845,7 @@ export async function writeExternalLinkSidecars(
           const linkLabel = st.name && st.name !== sp.human_name
             ? ` (${sanitizeFilename(st.name)})`
             : "";
-          const fileName = `${baseTitle}${linkLabel}.url`;
+          const fileName = truncateUtf8Filename(`${baseTitle}${linkLabel}.url`);
           const targetPath = resolve(
             options.downloadFolder,
             bundleDir,
@@ -844,4 +867,94 @@ export async function writeExternalLinkSidecars(
     }
   }
   return count;
+}
+
+/**
+ * Generates ComicBookLover XML `.cbl` reading lists (supported by Komga, Kavita, Mylar,
+ * YACReader, and CDisplayEx) for each bundle containing comic books, ordered naturally by
+ * parsed series name + volume/issue number.
+ */
+export async function writeReadingListsCbl(
+  items: DownloadInfo[],
+  options: Options,
+  progress?: MultiBarWrapper,
+): Promise<string[]> {
+  const comicsByBundle = new Map<string, DownloadInfo[]>();
+  for (const item of items) {
+    if (!COMIC_EXT_RE.test(item.fileName)) continue;
+    const bundleName = item.bundle || item.gameKey || "Humble Comics";
+    let list = comicsByBundle.get(bundleName);
+    if (!list) {
+      list = [];
+      comicsByBundle.set(bundleName, list);
+    }
+    list.push(item);
+  }
+
+  const written: string[] = [];
+  for (const [bundleName, bundleItems] of comicsByBundle) {
+    if (bundleItems.length === 0) continue;
+    const sorted = [...bundleItems].sort((a, b) => {
+      const pa = parseComicTitleInfo(a.name || a.fileName);
+      const pb = parseComicTitleInfo(b.name || b.fileName);
+      const sa = pa.series || a.name || a.fileName;
+      const sb = pb.series || b.name || b.fileName;
+      const cmpSeries = sa.localeCompare(sb, undefined, { numeric: true });
+      if (cmpSeries !== 0) return cmpSeries;
+      const na = Number(pa.number ?? pa.volume ?? "0");
+      const nb = Number(pb.number ?? pb.volume ?? "0");
+      if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) {
+        return na - nb;
+      }
+      return (a.name || a.fileName).localeCompare(
+        b.name || b.fileName,
+        undefined,
+        { numeric: true },
+      );
+    });
+
+    const bookNodes = sorted.map((item) => {
+      const rawTitle = item.name || item.fileName;
+      const parsed = parseComicTitleInfo(rawTitle);
+      const series = escapeXml(parsed.series || rawTitle);
+      const numAttr = parsed.number
+        ? ` Number="${escapeXml(parsed.number)}"`
+        : "";
+      const volAttr = parsed.volume
+        ? ` Volume="${escapeXml(parsed.volume)}"`
+        : "";
+      const yearAttr = item.date && !isNaN(item.date.getTime())
+        ? ` Year="${item.date.getUTCFullYear()}"`
+        : "";
+      return `    <Book Series="${series}"${numAttr}${volAttr}${yearAttr} />`;
+    });
+
+    const cblXml = `<?xml version="1.0" encoding="utf-8"?>
+<ReadingList xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <Name>${escapeXml(bundleName)}</Name>
+  <Books>
+${bookNodes.join("\n")}
+  </Books>
+</ReadingList>
+`;
+
+    const safeFile = truncateUtf8Filename(
+      `${sanitizeFilename(bundleName) || "reading-list"}.cbl`,
+    );
+    const outDir = options.bundleFolders
+      ? resolve(options.downloadFolder, sanitizeFilename(bundleName))
+      : resolve(options.downloadFolder, "reading-lists");
+    const targetPath = resolve(outDir, safeFile);
+
+    if (options.dryRun) {
+      progressLog(
+        progress,
+        `[Dry Run] Would write reading list: ${targetPath} (${sorted.length} comics)`,
+      );
+    } else {
+      await writeFileAtomic(targetPath, cblXml);
+    }
+    written.push(targetPath);
+  }
+  return written;
 }

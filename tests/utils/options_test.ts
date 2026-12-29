@@ -72,7 +72,7 @@ Deno.test("validateInitialOptions & generateShellCompletion - completions works 
   assert(zshScript.includes("--bundle-key"));
 
   const fishScript = generateShellCompletion("fish");
-  assert(fishScript.includes("complete -c humblebundle-ebook-downloader"));
+  assert(fishScript.includes("complete -c humble-dl"));
   assert(fishScript.includes("-l link-duplicates"));
 });
 

@@ -115,19 +115,30 @@ export function buildWebhookRequest(
   return { body, headers };
 }
 
+function sanitizeHttpHeaderValue(val: string): string {
+  // HTTP header values must be ISO-8859-1 without CR/LF
+  return val
+    .replace(/[\r\n]+/g, " ")
+    .replace(/[^\x20-\x7e\xa0-\xff]/g, "")
+    .trim() || "Humble Bundle Notification";
+}
+
 async function isolatedWebhookFetch(
   url: string,
   init: RequestInit,
   signal?: AbortSignal,
 ): Promise<Response> {
   let lastErr: unknown;
+  let lastResponse: Response | undefined;
   for (let attempt = 0; attempt < 2; attempt++) {
+    lastErr = undefined;
     try {
       const res = await fetch(url, {
         ...init,
         signal: signal ?? AbortSignal.timeout(15_000),
       });
-      if (res.ok || res.status < 500) return res;
+      if (res.ok || res.status < 500 || attempt === 1) return res;
+      lastResponse = res;
       await res.body?.cancel().catch(() => {});
     } catch (err) {
       lastErr = err;
@@ -137,10 +148,8 @@ async function isolatedWebhookFetch(
     }
   }
   if (lastErr) throw lastErr;
-  return await fetch(url, {
-    ...init,
-    signal: signal ?? AbortSignal.timeout(15_000),
-  });
+  if (lastResponse) return lastResponse;
+  throw new Error(`Webhook fetch failed for ${url}`);
 }
 
 /**
@@ -232,7 +241,7 @@ export async function sendAlertWebhook(
         break;
       case "ntfy":
         headers.set("Content-Type", "text/plain; charset=utf-8");
-        headers.set("Title", title);
+        headers.set("Title", sanitizeHttpHeaderValue(title));
         headers.set("Tags", "warning,key");
         body = message;
         break;
@@ -270,6 +279,57 @@ export async function sendAlertWebhook(
 }
 
 /**
+ * Shared parser for media-server scan specs (`<url>|<libraryId>[|<apiKey>]` or `<url>:<libraryId>`).
+ * Rejects bare `http://host:port` (when port > 999 or common HTTP port like 80/443/8080/5000/25600/13378
+ * with no second colon), while allowing default-port HTTPS with small numeric library IDs like
+ * `https://kavita.example.com:3` or `https://kavita.example.com|3|key`.
+ */
+export function parseMediaServerTarget(
+  raw: string,
+): { baseUrl: string; libraryId: string; apiKey?: string } | undefined {
+  const trimmed = raw.trim();
+  if (trimmed.includes("|")) {
+    const [rawUrl, rawLib, ...rest] = trimmed.split("|");
+    const baseUrl = rawUrl.trim().replace(/\/+$/, "");
+    const libraryId = (rawLib ?? "").trim();
+    const apiKey = rest.join("|").trim() || undefined;
+    if (!/^https?:\/\//i.test(baseUrl) || !libraryId) return undefined;
+    try {
+      new URL(baseUrl);
+    } catch {
+      return undefined;
+    }
+    return { baseUrl, libraryId, apiKey };
+  }
+  const lastColon = trimmed.lastIndexOf(":");
+  if (lastColon <= 7) return undefined;
+  const baseUrl = trimmed.slice(0, lastColon).replace(/\/+$/, "");
+  const libraryId = trimmed.slice(lastColon + 1).trim();
+  if (!/^https?:\/\//i.test(baseUrl) || !libraryId) return undefined;
+  try {
+    new URL(baseUrl);
+  } catch {
+    return undefined;
+  }
+  // Reject bare URLs like `http://localhost:8080` or `http://host:25600` (port, not libraryId),
+  // while permitting small numeric library IDs (1..999) on default-port URLs like `https://kavita.example.com:3`.
+  try {
+    const fullParsed = new URL(trimmed);
+    const numPort = Number(libraryId);
+    if (
+      fullParsed.port === libraryId &&
+      (fullParsed.pathname === "/" || fullParsed.pathname === "") &&
+      (numPort >= 1000 || numPort === 80 || numPort === 443)
+    ) {
+      return undefined;
+    }
+  } catch {
+    // Expected for `http://localhost:8080:lib123` (two colons -> not a bare URL)
+  }
+  return { baseUrl, libraryId };
+}
+
+/**
  * Parses a `<baseUrl>:<libraryId>` (or `<baseUrl>|<libraryId>|<apiKey>`) media server scan spec
  * and triggers library rescans for Komga, Kavita, or Audiobookshelf after new files land.
  */
@@ -291,39 +351,7 @@ export async function triggerMediaServerScans(
     applyCustomHeaders(h, specs.customHeaders);
     return h;
   };
-
-  // Parse either `<url>|<libraryId>[|<apiKey>]` or `<url>:<libraryId>` (rejecting bare `http://host:port`)
-  const parseTarget = (
-    raw: string,
-  ): { baseUrl: string; libraryId: string; apiKey?: string } | undefined => {
-    const trimmed = raw.trim();
-    if (trimmed.includes("|")) {
-      const [rawUrl, rawLib, ...rest] = trimmed.split("|");
-      const baseUrl = rawUrl.trim().replace(/\/+$/, "");
-      const libraryId = (rawLib ?? "").trim();
-      const apiKey = rest.join("|").trim() || undefined;
-      if (!/^https?:\/\//i.test(baseUrl) || !libraryId) return undefined;
-      return { baseUrl, libraryId, apiKey };
-    }
-    const lastColon = trimmed.lastIndexOf(":");
-    if (lastColon <= 7) return undefined;
-    const baseUrl = trimmed.slice(0, lastColon).replace(/\/+$/, "");
-    const libraryId = trimmed.slice(lastColon + 1).trim();
-    if (!/^https?:\/\//i.test(baseUrl) || !libraryId) return undefined;
-    // Reject bare URLs like `http://localhost:8080` where the final `:8080` is the URL port, not a library ID
-    try {
-      const fullParsed = new URL(trimmed);
-      if (
-        fullParsed.port === libraryId &&
-        (fullParsed.pathname === "/" || fullParsed.pathname === "")
-      ) {
-        return undefined;
-      }
-    } catch {
-      // Expected for `http://localhost:8080:lib123` (two colons -> not a bare URL)
-    }
-    return { baseUrl, libraryId };
-  };
+  const parseTarget = parseMediaServerTarget;
 
   let triggered = 0;
 

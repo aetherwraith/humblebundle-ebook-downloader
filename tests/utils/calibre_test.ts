@@ -20,7 +20,7 @@ function createTestCalibreDb(calibreDir: string): void {
       CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, format TEXT NOT NULL, name TEXT NOT NULL);
       INSERT INTO books (id, title) VALUES (1, 'Saga Vol. 1');
       INSERT INTO books (id, title) VALUES (2, 'Rust Programming');
-      INSERT INTO identifiers (book, type, val) VALUES (1, 'humble', 'gk_saga_1');
+      INSERT INTO identifiers (book, type, val) VALUES (1, 'humble', 'gk_saga_1:saga_1');
       INSERT INTO data (book, format, name) VALUES (2, 'EPUB', 'rust_programming');
     `);
   } finally {

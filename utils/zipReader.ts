@@ -1,7 +1,10 @@
-import { inflateRawSync } from "node:zlib";
-import { dirname, isAbsolute, relative, resolve } from "@std/path";
+import { createInflateRaw, inflateRawSync } from "node:zlib";
+import { dirname } from "@std/path/dirname";
+import { isAbsolute } from "@std/path/is-absolute";
+import { relative } from "@std/path/relative";
+import { resolve } from "@std/path/resolve";
 import { renameWithWindowsRetry, writeAll } from "./fsStore.ts";
-import { crc32, crc32Update } from "./hasher.ts";
+import { crc32, crc32Update, createStreamHasher } from "./hasher.ts";
 export { crc32, crc32Update };
 
 /**
@@ -54,10 +57,16 @@ const LFH_SIG = 0x04034b50;
 const MAX_CENTRAL_DIR_BYTES = 64 * 1024 * 1024;
 const STREAM_CHUNK_SIZE = 256 * 1024;
 const STORED_CHUNK_SIZE = 1024 * 1024;
+const WRITE_SINGLE_READ_MAX_BYTES = 4 * 1024 * 1024;
 const NATIVE_INFLATE_FAST_PATH_MAX_BYTES = 8 * 1024 * 1024;
 const MAX_ZIP_BUF_POOL_SIZE = 4;
 const freeZipBuffers: Uint8Array<ArrayBuffer>[] = [];
 const utf8Encoder = new TextEncoder();
+const ZIP_IMAGE_EXT_RE = /\.(?:jpe?g|png|webp|gif|avif|bmp)$/i;
+const ZIP_PAGE_COLLATOR = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: "base",
+});
 
 function acquireZipBuffer(): Uint8Array<ArrayBuffer> {
   return freeZipBuffers.pop() ??
@@ -258,6 +267,7 @@ async function readCentralDirectory(
   let cdOffset = eocd.cdOffset;
   let diskNumber = eocd.diskNumber;
   let cdDisk = eocd.cdDisk;
+  let expectedEntries = eocd.totalEntries;
 
   const isZip64 = eocd.totalEntries === 0xffff ||
     eocd.cdSize === 0xffffffff ||
@@ -296,11 +306,17 @@ async function readCentralDirectory(
     }
     diskNumber = z64View.getUint32(16, true);
     cdDisk = z64View.getUint32(20, true);
+    const z64TotalEntries = readUint64Safe(z64View, 32);
     const z64CdSize = readUint64Safe(z64View, 40);
     const z64CdOffset = readUint64Safe(z64View, 48);
-    if (z64CdSize === undefined || z64CdOffset === undefined) {
+    if (
+      z64TotalEntries === undefined ||
+      z64CdSize === undefined ||
+      z64CdOffset === undefined
+    ) {
       return { unsupported: true };
     }
+    expectedEntries = z64TotalEntries;
     cdSize = z64CdSize;
     cdOffset = z64CdOffset;
   }
@@ -387,6 +403,11 @@ async function readCentralDirectory(
       isSymlink,
     });
     pos = recordEnd;
+  }
+
+  // Verify parsed entry count matches EOCD / ZIP64 totalEntries (catches truncated CDs)
+  if (entries.length !== expectedEntries) {
+    return {};
   }
 
   return { entries, eocdOffset: eocdAbsOffset, cdOffset, cdSize };
@@ -560,6 +581,46 @@ export async function readZipEntry(
   );
 }
 
+/**
+ * Returns sorted image entry filenames inside a comic archive (ignoring `__MACOSX` and hidden files).
+ */
+export function listZipImageEntries(
+  entries: readonly ZipEntryInfo[],
+): string[] {
+  return entries
+    .map((e) => e.fileName)
+    .filter((name) => {
+      const norm = normalizeZipPath(name);
+      if (norm.endsWith("/") || /(?:^|\/)__MACOSX\//i.test(norm)) return false;
+      const base = norm.slice(norm.lastIndexOf("/") + 1);
+      if (base.startsWith(".")) return false;
+      return ZIP_IMAGE_EXT_RE.test(base);
+    })
+    .sort((a, b) => ZIP_PAGE_COLLATOR.compare(a, b));
+}
+
+/**
+ * Extracts a single comic page image by 0-based index (for OPDS Page Streaming Extension PSE 1.1)
+ * using random-access ZIP Central Directory reads without extracting the archive.
+ */
+export async function extractZipImagePage(
+  zipPath: string,
+  pageIndex: number,
+  maxBytes = 25 * 1024 * 1024,
+): Promise<
+  { data: Uint8Array; fileName: string; totalPages: number } | undefined
+> {
+  if (!Number.isInteger(pageIndex) || pageIndex < 0) return undefined;
+  return await withZipArchive(zipPath, async (archive) => {
+    const pages = listZipImageEntries(archive.entries);
+    if (pageIndex >= pages.length) return undefined;
+    const fileName = pages[pageIndex];
+    const data = await archive.readEntry(fileName, maxBytes);
+    if (!data) return undefined;
+    return { data, fileName, totalPages: pages.length };
+  });
+}
+
 async function streamZipEntry(
   file: Deno.FsFile,
   fileSize: number,
@@ -577,36 +638,84 @@ async function streamZipEntry(
   if (maxEntryBytes < 0 || remainingTotalBudget < 0) {
     return { status: "unsafe" };
   }
-  const dataOffset = await getEntryDataOffset(
-    file,
-    fileSize,
-    entry,
-    reusableLfhBuf,
-  );
-  if (dataOffset === undefined) return { status: "failed" };
 
   let computedCrc = 0;
   let entryBytes = 0;
+
+  // Single-read coalesced LFH + payload fast path for entries fitting within reusableBuf (<= 1 MiB)
+  // Halves syscalls per comic page (~1000 fewer USB read round-trips per 500-page CBZ).
+  let preloadedPayload: Uint8Array<ArrayBuffer> | undefined;
+  let dataOffset: number | undefined;
+  const estMaxLfhAndPayload = 30 + entry.fileName.length * 4 + 256 +
+    entry.compressedSize;
+  if (
+    entry.localHeaderOffset + 30 <= fileSize &&
+    estMaxLfhAndPayload <= reusableBuf.byteLength
+  ) {
+    const toFetch = Math.min(
+      fileSize - entry.localHeaderOffset,
+      estMaxLfhAndPayload,
+    );
+    await file.seek(entry.localHeaderOffset, Deno.SeekMode.Start);
+    const n = await readExactInto(file, reusableBuf, toFetch);
+    if (n < 30) return { status: "failed" };
+    const lfhView = new DataView(
+      reusableBuf.buffer,
+      reusableBuf.byteOffset,
+      30,
+    );
+    if (lfhView.getUint32(0, true) !== LFH_SIG) return { status: "failed" };
+    const nameLen = lfhView.getUint16(26, true);
+    const extraLen = lfhView.getUint16(28, true);
+    const headerTotal = 30 + nameLen + extraLen;
+    dataOffset = entry.localHeaderOffset + headerTotal;
+    if (dataOffset + entry.compressedSize > fileSize) {
+      return { status: "failed" };
+    }
+    if (headerTotal + entry.compressedSize <= n) {
+      preloadedPayload = reusableBuf.subarray(
+        headerTotal,
+        headerTotal + entry.compressedSize,
+      );
+    }
+  } else {
+    dataOffset = await getEntryDataOffset(
+      file,
+      fileSize,
+      entry,
+      reusableLfhBuf,
+    );
+    if (dataOffset === undefined) return { status: "failed" };
+  }
 
   if (entry.compressionMethod === 0) {
     if (entry.compressedSize !== entry.uncompressedSize) {
       return { status: "failed" };
     }
-    await file.seek(dataOffset, Deno.SeekMode.Start);
-    let remaining = entry.compressedSize;
-    while (remaining > 0) {
-      if (signal?.aborted) return { status: "failed" };
-      const toRead = Math.min(remaining, reusableBuf.byteLength);
-      const n = await readExactInto(file, reusableBuf, toRead);
-      if (n === 0) return { status: "failed" };
-      const slice = reusableBuf.subarray(0, n);
-      entryBytes += n;
+    if (preloadedPayload !== undefined) {
+      entryBytes = preloadedPayload.byteLength;
       if (entryBytes > maxEntryBytes || entryBytes > remainingTotalBudget) {
         return { status: "unsafe" };
       }
-      computedCrc = crc32Update(computedCrc, slice);
-      if (onChunk) await onChunk(slice);
-      remaining -= n;
+      computedCrc = crc32Update(0, preloadedPayload);
+      if (onChunk && entryBytes > 0) await onChunk(preloadedPayload);
+    } else {
+      await file.seek(dataOffset, Deno.SeekMode.Start);
+      let remaining = entry.compressedSize;
+      while (remaining > 0) {
+        if (signal?.aborted) return { status: "failed" };
+        const toRead = Math.min(remaining, reusableBuf.byteLength);
+        const n = await readExactInto(file, reusableBuf, toRead);
+        if (n === 0) return { status: "failed" };
+        const slice = reusableBuf.subarray(0, n);
+        entryBytes += n;
+        if (entryBytes > maxEntryBytes || entryBytes > remainingTotalBudget) {
+          return { status: "unsafe" };
+        }
+        computedCrc = crc32Update(computedCrc, slice);
+        if (onChunk) await onChunk(slice);
+        remaining -= n;
+      }
     }
   } else if (entry.compressionMethod === 8) {
     const budget = Math.min(maxEntryBytes, remainingTotalBudget);
@@ -615,11 +724,10 @@ async function streamZipEntry(
       entry.compressedSize <= NATIVE_INFLATE_FAST_PATH_MAX_BYTES &&
       entry.uncompressedSize <= fastCap
     ) {
-      // Native node:zlib SIMD fast path with strict <= 8 MiB cap (blocks spoofed-header ZIP bombs).
-      // Pass at least 1 to `maxOutputLength` since Node's zlib rejects 0 with ERR_OUT_OF_RANGE,
-      // then enforce `entryBytes > budget` immediately after.
       let raw: Uint8Array<ArrayBuffer>;
-      if (entry.compressedSize <= reusableBuf.byteLength) {
+      if (preloadedPayload !== undefined) {
+        raw = preloadedPayload;
+      } else if (entry.compressedSize <= reusableBuf.byteLength) {
         await file.seek(dataOffset, Deno.SeekMode.Start);
         const n = await readExactInto(file, reusableBuf, entry.compressedSize);
         if (n < entry.compressedSize) return { status: "failed" };
@@ -641,65 +749,92 @@ async function streamZipEntry(
       computedCrc = crc32Update(0, out);
       if (onChunk && out.byteLength > 0) await onChunk(out);
     } else {
-      const ds = new DecompressionStream("deflate-raw");
-      const writer = ds.writable.getWriter();
-      const reader = ds.readable.getReader();
-
+      // Native node:zlib streaming inflate (2x faster than Web DecompressionStream and L2-cache-hot)
       await file.seek(dataOffset, Deno.SeekMode.Start);
-      const feedPromise = (async () => {
-        try {
-          let remaining = entry.compressedSize;
-          while (remaining > 0) {
-            if (signal?.aborted) {
-              throw new Error("Aborted");
-            }
-            const toRead = Math.min(remaining, STREAM_CHUNK_SIZE);
-            const buf = new Uint8Array(new ArrayBuffer(toRead));
-            const n = await readExactInto(file, buf, toRead);
-            if (n === 0) {
-              throw new Error("Truncated ZIP stream");
-            }
-            await writer.write(buf.subarray(0, n));
-            remaining -= n;
+      const inflate = createInflateRaw({ chunkSize: STREAM_CHUNK_SIZE });
+      let streamStatus: "ok" | "unsafe" | "failed" = "ok";
+      let chunkQueue: Promise<void> = Promise.resolve();
+
+      const finished = new Promise<void>((resolveDone) => {
+        inflate.on("data", (chunk: Uint8Array) => {
+          if (streamStatus !== "ok") return;
+          if (signal?.aborted) {
+            streamStatus = "failed";
+            inflate.destroy();
+            return;
           }
-          await writer.close();
-        } catch (err) {
-          // Always abort writable side on read/write error so reader.read() never deadlocks
-          await writer.abort(err).catch(() => {});
-        }
-      })();
+          entryBytes += chunk.byteLength;
+          if (entryBytes > maxEntryBytes || entryBytes > remainingTotalBudget) {
+            streamStatus = "unsafe";
+            inflate.destroy();
+            return;
+          }
+          computedCrc = crc32Update(computedCrc, chunk);
+          if (onChunk) {
+            inflate.pause();
+            const copy = chunk.slice();
+            chunkQueue = chunkQueue.then(async () => {
+              if (streamStatus !== "ok") return;
+              try {
+                await onChunk(copy);
+              } catch {
+                streamStatus = "failed";
+                inflate.destroy();
+              }
+            }).finally(() => {
+              if (streamStatus === "ok") inflate.resume();
+            });
+          }
+        });
+        inflate.on("error", () => {
+          if (streamStatus === "ok") streamStatus = "failed";
+          resolveDone();
+        });
+        inflate.on("end", () => resolveDone());
+        inflate.on("close", () => resolveDone());
+      });
 
       try {
-        while (true) {
+        let remaining = entry.compressedSize;
+        while (remaining > 0 && streamStatus === "ok") {
           if (signal?.aborted) {
-            await reader.cancel().catch(() => {});
-            await writer.abort().catch(() => {});
-            await feedPromise;
-            return { status: "failed" };
+            streamStatus = "failed";
+            inflate.destroy();
+            break;
           }
-          const { value, done } = await reader.read();
-          if (done) break;
-          if (value) {
-            entryBytes += value.byteLength;
-            if (
-              entryBytes > maxEntryBytes || entryBytes > remainingTotalBudget
-            ) {
-              await reader.cancel().catch(() => {});
-              await writer.abort().catch(() => {});
-              await feedPromise;
-              return { status: "unsafe" };
-            }
-            computedCrc = crc32Update(computedCrc, value);
-            if (onChunk) await onChunk(value);
+          const toRead = Math.min(remaining, reusableBuf.byteLength);
+          const n = await readExactInto(file, reusableBuf, toRead);
+          if (n === 0) {
+            streamStatus = "failed";
+            inflate.destroy();
+            break;
           }
+          const ok = inflate.write(reusableBuf.subarray(0, n));
+          if (!ok && streamStatus === "ok") {
+            await new Promise<void>((r) => {
+              const onReady = () => {
+                inflate.off("drain", onReady);
+                inflate.off("close", onReady);
+                inflate.off("error", onReady);
+                r();
+              };
+              inflate.once("drain", onReady);
+              inflate.once("close", onReady);
+              inflate.once("error", onReady);
+            });
+          }
+          remaining -= n;
         }
-        await feedPromise;
+        if (streamStatus === "ok") {
+          inflate.end();
+        }
+        await finished;
+        await chunkQueue;
       } catch {
-        await reader.cancel().catch(() => {});
-        await writer.abort().catch(() => {});
-        await feedPromise;
+        inflate.destroy();
         return { status: "failed" };
       }
+      if (streamStatus !== "ok") return { status: streamStatus };
     }
   } else {
     return { status: "failed" };
@@ -970,14 +1105,13 @@ async function withSerializedZipRewrite<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-function buildStoredEntryHeaders(
+function buildStoredEntryHeadersFromMeta(
   normNewName: string,
-  payload: Uint8Array,
+  byteLength: number,
   localOffset: number,
-  precomputedCrc?: number,
+  crcVal: number,
 ): { newLfh: Uint8Array; newCdRec: Uint8Array } {
   const newNameBytes = utf8Encoder.encode(normNewName);
-  const newCrc = precomputedCrc ?? crc32(payload);
 
   const newLfh = new Uint8Array(30 + newNameBytes.byteLength);
   const newLfhView = new DataView(newLfh.buffer);
@@ -987,9 +1121,9 @@ function buildStoredEntryHeaders(
   newLfhView.setUint16(8, 0, true);
   newLfhView.setUint16(10, 0, true);
   newLfhView.setUint16(12, 0, true);
-  newLfhView.setUint32(14, newCrc, true);
-  newLfhView.setUint32(18, payload.byteLength, true);
-  newLfhView.setUint32(22, payload.byteLength, true);
+  newLfhView.setUint32(14, crcVal, true);
+  newLfhView.setUint32(18, byteLength, true);
+  newLfhView.setUint32(22, byteLength, true);
   newLfhView.setUint16(26, newNameBytes.byteLength, true);
   newLfhView.setUint16(28, 0, true);
   newLfh.set(newNameBytes, 30);
@@ -1003,9 +1137,9 @@ function buildStoredEntryHeaders(
   newCdView.setUint16(10, 0, true);
   newCdView.setUint16(12, 0, true);
   newCdView.setUint16(14, 0, true);
-  newCdView.setUint32(16, newCrc, true);
-  newCdView.setUint32(20, payload.byteLength, true);
-  newCdView.setUint32(24, payload.byteLength, true);
+  newCdView.setUint32(16, crcVal, true);
+  newCdView.setUint32(20, byteLength, true);
+  newCdView.setUint32(24, byteLength, true);
   newCdView.setUint16(28, newNameBytes.byteLength, true);
   newCdView.setUint16(30, 0, true);
   newCdView.setUint16(32, 0, true);
@@ -1016,6 +1150,20 @@ function buildStoredEntryHeaders(
   newCdRec.set(newNameBytes, 46);
 
   return { newLfh, newCdRec };
+}
+
+function buildStoredEntryHeaders(
+  normNewName: string,
+  payload: Uint8Array,
+  localOffset: number,
+  precomputedCrc?: number,
+): { newLfh: Uint8Array; newCdRec: Uint8Array } {
+  return buildStoredEntryHeadersFromMeta(
+    normNewName,
+    payload.byteLength,
+    localOffset,
+    precomputedCrc ?? crc32(payload),
+  );
 }
 
 function buildEocdRecord(
@@ -1043,19 +1191,30 @@ export interface StoredZipSourceEntry {
 }
 
 /**
- * Pure-Deno Stored (method 0) ZIP writer for creating `.cbz` comic archives atomically
- * from disk files and/or in-memory buffers (such as `ComicInfo.xml`) without recompressing
- * already-compressed JPEG/PNG/WebP images.
+ * Pure-Deno Stored (method 0) ZIP writer returning `{ ok, sha1?, size? }` with:
+ * - 4 MiB single-read threshold (avoids reading comic pages twice)
+ * - Coalesced Central Directory + EOCD single write syscall
+ * - Optional inline SHA-1 hashing on the output byte stream (zero post-write disk read!)
  */
-export async function writeStoredZip(
+export async function writeStoredZipDetailed(
   zipPath: string,
   entries: StoredZipSourceEntry[],
-): Promise<boolean> {
-  if (entries.length === 0 || entries.length >= 0xffff) return false;
+  options?: { computeSha1?: boolean; sync?: boolean },
+): Promise<{ ok: boolean; sha1?: string; size?: number }> {
+  if (entries.length === 0 || entries.length >= 0xffff) return { ok: false };
   const resolvedZip = resolve(zipPath);
   const tmpPath = `${resolvedZip}.${crypto.randomUUID().slice(0, 8)}.zip.tmp`;
   const copyBuf = acquireZipBuffer();
+  const hasher = options?.computeSha1
+    ? createStreamHasher({ sha1: true, md5: false })
+    : undefined;
   let dstFile: Deno.FsFile | undefined;
+
+  const emitBytes = async (buf: Uint8Array) => {
+    if (buf.byteLength === 0) return;
+    hasher?.update(buf);
+    await writeAll(dstFile!, buf);
+  };
 
   try {
     dstFile = await Deno.open(tmpPath, {
@@ -1064,62 +1223,60 @@ export async function writeStoredZip(
       truncate: true,
     });
     const cdChunks: Uint8Array[] = [];
+    let cdTotalSize = 0;
     let outOffset = 0;
 
     for (const item of entries) {
       const normName = normalizeZipPath(item.name).replace(/^\/+/, "");
-      if (!normName || normName.includes("..")) return false;
+      if (!normName || normName.includes("..")) return { ok: false };
+      const nameByteLen = utf8Encoder.encode(normName).byteLength;
 
       if (item.data !== undefined) {
         if (
-          outOffset + 30 + normName.length + item.data.byteLength >= 0xffffffff
+          outOffset + 30 + nameByteLen + item.data.byteLength >= 0xffffffff
         ) {
-          return false;
+          return { ok: false };
         }
         const { newLfh, newCdRec } = buildStoredEntryHeaders(
           normName,
           item.data,
           outOffset,
         );
-        await writeAll(dstFile, newLfh);
+        await emitBytes(newLfh);
         outOffset += newLfh.byteLength;
-        if (item.data.byteLength > 0) {
-          await writeAll(dstFile, item.data);
-          outOffset += item.data.byteLength;
-        }
+        await emitBytes(item.data);
+        outOffset += item.data.byteLength;
         cdChunks.push(newCdRec);
+        cdTotalSize += newCdRec.byteLength;
         continue;
       }
 
-      if (!item.filePath) return false;
+      if (!item.filePath) return { ok: false };
       const srcSt = await Deno.stat(item.filePath);
       const fileSize = srcSt.size;
-      if (outOffset + 30 + normName.length + fileSize >= 0xffffffff) {
-        return false;
+      if (outOffset + 30 + nameByteLen + fileSize >= 0xffffffff) {
+        return { ok: false };
       }
 
-      // Compute CRC-32 by streaming or single-read for small images
-      let crc = 0;
-      const nameBytes = utf8Encoder.encode(normName);
-      if (fileSize <= STORED_CHUNK_SIZE) {
+      if (fileSize <= WRITE_SINGLE_READ_MAX_BYTES) {
         const bytes = await Deno.readFile(item.filePath);
-        if (bytes.byteLength !== fileSize) return false;
-        crc = crc32(bytes);
-        const { newLfh, newCdRec } = buildStoredEntryHeaders(
+        if (bytes.byteLength !== fileSize) return { ok: false };
+        const crc = crc32(bytes);
+        const { newLfh, newCdRec } = buildStoredEntryHeadersFromMeta(
           normName,
-          bytes,
+          fileSize,
           outOffset,
           crc,
         );
-        await writeAll(dstFile, newLfh);
+        await emitBytes(newLfh);
         outOffset += newLfh.byteLength;
-        if (bytes.byteLength > 0) {
-          await writeAll(dstFile, bytes);
-          outOffset += bytes.byteLength;
-        }
+        await emitBytes(bytes);
+        outOffset += bytes.byteLength;
         cdChunks.push(newCdRec);
+        cdTotalSize += newCdRec.byteLength;
       } else {
-        // Two-pass streaming for >1 MiB images so memory stays bounded at 1 MiB
+        // Two-pass streaming for >4 MiB entries so memory stays bounded
+        let crc = 0;
         const srcFile = await Deno.open(item.filePath, { read: true });
         try {
           while (true) {
@@ -1127,43 +1284,26 @@ export async function writeStoredZip(
             if (n === null) break;
             if (n > 0) crc = crc32Update(crc, copyBuf.subarray(0, n));
           }
-          const lfh = new Uint8Array(30 + nameBytes.byteLength);
-          const lv = new DataView(lfh.buffer);
-          lv.setUint32(0, LFH_SIG, true);
-          lv.setUint16(4, 20, true);
-          lv.setUint16(6, 0x0800, true);
-          lv.setUint32(14, crc, true);
-          lv.setUint32(18, fileSize, true);
-          lv.setUint32(22, fileSize, true);
-          lv.setUint16(26, nameBytes.byteLength, true);
-          lfh.set(nameBytes, 30);
-
-          const cd = new Uint8Array(46 + nameBytes.byteLength);
-          const cv = new DataView(cd.buffer);
-          cv.setUint32(0, CD_SIG, true);
-          cv.setUint16(4, 20, true);
-          cv.setUint16(6, 20, true);
-          cv.setUint16(8, 0x0800, true);
-          cv.setUint32(16, crc, true);
-          cv.setUint32(20, fileSize, true);
-          cv.setUint32(24, fileSize, true);
-          cv.setUint16(28, nameBytes.byteLength, true);
-          cv.setUint32(42, outOffset, true);
-          cd.set(nameBytes, 46);
-
-          await writeAll(dstFile, lfh);
-          outOffset += lfh.byteLength;
+          const { newLfh, newCdRec } = buildStoredEntryHeadersFromMeta(
+            normName,
+            fileSize,
+            outOffset,
+            crc,
+          );
+          await emitBytes(newLfh);
+          outOffset += newLfh.byteLength;
           await srcFile.seek(0, Deno.SeekMode.Start);
           let written = 0;
           while (written < fileSize) {
             const toRead = Math.min(fileSize - written, copyBuf.byteLength);
             const n = await readExactInto(srcFile, copyBuf, toRead);
-            if (n === 0) return false;
-            await writeAll(dstFile, copyBuf.subarray(0, n));
+            if (n === 0) return { ok: false };
+            await emitBytes(copyBuf.subarray(0, n));
             written += n;
             outOffset += n;
           }
-          cdChunks.push(cd);
+          cdChunks.push(newCdRec);
+          cdTotalSize += newCdRec.byteLength;
         } finally {
           srcFile.close();
         }
@@ -1171,33 +1311,49 @@ export async function writeStoredZip(
     }
 
     const cdStart = outOffset;
-    let cdTotalSize = 0;
-    for (const chunk of cdChunks) {
-      await writeAll(dstFile, chunk);
-      cdTotalSize += chunk.byteLength;
+    if (cdStart >= 0xffffffff || cdTotalSize >= 0xffffffff) {
+      return { ok: false };
     }
-    if (cdStart >= 0xffffffff || cdTotalSize >= 0xffffffff) return false;
-    await writeAll(
-      dstFile,
-      buildEocdRecord(entries.length, cdTotalSize, cdStart),
-    );
-    await dstFile.syncData();
+    const eocdBuf = buildEocdRecord(entries.length, cdTotalSize, cdStart);
+    const tailBuf = new Uint8Array(cdTotalSize + eocdBuf.byteLength);
+    let tailOff = 0;
+    for (const chunk of cdChunks) {
+      tailBuf.set(chunk, tailOff);
+      tailOff += chunk.byteLength;
+    }
+    tailBuf.set(eocdBuf, tailOff);
+    await emitBytes(tailBuf);
+    outOffset += tailBuf.byteLength;
+
+    if (options?.sync !== false) {
+      await dstFile.syncData();
+    }
     dstFile.close();
     dstFile = undefined;
 
+    const digest = hasher ? await hasher.digest() : undefined;
     await renameWithWindowsRetry(tmpPath, resolvedZip);
-    return true;
+    return { ok: true, sha1: digest?.sha1, size: outOffset };
   } catch {
+    hasher?.dispose();
     try {
       dstFile?.close();
     } catch {
       // ignore
     }
     await Deno.remove(tmpPath).catch(() => {});
-    return false;
+    return { ok: false };
   } finally {
     releaseZipBuffer(copyBuf);
   }
+}
+
+export async function writeStoredZip(
+  zipPath: string,
+  entries: StoredZipSourceEntry[],
+): Promise<boolean> {
+  const res = await writeStoredZipDetailed(zipPath, entries);
+  return res.ok;
 }
 
 /**
@@ -1393,8 +1549,18 @@ export async function appendOrReplaceZipEntry(
         srcFile.close();
         srcFile = undefined;
 
-        // Save tiny original tail backup so even a crash mid-write is recoverable
-        await Deno.writeFile(tailBakPath, parsed.origTail);
+        // Save tiny original tail backup (fsynced so power loss never leaves a 0-byte backup)
+        const bakFile = await Deno.open(tailBakPath, {
+          write: true,
+          create: true,
+          truncate: true,
+        });
+        try {
+          await writeAll(bakFile, parsed.origTail);
+          await bakFile.syncData();
+        } finally {
+          bakFile.close();
+        }
         try {
           rwFile = await Deno.open(resolvedZip, { read: true, write: true });
           await rwFile.seek(parsed.cdOffset, Deno.SeekMode.Start);
@@ -1477,6 +1643,7 @@ export async function appendOrReplaceZipEntry(
                 varLen,
               )
               : new Uint8Array(0);
+            if (lfhVar.byteLength !== varLen) return false;
             if (hasDataDescriptor) {
               lfhView.setUint16(6, entry.generalPurposeFlags & ~0x0008, true);
               lfhView.setUint32(14, entry.crc32, true);
@@ -1516,7 +1683,6 @@ export async function appendOrReplaceZipEntry(
           const newCdStart = outOffset;
           let newCdTotalSize = 0;
           for (const chunk of newCdChunks) {
-            await writeAll(dstFile, chunk);
             newCdTotalSize += chunk.byteLength;
           }
           if (newCdStart >= 0xffffffff || newCdTotalSize >= 0xffffffff) {
@@ -1528,7 +1694,14 @@ export async function appendOrReplaceZipEntry(
             newCdTotalSize,
             newCdStart,
           );
-          await writeAll(dstFile, eocdBuf);
+          const tailBuf = new Uint8Array(newCdTotalSize + eocdBuf.byteLength);
+          let tailOff = 0;
+          for (const chunk of newCdChunks) {
+            tailBuf.set(chunk, tailOff);
+            tailOff += chunk.byteLength;
+          }
+          tailBuf.set(eocdBuf, tailOff);
+          await writeAll(dstFile, tailBuf);
           await dstFile.syncData();
 
           dstFile.close();

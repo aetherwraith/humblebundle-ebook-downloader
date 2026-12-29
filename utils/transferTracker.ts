@@ -16,6 +16,8 @@ interface TransferSlot {
 }
 
 const SPEED_WINDOW_MS = 5_000;
+const RING_BUCKET_MS = 100;
+const RING_BUCKETS = Math.ceil(SPEED_WINDOW_MS / RING_BUCKET_MS); // 50 fixed slots
 
 function slotExpected(slot: TransferSlot): number {
   return slot.resolved ?? slot.estimated;
@@ -45,8 +47,9 @@ export class LiveTransferTracker {
   private totalNetworkBytes = 0;
   private firstTransferMs?: number;
   private lastTransferMs?: number;
-  private samples: Array<{ t: number; bytes: number }> = [];
-  private sampleHead = 0;
+  // Fixed 50-slot 100ms ring buffer (zero per-chunk allocations & O(1) pruning)
+  private bucketTimes = new Float64Array(RING_BUCKETS).fill(-1);
+  private bucketBytes = new Float64Array(RING_BUCKETS);
   private windowBytes = 0;
 
   constructor(private readonly onChange?: () => void) {}
@@ -118,7 +121,17 @@ export class LiveTransferTracker {
       this.firstTransferMs = now;
     }
     this.lastTransferMs = now;
-    this.samples.push({ t: now, bytes: deltaBytes });
+    const bucketId = Math.floor(now / RING_BUCKET_MS);
+    const slotIdx = ((bucketId % RING_BUCKETS) + RING_BUCKETS) % RING_BUCKETS;
+    if (this.bucketTimes[slotIdx] !== bucketId) {
+      if (this.bucketTimes[slotIdx] >= 0) {
+        this.windowBytes -= this.bucketBytes[slotIdx];
+      }
+      this.bucketTimes[slotIdx] = bucketId;
+      this.bucketBytes[slotIdx] = deltaBytes;
+    } else {
+      this.bucketBytes[slotIdx] += deltaBytes;
+    }
     this.windowBytes += deltaBytes;
     this.pruneSamples(now);
   }
@@ -147,19 +160,20 @@ export class LiveTransferTracker {
   }
 
   private pruneSamples(now: number): void {
-    const cutoff = now - SPEED_WINDOW_MS;
-    while (
-      this.sampleHead < this.samples.length &&
-      this.samples[this.sampleHead].t < cutoff
-    ) {
-      this.windowBytes -= this.samples[this.sampleHead].bytes;
-      this.sampleHead++;
+    const minBucketId = Math.floor((now - SPEED_WINDOW_MS) / RING_BUCKET_MS);
+    let total = 0;
+    for (let i = 0; i < RING_BUCKETS; i++) {
+      const bt = this.bucketTimes[i];
+      if (bt >= 0) {
+        if (bt < minBucketId) {
+          this.bucketTimes[i] = -1;
+          this.bucketBytes[i] = 0;
+        } else {
+          total += this.bucketBytes[i];
+        }
+      }
     }
-    if (this.sampleHead > 64 && this.sampleHead * 2 >= this.samples.length) {
-      this.samples = this.samples.slice(this.sampleHead);
-      this.sampleHead = 0;
-    }
-    if (this.windowBytes < 0) this.windowBytes = 0;
+    this.windowBytes = total;
   }
 
   getTotals(now = performance.now()): {
@@ -196,11 +210,10 @@ export class LiveTransferTracker {
     externalFailedCount?: number,
     now = performance.now(),
   ): string | undefined {
-    const { active, currentBytes, expectedBytes, registered } = this
-      .getTotals();
+    const { active, currentBytes, expectedBytes, registered, bytesPerSec } =
+      this.getTotals(now);
     if (registered === 0 && active === 0) return undefined;
 
-    this.pruneSamples(now);
     const failed = externalFailedCount ?? this.failedCount;
     const allFinished = active === 0 &&
       registered > 0 &&
@@ -208,16 +221,7 @@ export class LiveTransferTracker {
 
     let speedStr: string;
     if (active > 0) {
-      if (this.windowBytes > 0 && this.firstTransferMs !== undefined) {
-        const windowStart = Math.max(
-          this.firstTransferMs,
-          now - SPEED_WINDOW_MS,
-        );
-        const spanSec = Math.max((now - windowStart) / 1000, 0.25);
-        speedStr = `${formatBytes(this.windowBytes / spanSec)}/s`;
-      } else {
-        speedStr = "0 B/s";
-      }
+      speedStr = bytesPerSec > 0 ? `${formatBytes(bytesPerSec)}/s` : "0 B/s";
     } else if (
       allFinished &&
       this.totalNetworkBytes > 0 &&
