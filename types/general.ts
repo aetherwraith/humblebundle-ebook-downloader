@@ -176,6 +176,16 @@ export interface Options extends Record<string, unknown> {
   dbSnapshot?: string;
   overwrite?: boolean;
   deleteOriginal?: boolean;
+  html?: boolean;
+  readingList?: boolean;
+  calibreSyncMetadata?: boolean;
+  calibreAddFormats?: boolean;
+  calibreUser?: string;
+  calibrePassword?: string;
+  cbzFormat?: "webp" | "jpeg" | "avif";
+  cbzQuality?: number;
+  cbzMinSavings?: number;
+  clean?: boolean;
 }
 
 /**

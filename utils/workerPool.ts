@@ -1,4 +1,4 @@
-import { HasherOptions, hashFileDirect } from "./hasher.ts";
+import { getHashBackendInfo, HasherOptions, hashFileDirect } from "./hasher.ts";
 import { verifyZipArchiveIntegrity } from "./zipReader.ts";
 import type { WorkerRequest, WorkerResponse } from "./hashWorker.ts";
 import { Checksums } from "../types/bundle.ts";
@@ -17,9 +17,9 @@ interface WorkerSlot {
   current?: PendingTask;
 }
 
-const WORKER_SCRIPT_URL = new URL("./hashWorker.ts", import.meta.url).href;
-// Files smaller than 512 KiB hash in <1ms on the main thread (faster than spawning/messaging a worker)
-const MIN_OFFLOAD_FILE_BYTES = 512 * 1024;
+// Files smaller than this hash faster on the main thread than worker IPC + USB contention
+const MIN_OFFLOAD_FILE_BYTES_WASM = 512 * 1024;
+const MIN_OFFLOAD_FILE_BYTES_FFI = 2 * 1024 * 1024;
 
 /**
  * Multi-core Deno Web Worker pool for CPU-bound file hashing (SHA-1/MD5) and
@@ -47,7 +47,10 @@ export class CryptoWorkerPool {
       ? navigator.hardwareConcurrency
       : 4;
     this.maxWorkers = Math.max(1, Math.min(desiredConcurrency, hw));
-    this.minOffloadBytes = options?.minOffloadBytes ?? MIN_OFFLOAD_FILE_BYTES;
+    const defaultThreshold = getHashBackendInfo().sha1OneShot === "openssl-ffi"
+      ? MIN_OFFLOAD_FILE_BYTES_FFI
+      : MIN_OFFLOAD_FILE_BYTES_WASM;
+    this.minOffloadBytes = options?.minOffloadBytes ?? defaultThreshold;
   }
 
   private drainQueueToMainThread(): void {
@@ -81,7 +84,10 @@ export class CryptoWorkerPool {
   private trySpawnSlot(): WorkerSlot | undefined {
     if (this.workersDisabled || this.closed) return undefined;
     try {
-      const worker = new Worker(WORKER_SCRIPT_URL, { type: "module" });
+      const worker = new Worker(
+        new URL("./hashWorker.ts", import.meta.url).href,
+        { type: "module" },
+      );
       const slot: WorkerSlot = { worker, busy: false, completedCount: 0 };
 
       worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
@@ -236,7 +242,11 @@ export class CryptoWorkerPool {
       maxEntryBytes?: number;
       requiredEntry?: string;
     },
+    knownSize?: number,
   ): Promise<{ valid: boolean; reason?: string; unsupported?: boolean }> {
+    if (knownSize !== undefined && knownSize < this.minOffloadBytes) {
+      return verifyZipArchiveIntegrity(zipPath, limits);
+    }
     return this.enqueue(
       (id) => ({ id, kind: "verifyZip", zipPath, limits }),
       () => verifyZipArchiveIntegrity(zipPath, limits),

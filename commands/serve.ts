@@ -1,4 +1,5 @@
 import { resolve } from "@std/path";
+import { readCookiesFromBrowser } from "../utils/browserCookies.ts";
 import { COMMAND_SCHEMA, COMMANDS, EXIT_CODES } from "../utils/constants.ts";
 import { CallbackEventSink, EventSink } from "../utils/events.ts";
 import { parseCookieInput } from "../utils/generic.ts";
@@ -132,7 +133,9 @@ export async function runServeCommand(deps: ServeCommandDeps): Promise<number> {
         message: `Job "${activeJobAction}" is already running`,
       });
     }
-    const mappedCmd = action === "sync" ? COMMANDS.ebooks : action;
+    // Preserve user's configured platform scope on UI "Sync" (use `all`, never hardcoded `ebooks`
+    // which would cause `clean()` to delete audio/video/game items in a multi-platform library!)
+    const mappedCmd = action === "sync" ? COMMANDS.all : action;
     const mappedBehavior = COMMAND_SCHEMA[mappedCmd] ?? { description: "" };
     const jobCtrl = new AbortController();
     const combinedSignal = AbortSignal.any([signal, jobCtrl.signal]);
@@ -141,14 +144,30 @@ export async function runServeCommand(deps: ServeCommandDeps): Promise<number> {
 
     const runJob = async () => {
       let jobOptions = { ...options, command: mappedCmd };
+      let refreshedCookie = false;
       try {
         const uiCookie = await Deno.readTextFile(
           resolve(options.downloadFolder, "cookie.txt"),
         );
         const header = parseCookieInput(uiCookie);
-        if (header) jobOptions = { ...jobOptions, authToken: header };
+        if (header) {
+          jobOptions = { ...jobOptions, authToken: header };
+          refreshedCookie = true;
+        }
       } catch {
-        // keep existing token
+        // No UI-uploaded cookie.txt in downloadFolder
+      }
+      if (!refreshedCookie && options.cookiesFromBrowser) {
+        try {
+          const browserRes = await readCookiesFromBrowser(
+            options.cookiesFromBrowser,
+          );
+          if (browserRes.cookieHeader) {
+            jobOptions = { ...jobOptions, authToken: browserRes.cookieHeader };
+          }
+        } catch {
+          // Keep existing token if browser cookies unreadable
+        }
       }
       if (action === "sync") {
         jobOptions = { ...jobOptions, update: true };
@@ -168,6 +187,23 @@ export async function runServeCommand(deps: ServeCommandDeps): Promise<number> {
           message: `Job ${action} failed: ${
             err instanceof Error ? err.message : String(err)
           }`,
+        });
+        eventSink.emit({
+          type: "cycle:complete",
+          command: mappedCmd,
+          totals: {
+            bundles: 0,
+            checksums: 0,
+            checksumsLoaded: 0,
+            hashErrors: 0,
+            preFilteredDownloads: 0,
+            filteredDownloads: 0,
+            removedFiles: 0,
+            removedChecksums: 0,
+            downloads: 0,
+            doneDownloads: 0,
+          },
+          exitCode: EXIT_CODES.PARTIAL_FAILURE,
         });
       } finally {
         if (activeJobCtrl === jobCtrl) {

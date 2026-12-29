@@ -263,49 +263,70 @@ export async function findAndDedupDuplicates(
   }
 
   // For any size bucket with >= 2 files, ensure every file in that bucket has a SHA-1
-  // (avoids MD5-only vs uncached SHA-1 split buckets!).
+  // Deduplicate by (dev, ino) so already-hardlinked copies are hashed once, and enqueue
+  // directly onto CryptoWorkerPool (no wave barriers).
   const toHash = scanned.filter(
     (f) => (sizeCounts.get(f.size) ?? 0) >= 2 && !f.sha1,
   );
+  const byInodeToHash = new Map<string, ScannedFile[]>();
+  const uniqueTargets: Array<{ rep: ScannedFile; siblings: ScannedFile[] }> =
+    [];
+  for (const f of toHash) {
+    if (f.dev !== null && f.ino !== null) {
+      const ik = `${f.dev}:${f.ino}`;
+      let list = byInodeToHash.get(ik);
+      if (list) {
+        list.push(f);
+        continue;
+      }
+      list = [f];
+      byInodeToHash.set(ik, list);
+      uniqueTargets.push({ rep: f, siblings: list });
+    } else {
+      uniqueTargets.push({ rep: f, siblings: [f] });
+    }
+  }
 
   const HASH_BATCH = Math.max(
     1,
     Math.min(options.hashParallel || options.parallel || 4, 16),
   );
-  const pool = toHash.length >= 2
+  const pool = uniqueTargets.length >= 2
     ? new CryptoWorkerPool(HASH_BATCH)
     : undefined;
   try {
-    for (let i = 0; i < toHash.length; i += HASH_BATCH) {
-      const batch = toHash.slice(i, i + HASH_BATCH);
-      await Promise.all(
-        batch.map(async (f) => {
-          try {
-            const digest = pool
-              ? await pool.hashFile(f.path, f.size, { sha1: true, md5: false })
-              : await hashFileDirect(f.path, f.size, {
-                sha1: true,
-                md5: false,
-              });
-            if (digest.sha1) {
-              f.sha1 = digest.sha1.toLowerCase();
-              // Persist newly computed SHA-1 into tracked checksums so subsequent runs skip re-hashing
+    await Promise.all(
+      uniqueTargets.map(async ({ rep, siblings }) => {
+        try {
+          const digest = pool
+            ? await pool.hashFile(rep.path, rep.size, {
+              sha1: true,
+              md5: false,
+            })
+            : await hashFileDirect(rep.path, rep.size, {
+              sha1: true,
+              md5: false,
+            });
+          if (digest.sha1) {
+            const sha1Lower = digest.sha1.toLowerCase();
+            for (const f of siblings) {
+              f.sha1 = sha1Lower;
               if (!options.dryRun) {
                 const prev = rawChecksumsForDedup[f.cacheKey];
                 checksums[f.cacheKey] = {
                   ...prev,
-                  sha1: f.sha1,
+                  sha1: sha1Lower,
                   verifiedSize: f.size,
                   ...(f.mtime !== undefined ? { verifiedMtime: f.mtime } : {}),
                 };
               }
             }
-          } catch {
-            // Ignore unreadable file
           }
-        }),
-      );
-    }
+        } catch {
+          // Ignore unreadable file
+        }
+      }),
+    );
   } finally {
     pool?.close();
   }
@@ -441,7 +462,7 @@ export async function findAndDedupDuplicates(
             const errMsg = err instanceof Error ? err.message : String(err);
             if (
               err instanceof Deno.errors.NotSupported ||
-              /\b(ENOTSUP|EOPNOTSUPP|EPERM|EXDEV)\b|Operation not supported|not supported/i
+              /\b(ENOTSUP|EOPNOTSUPP)\b|Operation not supported|not supported/i
                 .test(errMsg)
             ) {
               hardlinksUnsupported = true;

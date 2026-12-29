@@ -5,7 +5,7 @@
     "lint": "deno lint",
     "fmt": "deno fmt --check",
     "ci": "deno task fmt && deno task check && deno task lint && deno task test",
-    "build": "deno compile -A -o humble-dl index.ts"
+    "build": "deno compile -A --include utils/hashWorker.ts -o humble-dl index.ts"
   },
   "exclude": ["tests/mock_data.json"],
   "imports": {
@@ -19,5 +19,5 @@
     "@std/fs": "jsr:@std/fs@^1.0.24",
     "@std/path": "jsr:@std/path@^1.1.6"
   },
-  "version": "5.1.0"
+  "version": "5.2.0"
 }

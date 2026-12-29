@@ -1,12 +1,21 @@
 import { basename, extname, relative, resolve } from "@std/path";
-import { cyan, green, yellow } from "@std/fmt/colors";
+import { cyan, green, red, yellow } from "@std/fmt/colors";
+import {
+  registerActiveStagingDir,
+  unregisterActiveStagingDir,
+} from "./archives.ts";
 import {
   getChecksumCacheKey,
   getExpectedApiHashFingerprint,
 } from "./checksums.ts";
-import { collectFilesRecursive, statFilesBatched } from "./fsWalk.ts";
+import { auditMediaFile, MediaAuditFinding } from "./fileValidator.ts";
+import { formatBytes } from "./formatNumbers.ts";
+import {
+  collectFilesRecursive,
+  getAvailableDiskSpaceBytes,
+  statFilesBatched,
+} from "./fsWalk.ts";
 import { replaceFileExtension } from "./generic.ts";
-import { hashFileDirect } from "./hasher.ts";
 import {
   MultiBarWrapper,
   progressDebug,
@@ -15,15 +24,45 @@ import {
 } from "./progressWrapper.ts";
 import { buildComicInfoXml } from "./sidecars.ts";
 import { unwrapChecksumsMap } from "./sqliteCatalog.ts";
+import { CryptoWorkerPool } from "./workerPool.ts";
 import {
   extractZipArchive,
   StoredZipSourceEntry,
-  writeStoredZip,
+  writeStoredZipDetailed,
 } from "./zipReader.ts";
 import { Checksums } from "../types/bundle.ts";
 import { DownloadInfo, Options } from "../types/general.ts";
 
 const numericCollator = new Intl.Collator(undefined, { numeric: true });
+const COMIC_IMAGE_EXTS = new Set([
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".webp",
+  ".gif",
+  ".avif",
+]);
+
+async function pickStagingDir(
+  fallbackBasePath: string,
+  requiredBytes: number,
+  tag: string,
+): Promise<string> {
+  const id = crypto.randomUUID().slice(0, 8);
+  // Prefer OS tmpfs (/tmp) on Linux when enough free space exists to avoid QLC write amplification
+  if (Deno.build.os === "linux") {
+    try {
+      const tmpRoot = Deno.env.get("TMPDIR") || "/tmp";
+      const avail = await getAvailableDiskSpaceBytes(tmpRoot);
+      if (avail !== undefined && avail > requiredBytes * 3 + 64 * 1024 * 1024) {
+        return resolve(tmpRoot, `humble-${tag}-${id}.tmp`);
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return `${fallbackBasePath}.${id}.${tag}.tmp`;
+}
 
 /**
  * Extracts a `.cbr` (RAR or misnamed PKZIP) archive into `stagingDir` using pure-Deno ZIP
@@ -187,9 +226,8 @@ export async function convertCbrToCbz(
       continue;
     }
 
-    const stagingDir = `${cbzPath}.${
-      crypto.randomUUID().slice(0, 8)
-    }.cbr2cbz.tmp`;
+    const stagingDir = await pickStagingDir(cbzPath, st.size, "cbr2cbz");
+    registerActiveStagingDir(stagingDir);
     try {
       await Deno.mkdir(stagingDir, { recursive: true });
       const extracted = await extractRarOrZipToStaging(
@@ -227,19 +265,11 @@ export async function convertCbrToCbz(
       const entries: StoredZipSourceEntry[] = [];
       let hasComicInfo = false;
       let pageCount = 0;
-      const IMAGE_EXTS = new Set([
-        ".jpg",
-        ".jpeg",
-        ".png",
-        ".webp",
-        ".gif",
-        ".avif",
-      ]);
 
       for (const f of extractedFiles) {
         const rel = relative(stagingDir, f).replaceAll("\\", "/");
         if (rel.toLowerCase() === "comicinfo.xml") hasComicInfo = true;
-        if (IMAGE_EXTS.has(extname(rel).toLowerCase())) pageCount++;
+        if (COMIC_IMAGE_EXTS.has(extname(rel).toLowerCase())) pageCount++;
         entries.push({ name: rel, filePath: f });
       }
 
@@ -254,8 +284,12 @@ export async function convertCbrToCbz(
         });
       }
 
-      const wrote = await writeStoredZip(cbzPath, entries);
-      if (!wrote) {
+      // Compute SHA-1 inline while streaming out the Stored CBZ (zero post-write disk read!)
+      const wrote = await writeStoredZipDetailed(cbzPath, entries, {
+        computeSha1: true,
+        sync: deleteOriginal,
+      });
+      if (!wrote.ok) {
         failed++;
         progressLog(
           progress,
@@ -269,10 +303,6 @@ export async function convertCbrToCbz(
       }
 
       const cbzStat = await Deno.stat(cbzPath);
-      const digest = await hashFileDirect(cbzPath, cbzStat.size, {
-        sha1: true,
-        md5: false,
-      });
       const cbzCacheKey = getChecksumCacheKey(
         cbzPath,
         basename(cbzPath),
@@ -281,10 +311,10 @@ export async function convertCbrToCbz(
       const originalFp = getExpectedApiHashFingerprint(item);
       checksums[cbzCacheKey] = {
         ...rawChecksums[cbzCacheKey],
-        sha1: digest.sha1,
+        ...(wrote.sha1 ? { sha1: wrote.sha1 } : {}),
         verifiedSize: cbzStat.size,
         ...(cbzStat.mtime ? { verifiedMtime: cbzStat.mtime.getTime() } : {}),
-        embeddedComicInfo: embedComicInfo || hasComicInfo || true,
+        embeddedComicInfo: true,
         originalApiHash: originalFp,
         lastVerifiedAt: Date.now(),
       };
@@ -323,6 +353,7 @@ export async function convertCbrToCbz(
       );
     } finally {
       await Deno.remove(stagingDir, { recursive: true }).catch(() => {});
+      unregisterActiveStagingDir(stagingDir);
     }
   }
 
@@ -355,6 +386,466 @@ export async function convertCbrToCbz(
     }
     if (failed > 0) {
       console.log(`  Failed:              ${yellow(String(failed))}`);
+    }
+    console.log("");
+  }
+
+  return result;
+}
+
+export interface MediaAuditReport {
+  scanned: number;
+  healthy: number;
+  errorCount: number;
+  warningCount: number;
+  findings: MediaAuditFinding[];
+}
+
+/**
+ * Audits local ebooks & comics for structural corruption, DRM/encrypted PDFs,
+ * broken EPUB spines, empty CBZs, corrupt comic page headers, and suspiciously tiny files.
+ */
+export async function auditMediaLibrary(
+  items: DownloadInfo[],
+  options: Options,
+  progress?: MultiBarWrapper,
+  signal?: AbortSignal,
+): Promise<MediaAuditReport> {
+  const statMap = await statFilesBatched(items.map((d) => d.filePath));
+  const present = items.filter((d) => {
+    const st = statMap.get(d.filePath);
+    return Boolean(st && st.isFile && st.size > 0);
+  });
+
+  const concurrency = Math.max(1, Math.min(options.hashParallel || 4, 8));
+  const pool = options.deep && present.length >= 2
+    ? new CryptoWorkerPool(concurrency)
+    : undefined;
+  const findings: MediaAuditFinding[] = [];
+  let healthy = 0;
+
+  try {
+    for (let i = 0; i < present.length; i += concurrency) {
+      if (signal?.aborted) break;
+      const batch = present.slice(i, i + concurrency);
+      const batchResults = await Promise.all(
+        batch.map((item) =>
+          auditMediaFile(item.filePath, {
+            deep: Boolean(options.deep),
+            workerPool: pool,
+          })
+        ),
+      );
+      for (const itemFindings of batchResults) {
+        if (itemFindings.length === 0) {
+          healthy++;
+        } else {
+          findings.push(...itemFindings);
+        }
+      }
+    }
+  } finally {
+    pool?.close();
+  }
+
+  const errorCount = findings.filter((f) => f.severity === "error").length;
+  const warningCount = findings.filter((f) => f.severity === "warn").length;
+  const report: MediaAuditReport = {
+    scanned: present.length,
+    healthy,
+    errorCount,
+    warningCount,
+    findings,
+  };
+
+  if (options.json) {
+    writeRawStdout(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    progressLog(progress, `\n${cyan("=== Media Hygiene Audit Report ===")}`);
+    console.log(`  Files scanned : ${present.length}`);
+    console.log(`  Healthy       : ${green(String(healthy))}`);
+    console.log(
+      `  Errors        : ${errorCount > 0 ? red(String(errorCount)) : "0"}`,
+    );
+    console.log(
+      `  Warnings      : ${
+        warningCount > 0 ? yellow(String(warningCount)) : "0"
+      }`,
+    );
+    for (const f of findings.slice(0, 40)) {
+      const badge = f.severity === "error"
+        ? red(`[${f.category}]`)
+        : yellow(`[${f.category}]`);
+      console.log(`  ${badge} ${f.filePath}: ${f.reason}`);
+    }
+    if (findings.length > 40) {
+      console.log(
+        `  ... and ${
+          findings.length - 40
+        } more finding(s) (use --json for full output).`,
+      );
+    }
+    console.log("");
+  }
+
+  return report;
+}
+
+export interface OptimizeCbzResult {
+  scanned: number;
+  optimized: number;
+  skippedNoPng: number;
+  skippedLowSavings: number;
+  skippedMissing: number;
+  failed: number;
+  bytesBefore: number;
+  bytesAfter: number;
+  bytesSaved: number;
+  encoder?: string;
+  dryRun: boolean;
+}
+
+async function detectImageEncoder(
+  targetFormat: "webp" | "jpg",
+): Promise<"cwebp" | "magick" | "ffmpeg" | undefined> {
+  const candidates: Array<"cwebp" | "magick" | "ffmpeg"> =
+    targetFormat === "webp"
+      ? ["cwebp", "magick", "ffmpeg"]
+      : ["magick", "ffmpeg"];
+  for (const cmd of candidates) {
+    try {
+      const res = await new Deno.Command(cmd, {
+        args: cmd === "ffmpeg" ? ["-version"] : ["-version"],
+        stdin: "null",
+        stdout: "null",
+        stderr: "null",
+      }).output();
+      if (res.success || res.code === 0) return cmd;
+    } catch {
+      // Not installed
+    }
+  }
+  return undefined;
+}
+
+async function transcodePngImage(
+  encoder: "cwebp" | "magick" | "ffmpeg",
+  srcPath: string,
+  dstPath: string,
+  targetFormat: "webp" | "jpg",
+  quality: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  let args: string[];
+  if (encoder === "cwebp") {
+    args = ["-quiet", "-q", String(quality), srcPath, "-o", dstPath];
+  } else if (encoder === "magick") {
+    args = [srcPath, "-quality", String(quality), dstPath];
+  } else {
+    args = targetFormat === "webp"
+      ? [
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        srcPath,
+        "-quality",
+        String(quality),
+        dstPath,
+      ]
+      : [
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        srcPath,
+        "-q:v",
+        String(Math.max(2, Math.min(31, Math.round((100 - quality) / 3.2)))),
+        dstPath,
+      ];
+  }
+  try {
+    const out = await new Deno.Command(encoder, {
+      args,
+      stdin: "null",
+      stdout: "null",
+      stderr: "null",
+      signal,
+    }).output();
+    if (!out.success) return false;
+    const st = await Deno.stat(dstPath);
+    return st.isFile && st.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Re-encodes lossless `.png` comic pages inside local `.cbz` archives into high-quality
+ * WebP or JPEG (using `cwebp`, `magick`, or `ffmpeg`), preserving `originalApiHash` and
+ * updating `checksums` so subsequent `sync`/`verify` runs never re-download the archive.
+ */
+export async function optimizeCbzLibrary(
+  items: DownloadInfo[],
+  checksums: Record<string, Checksums>,
+  options: Options,
+  progress?: MultiBarWrapper,
+  signal?: AbortSignal,
+): Promise<OptimizeCbzResult> {
+  const cbzItems = items.filter((d) =>
+    d.fileName.toLowerCase().endsWith(".cbz")
+  );
+  const targetFormat: "webp" | "jpg" =
+    options.cbzFormat?.toLowerCase() === "jpg" ||
+      options.cbzFormat?.toLowerCase() === "jpeg"
+      ? "jpg"
+      : "webp";
+  const quality = Math.max(
+    40,
+    Math.min(100, Math.round(options.cbzQuality ?? 85)),
+  );
+  const minSavingsPct = Math.max(
+    0,
+    Math.min(95, options.cbzMinSavings ?? 10),
+  );
+  const dryRun = Boolean(options.dryRun);
+  const encoder = dryRun
+    ? (await detectImageEncoder(targetFormat)) ?? "cwebp"
+    : await detectImageEncoder(targetFormat);
+
+  if (!encoder) {
+    const errMsg = targetFormat === "webp"
+      ? "No image encoder found (install `cwebp`, ImageMagick `magick`, or `ffmpeg`)"
+      : "No JPEG encoder found (install ImageMagick `magick` or `ffmpeg`)";
+    progressLog(progress, yellow(`optimize-cbz: ${errMsg}`));
+    const empty: OptimizeCbzResult = {
+      scanned: cbzItems.length,
+      optimized: 0,
+      skippedNoPng: 0,
+      skippedLowSavings: 0,
+      skippedMissing: 0,
+      failed: cbzItems.length > 0 ? 1 : 0,
+      bytesBefore: 0,
+      bytesAfter: 0,
+      bytesSaved: 0,
+      dryRun,
+    };
+    if (options.json) writeRawStdout(`${JSON.stringify(empty, null, 2)}\n`);
+    return empty;
+  }
+
+  const statMap = await statFilesBatched(cbzItems.map((d) => d.filePath));
+  const rawChecksums = unwrapChecksumsMap(checksums);
+  let optimized = 0;
+  let skippedNoPng = 0;
+  let skippedLowSavings = 0;
+  let skippedMissing = 0;
+  let failed = 0;
+  let bytesBefore = 0;
+  let bytesAfter = 0;
+
+  for (const item of cbzItems) {
+    if (signal?.aborted) break;
+    const st = statMap.get(item.filePath);
+    if (!st || !st.isFile || st.size === 0) {
+      skippedMissing++;
+      continue;
+    }
+
+    const stagingDir = await pickStagingDir(item.filePath, st.size, "cbr2cbz");
+    registerActiveStagingDir(stagingDir);
+    try {
+      await Deno.mkdir(stagingDir, { recursive: true });
+      const extRes = await extractZipArchive(item.filePath, stagingDir, {
+        signal,
+      });
+      if (extRes !== "extracted") {
+        failed++;
+        continue;
+      }
+      const extractedFiles = (await collectFilesRecursive(stagingDir))
+        .sort((a, b) => numericCollator.compare(a, b));
+      const pngFiles = extractedFiles.filter((f) =>
+        f.toLowerCase().endsWith(".png")
+      );
+      if (pngFiles.length === 0) {
+        skippedNoPng++;
+        continue;
+      }
+
+      if (dryRun) {
+        progressLog(
+          progress,
+          `[Dry Run] Would optimize ${pngFiles.length} PNG page(s) in ${item.fileName} -> .${targetFormat} (q=${quality})`,
+        );
+        optimized++;
+        continue;
+      }
+
+      const newExt = `.${targetFormat}`;
+      const entries: StoredZipSourceEntry[] = [];
+      let transcodedCount = 0;
+      const encConcurrency = Math.max(
+        1,
+        Math.min(options.hashParallel || 4, 8),
+      );
+      const replacements = new Map<string, { rel: string; path: string }>();
+
+      for (let i = 0; i < pngFiles.length; i += encConcurrency) {
+        if (signal?.aborted) break;
+        const batch = pngFiles.slice(i, i + encConcurrency);
+        await Promise.all(
+          batch.map(async (pngPath) => {
+            const dstPath = replaceFileExtension(pngPath, newExt);
+            const ok = await transcodePngImage(
+              encoder,
+              pngPath,
+              dstPath,
+              targetFormat,
+              quality,
+              signal,
+            );
+            if (ok) {
+              const [origSt, newSt] = await Promise.all([
+                Deno.stat(pngPath),
+                Deno.stat(dstPath),
+              ]);
+              if (newSt.size < origSt.size) {
+                replacements.set(pngPath, {
+                  rel: relative(stagingDir, dstPath).replaceAll("\\", "/"),
+                  path: dstPath,
+                });
+                transcodedCount++;
+              }
+            }
+          }),
+        );
+      }
+
+      if (transcodedCount === 0) {
+        skippedLowSavings++;
+        continue;
+      }
+
+      for (const f of extractedFiles) {
+        const rep = replacements.get(f);
+        if (rep) {
+          entries.push({ name: rep.rel, filePath: rep.path });
+        } else {
+          entries.push({
+            name: relative(stagingDir, f).replaceAll("\\", "/"),
+            filePath: f,
+          });
+        }
+      }
+
+      const candidateCbz = `${item.filePath}.${
+        crypto.randomUUID().slice(0, 8)
+      }.opt.cbz`;
+      const wrote = await writeStoredZipDetailed(candidateCbz, entries, {
+        computeSha1: true,
+        sync: true,
+      });
+      if (!wrote.ok || !wrote.size) {
+        await Deno.remove(candidateCbz).catch(() => {});
+        failed++;
+        continue;
+      }
+
+      const savingsPct = ((st.size - wrote.size) / st.size) * 100;
+      if (savingsPct < minSavingsPct) {
+        await Deno.remove(candidateCbz).catch(() => {});
+        skippedLowSavings++;
+        continue;
+      }
+
+      await Deno.rename(candidateCbz, item.filePath);
+      if (options.preserveMtime && !isNaN(item.date.getTime())) {
+        await Deno.utime(item.filePath, item.date, item.date).catch(() => {});
+      }
+      const newStat = await Deno.stat(item.filePath);
+      const cacheKey = getChecksumCacheKey(
+        item.filePath,
+        item.fileName,
+        options.downloadFolder,
+      );
+      const prev = rawChecksums[cacheKey];
+      checksums[cacheKey] = {
+        ...prev,
+        ...(wrote.sha1 ? { sha1: wrote.sha1 } : {}),
+        verifiedSize: newStat.size,
+        ...(newStat.mtime ? { verifiedMtime: newStat.mtime.getTime() } : {}),
+        embeddedComicInfo: true,
+        originalApiHash: prev?.originalApiHash ??
+          getExpectedApiHashFingerprint(item),
+        lastVerifiedAt: Date.now(),
+      };
+
+      bytesBefore += st.size;
+      bytesAfter += newStat.size;
+      optimized++;
+      progressDebug(
+        progress,
+        `Optimized ${item.fileName}: ${formatBytes(st.size)} -> ${
+          formatBytes(newStat.size)
+        } (-${savingsPct.toFixed(1)}%)`,
+      );
+    } catch (err) {
+      failed++;
+      progressLog(
+        progress,
+        yellow(
+          `Failed optimizing ${item.fileName}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        ),
+      );
+    } finally {
+      await Deno.remove(stagingDir, { recursive: true }).catch(() => {});
+      unregisterActiveStagingDir(stagingDir);
+    }
+  }
+
+  const bytesSaved = Math.max(0, bytesBefore - bytesAfter);
+  const result: OptimizeCbzResult = {
+    scanned: cbzItems.length,
+    optimized,
+    skippedNoPng,
+    skippedLowSavings,
+    skippedMissing,
+    failed,
+    bytesBefore,
+    bytesAfter,
+    bytesSaved,
+    encoder,
+    dryRun,
+  };
+
+  if (options.json) {
+    writeRawStdout(`${JSON.stringify(result, null, 2)}\n`);
+  } else {
+    console.log(`\n${cyan("=== CBZ Image Optimization Summary ===")}`);
+    console.log(
+      `  Encoder         : ${encoder} (${targetFormat}, q=${quality})`,
+    );
+    console.log(`  CBZ Scanned     : ${cbzItems.length}`);
+    console.log(
+      `  ${dryRun ? "Would Optimize  " : "Optimized       "}: ${
+        green(String(optimized))
+      }`,
+    );
+    console.log(`  No PNG Pages    : ${skippedNoPng}`);
+    console.log(`  Low Savings Skip: ${skippedLowSavings}`);
+    if (bytesBefore > 0) {
+      const pct = ((bytesSaved / bytesBefore) * 100).toFixed(1);
+      console.log(
+        `  Space Reclaimed : ${green(formatBytes(bytesSaved))} (${pct}% of ${
+          formatBytes(bytesBefore)
+        })`,
+      );
+    }
+    if (failed > 0) {
+      console.log(`  Failed          : ${yellow(String(failed))}`);
     }
     console.log("");
   }

@@ -591,7 +591,11 @@ export async function readChromiumCookiesFromDb(
       ) {
         const rawSec = Number(r.expires_chromium_sec);
         if (Number.isFinite(rawSec) && rawSec > 0) {
-          expiresSec = Math.floor(rawSec - CHROMIUM_EPOCH_OFFSET_SEC);
+          // Pre-1970 Chromium timestamps yield negative Unix seconds (expired, NOT session cookies!)
+          expiresSec = Math.max(
+            1,
+            Math.floor(rawSec - CHROMIUM_EPOCH_OFFSET_SEC),
+          );
         }
       }
       rows.push({

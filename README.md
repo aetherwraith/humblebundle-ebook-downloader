@@ -19,38 +19,51 @@ Vault (Trove) items from your Humble Bundle account.
   - **Videos (`videos`)**: Prioritizes preferred video resolutions (`best`,
     `1080p`, `4k`, etc.) across video courses and stand-up comedy specials while
     preserving subtitle/supplement archives and multi-part downloads.
-- **SQLite-First Primary State Store (`library.db`)**: Stores bundles (with
-  automatic one-time migration from legacy `bundles.json`,
+- **SQLite-First Primary State Store (`library.db`, Schema v5)**: Stores bundles
+  (with automatic one-time migration from legacy `bundles.json`,
   `bundles.legacy.json`, `checksums.json`, `troves.json`, and `failed.json`),
-  row-level dirty checksums, Vault/Trove history, failed-download cooldowns, and
-  an external-content FTS5 search index in `<downloadFolder>/library.db` (SQLite
-  WAL mode) — eliminating multi-megabyte JSON rewrites on USB drives while
-  preserving all unmigrated legacy Humble orders (`is_legacy = 1`).
+  row-level dirty checksums, Vault/Trove history, failed-download cooldowns,
+  file revision & upgrade history (`file_history`), cached OpenLibrary metadata
+  (`metadata_cache`), and an external-content FTS5 search index in
+  `<downloadFolder>/library.db` (SQLite WAL mode) — eliminating multi-megabyte
+  JSON rewrites on USB drives while preserving all unmigrated legacy Humble
+  orders (`is_legacy = 1`).
 - **Validated Resume, Integrity & Signed URL Refresh**: Mints fresh signed CDN
   URLs via Humble's Next.js Server Actions, validates resumable `.part`
-  downloads with `If-Range` (`ETag`/`Last-Modified`) sidecars, and verifies
+  downloads with `If-Range` (`ETag`/`Last-Modified`) sidecars, verifies
   ZIP/EPUB/CBZ archives with pure-Deno IEEE CRC-32 & ZIP64 support
-  (`verify --deep`).
+  (`verify --deep`), and audits local media for DRM-encrypted PDFs, broken EPUB
+  spines, or corrupt comic images (`audit-media`).
 - **Flexible Naming, Per-Bundle Rules & Media Server Sidecars**: Organize by
   Bundle/Product folders, custom `--output-template` (including `{author}`,
   `{series}`, `{isbn}`), or `--human-file-names`, apply per-bundle `rules` in
-  `.humblerc.json`, generate rich `.opf` (co-authors, ISBN, description, real
-  pub date), `.nfo` (`album.nfo` + `<track>.nfo` with MP3 ID3v2 / FLAC Vorbis
-  tags), external or in-CBZ embedded `ComicInfo.xml` (`--embed-comic-info`),
-  Komga/Kavita `series.json` (`--series-json`), cover art, `.m3u8` playlists,
-  and archive extraction.
-- **Built-in OPDS 1.2 Server, Web Control Plane, Watch Mode & Recovery**: Serve
-  your local library over HTTP/OPDS 1.2 (`serve` with navigation feeds,
-  OpenSearch, optional `--serve-auth`, and interactive `--ui` live status/SSE
-  control plane), backfill metadata offline (`sidecars`), protect external USB
-  drives with mount sentinels (`--require-existing-cache`), run continuously
-  with `--watch <interval>` (with `cookie.txt` hot-reload,
-  `--watch-retry-failed`, `--rate-limit-schedule`, `--webhook-on-change`,
-  proactive `<48h` cookie-expiry alerts, and native Komga/Kavita/Audiobookshelf
-  scan triggers), pull session cookies from local browsers (including Linux
-  GNOME Keyring `v11` and macOS Keychain), find/hardlink duplicates
-  (`duplicates --dedup-disk`), export `SHA1SUMS`/`MD5SUMS` manifests, self-heal
-  with `doctor --fix`, and roll back trashed files with `restore-trash`.
+  `.humblerc.json`, generate rich `.opf` (co-authors, strictly validated ISBN,
+  description, real pub date, and OpenLibrary enrichment via `enrich`), `.nfo`
+  (`album.nfo` + `<track>.nfo` with MP3 ID3v2 / FLAC Vorbis tags), external or
+  in-CBZ embedded `ComicInfo.xml` (`--embed-comic-info`), ComicBookLover `.cbl`
+  reading lists (`--reading-list`), Komga/Kavita `series.json`
+  (`--series-json`), cover art, `.m3u8` playlists, and archive extraction.
+- **OPDS 1.2 / 2.0 + PSE 1.1 Server, Offline HTML Catalog, Calibre & Cold-Backup
+  Mirror**: Serve your local library over HTTP with OPDS 1.2, OPDS 2.0 JSON
+  (`/opds/v2/catalog.json`), and OPDS Page Streaming Extension (PSE 1.1
+  `/opds/pse/<id>/page/<n>` for streaming comic pages to Panels/Chunky/Komga
+  clients), optional `--serve-auth`, and interactive `--ui` live status/SSE
+  control plane; export a zero-server self-contained `catalog.html`
+  (`export --html`); batch-import into local Calibre or Calibre Content Server
+  with format-gap merging
+  (`calibre-import --calibre-add-formats --calibre-sync-metadata`); re-encode
+  oversized `.cbz` pages (`optimize-cbz`); track cross-bundle format upgrades
+  (`upgrades`); incrementally mirror libraries + `VACUUM INTO` DB snapshots to
+  cold-backup drives (`mirror <destDir>`); backfill metadata offline
+  (`sidecars`); protect external USB drives with mount sentinels
+  (`--require-existing-cache`); run continuously with `--watch <interval>` (with
+  `cookie.txt`/browser cookie hot-reload, `--watch-retry-failed`,
+  `--rate-limit-schedule`, `--webhook-on-change`, proactive `<48h` cookie-expiry
+  alerts, and native Komga/Kavita/Audiobookshelf scan triggers); pull session
+  cookies from local browsers (including Linux GNOME Keyring `v11` and macOS
+  Keychain); find/hardlink duplicates (`duplicates --dedup-disk`); export
+  `SHA1SUMS`/`MD5SUMS` manifests; self-heal with `doctor --fix`; and roll back
+  trashed files with `restore-trash`.
 - **Humble Vault (Trove) Support**: Download DRM-free games and items from the
   Humble Choice Vault catalog.
 
@@ -86,38 +99,43 @@ deno run -A index.ts [command] [options]
 
 ### Commands
 
-| Command                          | Description                                                                                                                             |
-| :------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------- |
-| `ebooks`                         | Download ebooks and comics with format prioritization (Default)                                                                         |
-| `audio`                          | Download soundtracks, audiobooks, and comedy albums with audio format prioritization                                                    |
-| `videos` (or `video`)            | Download videos, courses, and comedy specials with video quality prioritization                                                         |
-| `all`                            | Download all items matching selected platforms                                                                                          |
-| `trove`                          | Download Humble Vault (Trove) catalog items                                                                                             |
-| `verify`                         | Re-hash local files from disk to verify integrity against Humble Bundle (`--deep`, `--older-than`, `--sample`)                          |
-| `repair`                         | Verify all matching local files from disk and automatically re-download missing or corrupted files                                      |
-| `stats` (`list`)                 | Display library breakdown, format statistics, top publishers, storage footprint (`--storage`), and Calibre coverage (`--calibre`)       |
-| `bundles`                        | List all purchased bundles with date, key/UUID, matched items, completion status, size, and `--not-in-calibre` filtering                |
-| `details [key]`                  | Inspect a bundle's numbered items, formats, sizes, download status, and unredeemed keys                                                 |
-| `search <query>`                 | Search across all purchased bundles, downloadable items, and unredeemed game keys (SQLite FTS5)                                         |
-| `choices [month]`                | List Humble Choice titles for the current month or a specified month slug                                                               |
-| `unclaimed`                      | List unclaimed Humble Choice picks, unredeemed third-party keys, and external-link-only items                                           |
-| `export`                         | Export `catalog.json`, `catalog.csv`, OPDS 1.2 feed (`--opds`), portable SQLite snapshot (`--db-snapshot`), and checksums               |
-| `serve` (`opds`)                 | Serve local downloaded library over HTTP with OPDS 1.2 feeds, on-the-fly CBZ/EPUB covers, Range, `--serve-auth`, and `--ui`             |
-| `sidecars`                       | Backfill or refresh metadata sidecars (`.opf`, `.nfo`, `ComicInfo.xml`, `--embed-comic-info`, `series.json`, covers, playlists) offline |
-| `calibre-import`                 | Incrementally import downloaded ebooks/comics into Calibre (`--calibre <libDir>` or `--calibre-autoadd <dir>`)                          |
-| `cbr2cbz`                        | Convert local `.cbr` archives to Stored `.cbz` (with optional embedded `ComicInfo.xml` & `--delete-original`)                           |
-| `history`                        | Display recent command run history recorded in `library.db`                                                                             |
-| `duplicates`                     | Find identical files across bundles and optionally replace duplicates with hardlinks (`--dedup-disk`)                                   |
-| `doctor`                         | Run local health checks on config, cookies, caches, lockfile, and free space (supports `--fix`)                                         |
-| `checksums`                      | Calculate and cache checksums of all existing files in the download folder (`--prune`, `--export-sums`)                                 |
-| `cleanup`                        | Organize files and delete items that are no longer part of your bundles                                                                 |
-| `cleanupaudio`                   | Clean up audio downloads specifically                                                                                                   |
-| `cleanupebooks`                  | Clean up ebook downloads specifically                                                                                                   |
-| `cleanuptrove`                   | Clean up Trove downloads                                                                                                                |
-| `cleanupvideos`                  | Clean up video downloads specifically                                                                                                   |
-| `cleanuptrash`                   | Purge `.trash/` backup files older than `--trash-max-age` days                                                                          |
-| `restoretrash` (`restore-trash`) | Restore files from `<downloadFolder>/.trash/` using `.trash/manifest.json` (supports `-s`, `-n`)                                        |
-| `completions [shell]`            | Print shell tab-completion script (`bash`, `zsh`, or `fish`)                                                                            |
+| Command                          | Description                                                                                                                                                              |
+| :------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ebooks`                         | Download ebooks and comics with format prioritization (Default)                                                                                                          |
+| `audio`                          | Download soundtracks, audiobooks, and comedy albums with audio format prioritization                                                                                     |
+| `videos` (or `video`)            | Download videos, courses, and comedy specials with video quality prioritization                                                                                          |
+| `all`                            | Download all items matching selected platforms                                                                                                                           |
+| `trove`                          | Download Humble Vault (Trove) catalog items                                                                                                                              |
+| `verify`                         | Re-hash local files from disk to verify integrity against Humble Bundle (`--deep`, `--older-than`, `--sample`)                                                           |
+| `repair`                         | Verify all matching local files from disk and automatically re-download missing or corrupted files                                                                       |
+| `stats` (`list`)                 | Display library breakdown, format statistics, top publishers, storage footprint (`--storage`), and Calibre coverage (`--calibre`)                                        |
+| `bundles`                        | List all purchased bundles with date, key/UUID, matched items, completion status, size, and `--not-in-calibre` filtering                                                 |
+| `details [key]`                  | Inspect a bundle's numbered items, formats, sizes, download status, and unredeemed keys                                                                                  |
+| `search <query>`                 | Search across all purchased bundles, downloadable items, and unredeemed game keys (SQLite FTS5)                                                                          |
+| `choices [month]`                | List Humble Choice titles for the current month or a specified month slug                                                                                                |
+| `unclaimed`                      | List unclaimed Humble Choice picks, unredeemed third-party keys, and external-link-only items                                                                            |
+| `export`                         | Export `catalog.json`, `catalog.csv`, OPDS 1.2 feed (`--opds`), zero-server offline `catalog.html` (`--html`), portable SQLite snapshot (`--db-snapshot`), and checksums |
+| `serve` (`opds`)                 | Serve local downloaded library over HTTP with OPDS 1.2, OPDS 2.0 JSON, PSE 1.1 comic page streaming, on-the-fly covers, Range, `--serve-auth`, and `--ui`                |
+| `sidecars`                       | Backfill or refresh metadata sidecars (`.opf`, `.nfo`, `ComicInfo.xml`, `--embed-comic-info`, `.cbl` `--reading-list`, `series.json`, covers, playlists) offline         |
+| `calibre-import`                 | Batch-import ebooks/comics into local Calibre or Calibre Content Server (`--calibre`, `--calibre-autoadd`, `--calibre-add-formats`, `--calibre-sync-metadata`)           |
+| `cbr2cbz`                        | Convert local `.cbr` archives to Stored `.cbz` (with optional embedded `ComicInfo.xml` & `--delete-original`)                                                            |
+| `audit-media` (`audit`)          | Audit local PDFs, EPUBs, and CBZs for DRM encryption, broken EPUB spines, corrupt image headers, and suspiciously tiny files                                             |
+| `optimize-cbz` (`shrink-cbz`)    | Re-encode oversized comic pages inside `.cbz` archives to WebP/AVIF/JPEG (`--cbz-format`, `--cbz-quality`, `--cbz-min-savings`)                                          |
+| `enrich`                         | Enrich ebook `.opf` sidecars with OpenLibrary metadata (authors, subjects, blurbs, publish dates) cached in `library.db`                                                 |
+| `mirror <destDir>` (`backup`)    | Incrementally mirror local files, sidecars, and a consistent `VACUUM INTO` snapshot of `library.db` to a cold-backup drive (`--clean`)                                   |
+| `upgrades` (`revisions`)         | Report cross-bundle edition/format upgrades and recorded file revision history from `library.db`                                                                         |
+| `history`                        | Display recent command run history recorded in `library.db`                                                                                                              |
+| `duplicates`                     | Find identical files across bundles and optionally replace duplicates with hardlinks (`--dedup-disk`)                                                                    |
+| `doctor`                         | Run local health checks on config, cookies, caches, lockfile, and free space (supports `--fix`)                                                                          |
+| `checksums`                      | Calculate and cache checksums of all existing files in the download folder (`--prune`, `--export-sums`)                                                                  |
+| `cleanup`                        | Organize files and delete items that are no longer part of your bundles                                                                                                  |
+| `cleanupaudio`                   | Clean up audio downloads specifically                                                                                                                                    |
+| `cleanupebooks`                  | Clean up ebook downloads specifically                                                                                                                                    |
+| `cleanuptrove`                   | Clean up Trove downloads                                                                                                                                                 |
+| `cleanupvideos`                  | Clean up video downloads specifically                                                                                                                                    |
+| `cleanuptrash`                   | Purge `.trash/` backup files older than `--trash-max-age` days                                                                                                           |
+| `restoretrash` (`restore-trash`) | Restore files from `<downloadFolder>/.trash/` using `.trash/manifest.json` (supports `-s`, `-n`)                                                                         |
+| `completions [shell]`            | Print shell tab-completion script (`bash`, `zsh`, or `fish`)                                                                                                             |
 
 ### Options
 
@@ -195,10 +213,20 @@ deno run -A index.ts [command] [options]
 | `--max-bytes <size>`                         | —     | Maximum total bytes to download in a single run (e.g. `500MB`, `5GB`)                                                                                                                                                 | —                                                      |
 | `--min-free-space <size>`                    | —     | Stop queuing downloads if free disk space would drop below `<size>` (e.g. `5GB`, `500MB`)                                                                                                                             | —                                                      |
 | `--opds`                                     | —     | Also generate a static OPDS 1.2 XML catalog feed (`opds.xml`) during `export`                                                                                                                                         | `false`                                                |
+| `--html`                                     | —     | Also generate a zero-server self-contained offline HTML catalog (`catalog.html`) during `export`                                                                                                                      | `false`                                                |
+| `--reading-list`                             | —     | Generate ComicBookLover `.cbl` reading lists per comic bundle (for Komga, Kavita, Mylar, YACReader)                                                                                                                   | `false`                                                |
 | `--db-snapshot <path>`                       | —     | Write a compact, single-file offline SQLite snapshot via `VACUUM INTO` during `export`                                                                                                                                | —                                                      |
-| `--calibre <libDir>`                         | —     | Read Calibre `metadata.db` read-only (`stats --calibre`) or incrementally import via `calibredb add` (`calibre-import`)                                                                                               | —                                                      |
+| `--calibre <libDir\|url>`                    | —     | Read Calibre `metadata.db` read-only (`stats --calibre`) or batch-import via `calibredb` (`calibre-import`, supports `http://host:8080/#Library`)                                                                     | —                                                      |
 | `--not-in-calibre <libDir>`                  | —     | Filter `bundles` output to bundles with items missing from this Calibre library                                                                                                                                       | —                                                      |
-| `--calibre-autoadd <dir>`                    | —     | Stage newly downloaded/updated books into a Calibre Auto-Add watched folder (`calibre-import` or post-sync)                                                                                                           | —                                                      |
+| `--calibre-autoadd <dir>`                    | —     | Copy newly downloaded/updated books + `.opf`/cover sidecars into a Calibre Auto-Add watched folder (`calibre-import` or post-sync)                                                                                    | —                                                      |
+| `--calibre-add-formats`                      | —     | Merge missing ebook formats onto existing Calibre books via `calibredb add_format` during `calibre-import`                                                                                                            | `false`                                                |
+| `--calibre-sync-metadata`                    | —     | Push `.opf` sidecars / unique Humble identifiers / bundle tags into Calibre via `calibredb set_metadata` during `calibre-import`                                                                                      | `false`                                                |
+| `--calibre-user <user>`                      | —     | Username for Calibre Content Server (`--calibre http://host:8080/#Library`)                                                                                                                                           | —                                                      |
+| `--calibre-password <pass>`                  | —     | Password for Calibre Content Server (`--calibre http://host:8080/#Library`)                                                                                                                                           | —                                                      |
+| `--cbz-format <fmt>`                         | —     | Target image codec for `optimize-cbz`: `webp`, `jpeg`, or `avif`                                                                                                                                                      | `webp`                                                 |
+| `--cbz-quality <1-100>`                      | —     | Target image quality for `optimize-cbz`                                                                                                                                                                               | `82`                                                   |
+| `--cbz-min-savings <pct>`                    | —     | Minimum percentage size reduction required before replacing a `.cbz` in `optimize-cbz`                                                                                                                                | `10`                                                   |
+| `--clean`                                    | —     | Remove orphaned files in destination directory no longer present in the source library (`mirror --clean`)                                                                                                             | `false`                                                |
 | `--storage`                                  | —     | Show detailed storage footprint & duplicate overlap audit by bundle, publisher, and format (`stats --storage`)                                                                                                        | `false`                                                |
 | `--older-than <dur>`                         | —     | Incremental bitrot scrubbing: skip files verified more recently than `<dur>` (e.g. `30d`, `12h`) during `verify`                                                                                                      | —                                                      |
 | `--sample <pct>`                             | —     | Incremental bitrot scrubbing: verify `<pct>`% (1–100) of least-recently-verified files during `verify`                                                                                                                | —                                                      |

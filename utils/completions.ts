@@ -9,6 +9,7 @@ import {
   SUPPORTED_AUDIO_FORMATS,
   SUPPORTED_BROWSERS,
   SUPPORTED_BUNDLE_FIELDS,
+  SUPPORTED_CBZ_FORMATS,
   SUPPORTED_EXPORT_SUMS,
   SUPPORTED_FORMATS,
   SUPPORTED_VIDEO_QUALITIES,
@@ -27,7 +28,7 @@ function sanitizeProgramVar(name: string): string {
  */
 export function generateShellCompletion(
   shell?: string,
-  programName = "humblebundle-ebook-downloader",
+  programName = "humble-dl",
 ): string {
   const detected = (shell || "").trim().toLowerCase() || "bash";
   const commands = Object.values(COMMANDS);
@@ -60,6 +61,7 @@ export function generateShellCompletion(
     field: SUPPORTED_BUNDLE_FIELDS.join(" "),
     exportSums: SUPPORTED_EXPORT_SUMS.join(" "),
     cookiesFromBrowser: SUPPORTED_BROWSERS.join(" "),
+    cbzFormat: SUPPORTED_CBZ_FORMATS.join(" "),
   };
   const fnName = `_${sanitizeProgramVar(programName)}`;
 
@@ -222,6 +224,10 @@ ${fnName}() {
       ;;
     --cookies-from-browser)
       COMPREPLY=( $(compgen -W "${valueCompletions.cookiesFromBrowser}" -- "\${cur}") )
+      return 0
+      ;;
+    --cbz-format)
+      COMPREPLY=( $(compgen -W "${valueCompletions.cbzFormat}" -- "\${cur}") )
       return 0
       ;;
   esac

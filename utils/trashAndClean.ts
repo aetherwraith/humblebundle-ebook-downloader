@@ -1,4 +1,4 @@
-import { dirname, isAbsolute, relative, resolve } from "@std/path";
+import { dirname, extname, isAbsolute, relative, resolve } from "@std/path";
 import { getExtractedDirPath, isExtractableArchive } from "./archives.ts";
 import { getChecksumCacheKey, SIDECAR_EXTENSIONS } from "./checksums.ts";
 import { logFileName } from "./constants.ts";
@@ -20,6 +20,7 @@ import {
   createFilterMatcher,
   hasSubsetFilter,
   replaceFileExtension,
+  stripFileExtension,
 } from "./generic.ts";
 import {
   MultiBarWrapper,
@@ -44,19 +45,27 @@ export interface TrashManifestEntry {
 
 const TRASH_MANIFEST_NAME = "manifest.json";
 const ROTATED_LOG_RE = /(?:^|[/\\])humblebundle\.log\.\d+$/i;
+const SIDECAR_EXT_SET = new Set<string>(SIDECAR_EXTENSIONS);
 
 export function buildAllowedCleanPaths(
   filteredBundles: DownloadInfo[],
   options: Options,
   activePartFiles?: ReadonlySet<string>,
-): { allowedPaths: Set<string>; extractedDirs: Set<string> } {
+): {
+  allowedPaths: Set<string>;
+  allowedStems: Set<string>;
+  extractedDirs: Set<string>;
+  customLogPrefix?: string;
+} {
   const allowedPaths = new Set<string>();
+  const allowedStems = new Set<string>();
   const extractedDirs = new Set<string>();
   const addAllowed = (p: string) => allowedPaths.add(normalizeFsKey(p));
 
   addAllowed(resolve(options.downloadFolder, logFileName));
   addAllowed(resolve(options.downloadFolder, "cookie.txt"));
   addAllowed(resolve(options.downloadFolder, "catalog.csv"));
+  addAllowed(resolve(options.downloadFolder, "catalog.html"));
   addAllowed(resolve(options.downloadFolder, "opds.xml"));
   addAllowed(resolve(options.downloadFolder, "SHA1SUMS"));
   addAllowed(resolve(options.downloadFolder, "MD5SUMS"));
@@ -68,8 +77,11 @@ export function buildAllowedCleanPaths(
     resolve(options.downloadFolder, `${SQLITE_CATALOG_FILENAME}-journal`),
   );
   addAllowed(resolve(options.downloadFolder, ".humble-dl.mount-id"));
+  let customLogPrefix: string | undefined;
   if (options.logFile) {
-    addAllowed(resolve(options.logFile));
+    const resolvedLog = resolve(options.logFile);
+    addAllowed(resolvedLog);
+    customLogPrefix = `${normalizeFsKey(resolvedLog)}.`;
   }
   if (activePartFiles) {
     for (const part of activePartFiles) {
@@ -79,11 +91,14 @@ export function buildAllowedCleanPaths(
   }
   for (const d of filteredBundles) {
     addAllowed(resolve(d.filePath));
+    // Protect converted sibling `.cbz` for `cbr2cbz --delete-original`
+    if (d.filePath.toLowerCase().endsWith(".cbr")) {
+      addAllowed(resolve(replaceFileExtension(d.filePath, ".cbz")));
+    }
+    // Store 1 stem per item instead of 9x sidecar paths (cuts Set size ~8x on 13k-item libraries!)
+    allowedStems.add(normalizeFsKey(stripFileExtension(resolve(d.filePath))));
     const dlDir = d.downloadPath || dirname(d.filePath);
     addAllowed(resolve(dlDir, "series.json"));
-    for (const ext of SIDECAR_EXTENSIONS) {
-      addAllowed(resolve(replaceFileExtension(d.filePath, ext)));
-    }
     if (isAudioFile(d.fileName)) {
       addAllowed(getPlaylistPathForFolder(dlDir));
       addAllowed(resolve(dlDir, "album.nfo"));
@@ -92,21 +107,40 @@ export function buildAllowedCleanPaths(
       extractedDirs.add(normalizeFsKey(getExtractedDirPath(d.filePath)));
     }
   }
-  return { allowedPaths, extractedDirs };
+  return { allowedPaths, allowedStems, extractedDirs, customLogPrefix };
 }
 
 export function isPathAllowedForClean(
   filePath: string,
   allowedPaths: ReadonlySet<string>,
   extractedDirs: ReadonlySet<string>,
+  allowedStems?: ReadonlySet<string>,
+  customLogPrefix?: string,
 ): boolean {
   const normPath = normalizeFsKey(filePath);
   if (allowedPaths.has(normPath)) return true;
+  if (allowedStems && allowedStems.size > 0) {
+    const ext = extname(normPath).toLowerCase();
+    if (
+      SIDECAR_EXT_SET.has(ext) &&
+      allowedStems.has(normalizeFsKey(stripFileExtension(resolve(filePath))))
+    ) {
+      return true;
+    }
+  }
   const lower = normPath.toLowerCase();
   if (
     lower.endsWith(".url") ||
     lower.endsWith(".desktop") ||
+    lower.endsWith(".cbl") ||
     ROTATED_LOG_RE.test(lower)
+  ) {
+    return true;
+  }
+  if (
+    customLogPrefix &&
+    normPath.startsWith(customLogPrefix) &&
+    /^\d+$/.test(normPath.slice(customLogPrefix.length))
   ) {
     return true;
   }
@@ -145,17 +179,26 @@ export async function clean(
 
   progressDebug(progress, "Removing extra files...");
 
-  const { allowedPaths, extractedDirs } = buildAllowedCleanPaths(
-    filteredBundles,
-    options,
-    activePartFiles,
-  );
+  const { allowedPaths, allowedStems, extractedDirs, customLogPrefix } =
+    buildAllowedCleanPaths(
+      filteredBundles,
+      options,
+      activePartFiles,
+    );
   const rootFolder = resolve(options.downloadFolder);
   const trashRoot = resolve(rootFolder, ".trash");
 
   const extraFiles: string[] = [];
   for await (const file of walkExistingFiles(options, true, extractedDirs)) {
-    if (!isPathAllowedForClean(file.path, allowedPaths, extractedDirs)) {
+    if (
+      !isPathAllowedForClean(
+        file.path,
+        allowedPaths,
+        extractedDirs,
+        allowedStems,
+        customLogPrefix,
+      )
+    ) {
       extraFiles.push(file.path);
     }
   }
@@ -277,6 +320,18 @@ export async function clean(
         options.downloadFolder,
       ).toLowerCase(),
     );
+    if (d.filePath.toLowerCase().endsWith(".cbr")) {
+      const cbzPath = resolve(replaceFileExtension(d.filePath, ".cbz"));
+      const cbzName = replaceFileExtension(d.fileName, ".cbz");
+      allowedCacheKeys.add(cbzName.toLowerCase());
+      allowedCacheKeys.add(
+        getChecksumCacheKey(
+          cbzPath,
+          cbzName,
+          options.downloadFolder,
+        ).toLowerCase(),
+      );
+    }
   }
 
   for (const key of Object.keys(unwrapChecksumsMap(checksums))) {
@@ -377,9 +432,19 @@ export async function pruneTrash(
   }
 
   if (!dryRun) {
-    if (stateStore && removedRelSet.size > 0) {
+    if (stateStore) {
       try {
-        stateStore.deleteTrashEntries([...removedRelSet]);
+        // Delete both newly removed entries AND orphaned SQLite rows whose files disappeared from `.trash/`
+        const dbTrashRows = stateStore.loadTrashEntries();
+        const toDeleteFromDb = new Set<string>(removedRelSet);
+        for (const r of dbTrashRows) {
+          if (!existingRelSet.has(r.trashRelPath)) {
+            toDeleteFromDb.add(r.trashRelPath);
+          }
+        }
+        if (toDeleteFromDb.size > 0) {
+          stateStore.deleteTrashEntries([...toDeleteFromDb]);
+        }
       } catch {
         // ignore
       }

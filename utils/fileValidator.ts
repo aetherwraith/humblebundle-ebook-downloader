@@ -1,7 +1,9 @@
 import {
   findZipEocd,
+  listZipImageEntries,
   readFileRange,
   verifyZipArchiveIntegrity,
+  withZipArchive,
 } from "./zipReader.ts";
 import type { CryptoWorkerPool } from "./workerPool.ts";
 
@@ -42,13 +44,43 @@ export async function validateFileStructure(
   deepArchiveCheck = false,
   workerPool?: CryptoWorkerPool,
 ): Promise<{ valid: boolean; reason?: string }> {
-  let file: Deno.FsFile;
   let size: number;
   try {
     const stat = await Deno.stat(filePath);
     if (!stat.isFile) return { valid: false, reason: "Not a regular file" };
     size = stat.size;
     if (size === 0) return { valid: false, reason: "Empty 0-byte file" };
+  } catch (err) {
+    return {
+      valid: false,
+      reason: err instanceof Error ? err.message : "Cannot open file",
+    };
+  }
+
+  const lower = filePath.toLowerCase();
+  // Short-circuit deep ZIP/EPUB/CBZ verification BEFORE opening the file descriptor twice
+  if (
+    deepArchiveCheck &&
+    (lower.endsWith(".zip") || lower.endsWith(".epub") ||
+      lower.endsWith(".cbz"))
+  ) {
+    if (size < 22) {
+      return { valid: false, reason: "ZIP/EPUB/CBZ archive too small" };
+    }
+    const limits = lower.endsWith(".epub")
+      ? { requiredEntry: "META-INF/container.xml" }
+      : undefined;
+    const pureZip = workerPool
+      ? await workerPool.verifyZip(filePath, limits, size)
+      : await verifyZipArchiveIntegrity(filePath, limits);
+    if (!pureZip.unsupported) {
+      return { valid: pureZip.valid, reason: pureZip.reason };
+    }
+    return await testArchiveIntegrity("unzip", ["-tq", filePath]);
+  }
+
+  let file: Deno.FsFile;
+  try {
     file = await Deno.open(filePath, { read: true });
   } catch (err) {
     return {
@@ -57,13 +89,9 @@ export async function validateFileStructure(
     };
   }
 
-  let pendingDeepCheck:
-    | { kind: "zip"; isEpub: boolean; isEmptyArchive: boolean }
-    | { kind: "tar"; flag: string }
-    | undefined;
+  let pendingDeepCheck: { kind: "tar"; flag: string } | undefined;
 
   try {
-    const lower = filePath.toLowerCase();
     const readChunk = (offset: number, length: number) =>
       readFileRange(file, offset, length);
 
@@ -96,65 +124,56 @@ export async function validateFileStructure(
       if (size < 22) {
         return { valid: false, reason: "ZIP/EPUB/CBZ archive too small" };
       }
-      if (deepArchiveCheck) {
-        // Defer directly to single-open pure-Deno / worker-pool verifier instead of double-opening
-        pendingDeepCheck = {
-          kind: "zip",
-          isEpub: lower.endsWith(".epub"),
-          isEmptyArchive: false,
+      const head = await readChunk(0, 4);
+      const isLocalHeader = head[0] === 0x50 && head[1] === 0x4b &&
+        head[2] === 0x03 && head[3] === 0x04;
+      const isEmptyArchive = head[0] === 0x50 && head[1] === 0x4b &&
+        head[2] === 0x05 && head[3] === 0x06;
+      if (!isLocalHeader && !isEmptyArchive) {
+        return { valid: false, reason: "Missing PKZIP magic header" };
+      }
+      // Fast 4 KiB tail probe first (99%+ of ZIPs have no comment), falling back to 64 KiB
+      const quickLen = Math.min(size, 4096);
+      let eocd = findZipEocd(await readChunk(size - quickLen, quickLen));
+      if (!eocd && size > quickLen) {
+        const tailLen = Math.min(size, 65558);
+        eocd = findZipEocd(await readChunk(size - tailLen, tailLen));
+      }
+      if (!eocd) {
+        return {
+          valid: false,
+          reason:
+            "Missing ZIP End of Central Directory record (truncated archive)",
         };
-      } else {
-        const head = await readChunk(0, 4);
-        const isLocalHeader = head[0] === 0x50 && head[1] === 0x4b &&
-          head[2] === 0x03 && head[3] === 0x04;
-        const isEmptyArchive = head[0] === 0x50 && head[1] === 0x4b &&
-          head[2] === 0x05 && head[3] === 0x06;
-        if (!isLocalHeader && !isEmptyArchive) {
-          return { valid: false, reason: "Missing PKZIP magic header" };
-        }
-        // Fast 4 KiB tail probe first (99%+ of ZIPs have no comment), falling back to 64 KiB
-        const quickLen = Math.min(size, 4096);
-        let eocd = findZipEocd(await readChunk(size - quickLen, quickLen));
-        if (!eocd && size > quickLen) {
-          const tailLen = Math.min(size, 65558);
-          eocd = findZipEocd(await readChunk(size - tailLen, tailLen));
-        }
-        if (!eocd) {
-          return {
-            valid: false,
-            reason:
-              "Missing ZIP End of Central Directory record (truncated archive)",
-          };
-        }
-        if (!isEmptyArchive) {
+      }
+      if (!isEmptyArchive) {
+        if (
+          eocd.cdSize !== 0xffffffff &&
+          eocd.cdOffset !== 0xffffffff &&
+          eocd.cdSize > 0
+        ) {
+          if (eocd.cdOffset + eocd.cdSize > size) {
+            return {
+              valid: false,
+              reason: "ZIP Central Directory offset out of bounds",
+            };
+          }
+          const cdHead = await readChunk(eocd.cdOffset, 4);
           if (
-            eocd.cdSize !== 0xffffffff &&
-            eocd.cdOffset !== 0xffffffff &&
-            eocd.cdSize > 0
+            cdHead.length < 4 ||
+            cdHead[0] !== 0x50 ||
+            cdHead[1] !== 0x4b ||
+            cdHead[2] !== 0x01 ||
+            cdHead[3] !== 0x02
           ) {
-            if (eocd.cdOffset + eocd.cdSize > size) {
-              return {
-                valid: false,
-                reason: "ZIP Central Directory offset out of bounds",
-              };
-            }
-            const cdHead = await readChunk(eocd.cdOffset, 4);
-            if (
-              cdHead.length < 4 ||
-              cdHead[0] !== 0x50 ||
-              cdHead[1] !== 0x4b ||
-              cdHead[2] !== 0x01 ||
-              cdHead[3] !== 0x02
-            ) {
-              return {
-                valid: false,
-                reason: "Corrupt ZIP Central Directory header",
-              };
-            }
+            return {
+              valid: false,
+              reason: "Corrupt ZIP Central Directory header",
+            };
           }
         }
-        return { valid: true };
       }
+      return { valid: true };
     } else if (lower.endsWith(".cbr")) {
       if (size < 20) return { valid: false, reason: "CBR archive too small" };
       const head = await readChunk(0, 7);
@@ -267,9 +286,10 @@ export async function validateFileStructure(
       lower.endsWith(".mp4") ||
       lower.endsWith(".m4a") ||
       lower.endsWith(".m4b") ||
-      lower.endsWith(".m4v")
+      lower.endsWith(".m4v") ||
+      lower.endsWith(".mov")
     ) {
-      if (size < 16) return { valid: false, reason: "MP4/M4A file too small" };
+      if (size < 16) return { valid: false, reason: "MP4/MOV file too small" };
       const ident = latin1Decoder.decode(await readChunk(4, 4));
       if (
         ident !== "ftyp" &&
@@ -278,7 +298,10 @@ export async function validateFileStructure(
         ident !== "wide" &&
         ident !== "free"
       ) {
-        return { valid: false, reason: "Missing ISO BMFF atom header" };
+        return {
+          valid: false,
+          reason: "Missing ISO BMFF/QuickTime atom header",
+        };
       }
       return { valid: true };
     } else if (lower.endsWith(".wav")) {
@@ -320,19 +343,6 @@ export async function validateFileStructure(
         return { valid: false, reason: "Missing RIFF/AVI header" };
       }
       return { valid: true };
-    } else if (lower.endsWith(".mov")) {
-      if (size < 16) return { valid: false, reason: "MOV file too small" };
-      const ident = latin1Decoder.decode(await readChunk(4, 4));
-      if (
-        ident !== "ftyp" &&
-        ident !== "moov" &&
-        ident !== "mdat" &&
-        ident !== "wide" &&
-        ident !== "free"
-      ) {
-        return { valid: false, reason: "Missing QuickTime atom header" };
-      }
-      return { valid: true };
     } else if (lower.endsWith(".aac")) {
       if (size < 16) return { valid: false, reason: "AAC file too small" };
       const head = await readChunk(0, 3);
@@ -349,27 +359,190 @@ export async function validateFileStructure(
     file.close();
   }
 
-  // Run pure-Deno single-open / worker-offloaded deep checks after releasing `file`
-  if (pendingDeepCheck?.kind === "zip") {
-    if (pendingDeepCheck.isEpub && pendingDeepCheck.isEmptyArchive) {
-      return { valid: false, reason: "EPUB missing META-INF/container.xml" };
-    }
-    if (!pendingDeepCheck.isEmptyArchive) {
-      const limits = pendingDeepCheck.isEpub
-        ? { requiredEntry: "META-INF/container.xml" }
-        : undefined;
-      const pureZip = workerPool
-        ? await workerPool.verifyZip(filePath, limits)
-        : await verifyZipArchiveIntegrity(filePath, limits);
-      if (!pureZip.unsupported) {
-        return { valid: pureZip.valid, reason: pureZip.reason };
-      }
-      return await testArchiveIntegrity("unzip", ["-tq", filePath]);
-    }
-    return { valid: true };
-  }
   if (pendingDeepCheck?.kind === "tar") {
     return await testArchiveIntegrity("tar", [pendingDeepCheck.flag, filePath]);
   }
   return { valid: true };
+}
+
+export interface MediaAuditFinding {
+  filePath: string;
+  size: number;
+  severity: "error" | "warn";
+  category:
+    | "corrupt"
+    | "drm_pdf"
+    | "invalid_epub"
+    | "corrupt_cbz_image"
+    | "empty_cbz"
+    | "suspiciously_small";
+  reason: string;
+}
+
+function hasValidImageMagic(bytes: Uint8Array, name: string): boolean {
+  if (bytes.byteLength < 8) return false;
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
+    return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  }
+  if (lower.endsWith(".png")) {
+    return bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e &&
+      bytes[3] === 0x47;
+  }
+  if (lower.endsWith(".webp")) {
+    return bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 &&
+      bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 &&
+      bytes[10] === 0x42 && bytes[11] === 0x50;
+  }
+  if (lower.endsWith(".gif")) {
+    return bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46;
+  }
+  if (lower.endsWith(".bmp")) {
+    return bytes[0] === 0x42 && bytes[1] === 0x4d;
+  }
+  if (lower.endsWith(".avif")) {
+    return bytes.byteLength >= 12 && bytes[4] === 0x66 && bytes[5] === 0x74 &&
+      bytes[6] === 0x79 && bytes[7] === 0x70;
+  }
+  return true;
+}
+
+/**
+ * Performs deep media hygiene inspection on a single local ebook/comic file:
+ * - Structural & CRC-32 validation
+ * - DRM / password-protected PDF detection (`/Encrypt` dictionary)
+ * - EPUB `META-INF/container.xml` -> OPF `<spine>` validation
+ * - CBZ image presence & first/last page image magic validation
+ * - Suspiciously tiny/truncated media file warnings
+ */
+export async function auditMediaFile(
+  filePath: string,
+  options?: { deep?: boolean; workerPool?: CryptoWorkerPool },
+): Promise<MediaAuditFinding[]> {
+  const findings: MediaAuditFinding[] = [];
+  let size = 0;
+  try {
+    const st = await Deno.stat(filePath);
+    if (!st.isFile) return findings;
+    size = st.size;
+  } catch {
+    return findings;
+  }
+
+  const lower = filePath.toLowerCase();
+  const struct = await validateFileStructure(
+    filePath,
+    Boolean(options?.deep),
+    options?.workerPool,
+  );
+  if (!struct.valid) {
+    findings.push({
+      filePath,
+      size,
+      severity: "error",
+      category: "corrupt",
+      reason: struct.reason ?? "Structural validation failed",
+    });
+    return findings;
+  }
+
+  if (size < 1024 && /\.(?:pdf|epub|cbz|cbr|mobi)$/i.test(lower)) {
+    findings.push({
+      filePath,
+      size,
+      severity: "warn",
+      category: "suspiciously_small",
+      reason: `Suspiciously small ebook/comic file (${size} bytes)`,
+    });
+  }
+
+  if (lower.endsWith(".pdf")) {
+    let f: Deno.FsFile | undefined;
+    try {
+      f = await Deno.open(filePath, { read: true });
+      const tailLen = Math.min(size, 65536);
+      const tail = latin1Decoder.decode(
+        await readFileRange(f, size - tailLen, tailLen),
+      );
+      if (/\/Encrypt\s+(?:\d+\s+\d+\s+R|<<)/.test(tail)) {
+        findings.push({
+          filePath,
+          size,
+          severity: "warn",
+          category: "drm_pdf",
+          reason: "PDF declares an /Encrypt dictionary (password or DRM lock)",
+        });
+      }
+    } catch {
+      // ignore
+    } finally {
+      f?.close();
+    }
+  } else if (lower.endsWith(".epub")) {
+    const epubIssue = await withZipArchive(filePath, async (archive) => {
+      const containerBytes = await archive.readEntry(
+        "META-INF/container.xml",
+        256 * 1024,
+      );
+      if (!containerBytes) return "Missing META-INF/container.xml";
+      const containerXml = new TextDecoder().decode(containerBytes);
+      const rfMatch = containerXml.match(/full-path\s*=\s*["']([^"']+)["']/i);
+      if (!rfMatch?.[1]) return "container.xml missing OPF full-path";
+      const opfPath = rfMatch[1].replace(/^\/+/, "");
+      const opfBytes = await archive.readEntry(opfPath, 2 * 1024 * 1024);
+      if (!opfBytes) return `Missing OPF rootfile "${opfPath}"`;
+      const opfXml = new TextDecoder().decode(opfBytes);
+      if (
+        !/<(?:\w+:)?spine\b/i.test(opfXml) ||
+        !/<(?:\w+:)?itemref\b/i.test(opfXml)
+      ) {
+        return "EPUB OPF has no valid <spine>/<itemref> reading entries";
+      }
+      return undefined;
+    });
+    if (epubIssue) {
+      findings.push({
+        filePath,
+        size,
+        severity: "error",
+        category: "invalid_epub",
+        reason: epubIssue,
+      });
+    }
+  } else if (lower.endsWith(".cbz")) {
+    const cbzIssue = await withZipArchive(filePath, async (archive) => {
+      const pages = listZipImageEntries(archive.entries);
+      if (pages.length === 0) {
+        return {
+          category: "empty_cbz" as const,
+          reason: "CBZ contains 0 readable image pages",
+        };
+      }
+      const sampleIndices = [0];
+      if (pages.length > 2) sampleIndices.push(Math.floor(pages.length / 2));
+      if (pages.length > 1) sampleIndices.push(pages.length - 1);
+      for (const idx of sampleIndices) {
+        const name = pages[idx];
+        const img = await archive.readEntry(name, 25 * 1024 * 1024);
+        if (!img || !hasValidImageMagic(img, name)) {
+          return {
+            category: "corrupt_cbz_image" as const,
+            reason: `Corrupt or unreadable comic image page "${name}"`,
+          };
+        }
+      }
+      return undefined;
+    });
+    if (cbzIssue) {
+      findings.push({
+        filePath,
+        size,
+        severity: "error",
+        category: cbzIssue.category,
+        reason: cbzIssue.reason,
+      });
+    }
+  }
+
+  return findings;
 }

@@ -1,6 +1,10 @@
 import { WalkEntry } from "@std/fs/walk";
 import { importToCalibre } from "../utils/calibre.ts";
-import { convertCbrToCbz } from "../utils/cbr2cbz.ts";
+import {
+  auditMediaLibrary,
+  convertCbrToCbz,
+  optimizeCbzLibrary,
+} from "../utils/cbr2cbz.ts";
 import {
   checksum,
   getChecksumCacheKey,
@@ -11,13 +15,16 @@ import {
   createChecksumFlusher,
   recordEmbeddedCbzChecksum,
 } from "../utils/download.ts";
+import { enrichLibraryMetadata } from "../utils/enrich.ts";
 import { statFilesBatched, walkExistingFiles } from "../utils/fsWalk.ts";
 import { applyPostDownloadSidecars } from "../utils/hooks.ts";
+import { mirrorLibrary } from "../utils/mirror.ts";
 import { MultiBarWrapper, writeRawStdout } from "../utils/progressWrapper.ts";
-import { printRunHistory } from "../utils/reports.ts";
+import { printRunHistory, printUpgradesReport } from "../utils/reports.ts";
 import {
   generateAudioPlaylists,
   writeExternalLinkSidecars,
+  writeReadingListsCbl,
 } from "../utils/sidecars.ts";
 import {
   LibraryStateStore,
@@ -232,6 +239,12 @@ export async function runSidecarsCommand(
   signal: AbortSignal,
   stateStore?: LibraryStateStore,
 ): Promise<void> {
+  const hasRuleSidecar = Boolean(
+    options.rules?.some((r) =>
+      r.covers || r.opf || r.nfo || r.comicInfo || r.embedComicInfo ||
+      r.seriesJson
+    ),
+  );
   const hasAnySidecarFlag = Boolean(
     options.covers ||
       options.opf ||
@@ -240,11 +253,13 @@ export async function runSidecarsCommand(
       options.embedComicInfo ||
       options.seriesJson ||
       options.playlists ||
-      options.externalLinks,
+      options.externalLinks ||
+      options.readingList ||
+      hasRuleSidecar,
   );
   if (!hasAnySidecarFlag) {
     progress.log(
-      "No sidecar flags specified (pass any of --covers, --opf, --nfo, --comic-info, --embed-comic-info, --series-json, --playlists, --external-links).",
+      "No sidecar flags specified (pass any of --covers, --opf, --nfo, --comic-info, --embed-comic-info, --series-json, --playlists, --external-links, --reading-list).",
     );
     return;
   }
@@ -309,10 +324,10 @@ export async function runSidecarsCommand(
           options.opf ||
           options.nfo ||
           options.comicInfo ||
-          options.seriesJson
+          options.seriesJson ||
+          hasRuleSidecar
         ) {
-          // Only bump doneDownloads for non-embed-only operations when files were processed
-          if (overwriteSidecars) totals.doneDownloads++;
+          totals.doneDownloads++;
         }
       } finally {
         sidecarBar.increment();
@@ -324,6 +339,12 @@ export async function runSidecarsCommand(
     const generated = await generateAudioPlaylists(existingLocal, false);
     if (generated.length > 0) {
       progress.log(`Generated ${generated.length} M3U8 playlist(s)`);
+    }
+  }
+  if (options.readingList) {
+    const lists = await writeReadingListsCbl(existingLocal, options, progress);
+    if (lists.length > 0) {
+      progress.log(`Generated ${lists.length} .cbl reading list(s)`);
     }
   }
   if (options.externalLinks && allBundles.length > 0) {
@@ -345,7 +366,7 @@ export async function runCalibreImportCommand(
   options: Options,
   progress: MultiBarWrapper,
   signal: AbortSignal,
-): Promise<{ printedJson: boolean }> {
+): Promise<{ printedJson: boolean; failed: number }> {
   progress.stop();
   const res = await importToCalibre(
     filteredBundles,
@@ -354,8 +375,16 @@ export async function runCalibreImportCommand(
     progress,
     signal,
   );
-  totals.doneDownloads += res.imported;
-  return { printedJson: Boolean(options.json) };
+  totals.doneDownloads += res.imported + res.formatsAdded;
+  if (res.failed > 0) {
+    totals.failedDownloads = totals.failedDownloads ?? [];
+    totals.failedDownloads.push({
+      fileName: "calibre-import",
+      bundle: res.target,
+      error: `${res.failed} item(s) failed to import into Calibre`,
+    });
+  }
+  return { printedJson: Boolean(options.json), failed: res.failed };
 }
 
 export async function runCbr2CbzCommand(
@@ -365,7 +394,7 @@ export async function runCbr2CbzCommand(
   options: Options,
   progress: MultiBarWrapper,
   signal: AbortSignal,
-): Promise<{ printedJson: boolean }> {
+): Promise<{ printedJson: boolean; converted: number; failed: number }> {
   progress.stop();
   const res = await convertCbrToCbz(
     filteredBundles,
@@ -375,5 +404,141 @@ export async function runCbr2CbzCommand(
     signal,
   );
   totals.doneDownloads += res.converted;
+  if (res.failed > 0) {
+    totals.failedDownloads = totals.failedDownloads ?? [];
+    totals.failedDownloads.push({
+      fileName: "cbr2cbz",
+      bundle: options.downloadFolder,
+      error: `${res.failed} .cbr archive(s) failed conversion`,
+    });
+  }
+  return {
+    printedJson: Boolean(options.json),
+    converted: res.converted,
+    failed: res.failed,
+  };
+}
+
+export async function runAuditMediaCommand(
+  filteredBundles: DownloadInfo[],
+  options: Options,
+  progress: MultiBarWrapper,
+  signal: AbortSignal,
+): Promise<{ printedJson: boolean; issueCount: number }> {
+  progress.stop();
+  const res = await auditMediaLibrary(
+    filteredBundles,
+    options,
+    progress,
+    signal,
+  );
+  return {
+    printedJson: Boolean(options.json),
+    issueCount: res.errorCount,
+  };
+}
+
+export async function runOptimizeCbzCommand(
+  filteredBundles: DownloadInfo[],
+  checksums: Record<string, Checksums>,
+  totals: Totals,
+  options: Options,
+  progress: MultiBarWrapper,
+  signal: AbortSignal,
+): Promise<{ printedJson: boolean; optimized: number; failed: number }> {
+  progress.stop();
+  const res = await optimizeCbzLibrary(
+    filteredBundles,
+    checksums,
+    options,
+    progress,
+    signal,
+  );
+  totals.doneDownloads += res.optimized;
+  if (res.failed > 0) {
+    totals.failedDownloads = totals.failedDownloads ?? [];
+    totals.failedDownloads.push({
+      fileName: "optimize-cbz",
+      bundle: options.downloadFolder,
+      error: `${res.failed} .cbz archive(s) failed optimization`,
+    });
+  }
+  return {
+    printedJson: Boolean(options.json),
+    optimized: res.optimized,
+    failed: res.failed,
+  };
+}
+
+export async function runEnrichCommand(
+  filteredBundles: DownloadInfo[],
+  stateStore: LibraryStateStore | undefined,
+  totals: Totals,
+  options: Options,
+  progress: MultiBarWrapper,
+  signal: AbortSignal,
+): Promise<{ printedJson: boolean; failed: number }> {
+  progress.stop();
+  const res = await enrichLibraryMetadata(
+    filteredBundles,
+    options,
+    stateStore,
+    progress,
+    signal,
+  );
+  totals.doneDownloads += res.opfUpdated;
+  if (res.failed > 0) {
+    totals.failedDownloads = totals.failedDownloads ?? [];
+    totals.failedDownloads.push({
+      fileName: "enrich",
+      bundle: options.downloadFolder,
+      error: `${res.failed} item(s) failed metadata enrichment`,
+    });
+  }
+  return { printedJson: Boolean(options.json), failed: res.failed };
+}
+
+export async function runMirrorCommand(
+  filteredBundles: DownloadInfo[],
+  checksums: Record<string, Checksums>,
+  stateStore: LibraryStateStore | undefined,
+  destDir: string,
+  totals: Totals,
+  options: Options,
+  progress: MultiBarWrapper,
+  signal: AbortSignal,
+): Promise<{ printedJson: boolean; failed: number }> {
+  progress.stop();
+  const res = await mirrorLibrary(
+    filteredBundles,
+    checksums,
+    stateStore,
+    destDir,
+    options,
+    progress,
+    signal,
+  );
+  totals.doneDownloads += res.filesCopied;
+  totals.downloadedBytes = (totals.downloadedBytes ?? 0) + res.bytesCopied;
+  if (res.failed > 0) {
+    totals.failedDownloads = totals.failedDownloads ?? [];
+    totals.failedDownloads.push({
+      fileName: "mirror",
+      bundle: res.destDir,
+      error: `${res.failed} item(s) failed to mirror`,
+    });
+  }
+  return { printedJson: Boolean(options.json), failed: res.failed };
+}
+
+export function runUpgradesCommand(
+  allBundles: Bundle[],
+  stateStore: LibraryStateStore | undefined,
+  options: Options,
+  progress: MultiBarWrapper,
+): { printedJson: boolean } {
+  progress.stop();
+  const history = stateStore ? stateStore.loadFileHistory(200) : [];
+  printUpgradesReport(allBundles, history, Boolean(options.json), options);
   return { printedJson: Boolean(options.json) };
 }

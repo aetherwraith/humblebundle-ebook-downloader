@@ -1,61 +1,44 @@
-import { dirname, extname, isAbsolute, relative, resolve } from "@std/path";
-import { COVER_EXTENSIONS } from "./checksums.ts";
-import { extractEmbeddedCoverFromArchive } from "./embeddedMetadata.ts";
-import { SyncEvent } from "./events.ts";
-import { writeFileAtomic, writeJsonFile } from "./fsStore.ts";
-import { statFilesBatched } from "./fsWalk.ts";
+import { isAbsolute, relative, resolve } from "@std/path";
+import { readCbzArchiveSummary } from "./embeddedMetadata.ts";
 import {
-  parseCookieExpiry,
-  parseCookieInput,
-  stripFileExtension,
-} from "./generic.ts";
-import { escapeXml } from "./sidecars.ts";
+  discoverLocalCovers,
+  escapeCsvCell,
+  exportCatalog,
+  exportHtmlCatalog,
+} from "./catalogExport.ts";
+import { SyncEvent } from "./events.ts";
+import { writeFileAtomic } from "./fsStore.ts";
+import { statFilesBatched } from "./fsWalk.ts";
+import { parseCookieExpiry, parseCookieInput } from "./generic.ts";
+import {
+  handleCoverRequest,
+  handlePsePageRequest,
+  handleStaticFileRequest,
+} from "./httpFiles.ts";
+import {
+  buildOpdsFeedXml,
+  buildOpdsNavigationXml,
+  buildOpdsV2CatalogJson,
+  computeStableItemId,
+  getMimeTypeForFile,
+} from "./opdsFeed.ts";
 import type { RunHistoryRecord } from "./sqliteCatalog.ts";
+import { renderLibraryHtmlPage } from "./webUi.ts";
 import { DownloadInfo, Options } from "../types/general.ts";
 
-const OPDS_MIME_MAP: Record<string, string> = {
-  ".epub": "application/epub+zip",
-  ".pdf": "application/pdf",
-  ".cbz": "application/vnd.comicbook+zip",
-  ".cbr": "application/vnd.comicbook-rar",
-  ".cb7": "application/x-cb7",
-  ".cbt": "application/x-cbt",
-  ".mobi": "application/x-mobipocket-ebook",
-  ".azw3": "application/vnd.amazon.ebook",
-  ".mp3": "audio/mpeg",
-  ".flac": "audio/flac",
-  ".m4b": "audio/mp4",
-  ".m4a": "audio/mp4",
-  ".ogg": "audio/ogg",
-  ".opus": "audio/opus",
-  ".wav": "audio/wav",
-  ".mp4": "video/mp4",
-  ".mkv": "video/x-matroska",
-  ".webm": "video/webm",
-  ".zip": "application/zip",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".png": "image/png",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-  ".avif": "image/avif",
+export {
+  buildOpdsFeedXml,
+  buildOpdsV2CatalogJson,
+  computeStableItemId,
+  discoverLocalCovers,
+  escapeCsvCell,
+  exportCatalog,
+  exportHtmlCatalog,
+  getMimeTypeForFile,
 };
 
-const COVER_EXT_SET = new Set(COVER_EXTENSIONS);
-const RANGE_STREAM_CHUNK = 64 * 1024;
+const MAX_API_BODY_BYTES = 1024 * 1024; // 1 MiB
 const utf8Encoder = new TextEncoder();
-
-export function getMimeTypeForFile(filePath: string): string {
-  const ext = extname(filePath).toLowerCase();
-  return OPDS_MIME_MAP[ext] ?? "application/octet-stream";
-}
-
-function encodePosixPath(relPosix: string): string {
-  return relPosix
-    .split("/")
-    .map((seg) => encodeURIComponent(seg))
-    .join("/");
-}
 
 function timingSafeEqualStr(a: string, b: string): boolean {
   const ba = utf8Encoder.encode(a);
@@ -68,7 +51,11 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   return diff === 0;
 }
 
-function checkServeAuth(req: Request, serveAuth?: string): boolean {
+function checkServeAuth(
+  req: Request,
+  url: URL,
+  serveAuth?: string,
+): boolean {
   if (!serveAuth) return true;
   const auth = req.headers.get("authorization") ?? "";
   if (serveAuth.includes(":")) {
@@ -85,7 +72,48 @@ function checkServeAuth(req: Request, serveAuth?: string): boolean {
   if (auth.startsWith("Bearer ")) {
     return timingSafeEqualStr(auth.slice(7).trim(), serveAuth);
   }
+  // Browser EventSource cannot send Authorization headers, so accept `?token=` on `/api/events`
+  if (url.pathname === "/api/events") {
+    const queryToken = url.searchParams.get("token")?.trim();
+    if (queryToken) {
+      return timingSafeEqualStr(queryToken, serveAuth);
+    }
+  }
   return false;
+}
+
+/**
+ * Reads a request body up to `MAX_API_BODY_BYTES`, returning `undefined` when exceeded.
+ */
+async function readBoundedBodyText(req: Request): Promise<string | undefined> {
+  const cl = Number(req.headers.get("content-length") ?? "");
+  if (Number.isFinite(cl) && cl > MAX_API_BODY_BYTES) return undefined;
+  const reader = req.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > MAX_API_BODY_BYTES) {
+        await reader.cancel().catch(() => {});
+        return undefined;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    merged.set(c, off);
+    off += c.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }
 
 /**
@@ -126,426 +154,6 @@ function checkCsrfOrigin(
   return undefined;
 }
 
-/**
- * Builds a static or live-served OPDS 1.2 Atom XML catalog feed (`opds.xml`).
- * Supports offline local cover sidecars (with real MIME types & `image/thumbnail` rels),
- * RFC 8141-safe URNs, OpenSearch link, and optional pagination links.
- */
-export function buildOpdsFeedXml(
-  items: DownloadInfo[],
-  downloadFolder: string,
-  title = "Humble Bundle Library",
-  opts?: {
-    fileBaseHref?: string;
-    localCoversByItem?: ReadonlyMap<DownloadInfo, string>;
-    selfHref?: string;
-    startHref?: string;
-    openSearchHref?: string;
-    nextHref?: string;
-    prevHref?: string;
-  },
-): string {
-  const rootDir = resolve(downloadFolder);
-  const nowIso = new Date().toISOString();
-  const baseHref = opts?.fileBaseHref ?? "";
-  const entries: string[] = [];
-
-  for (const d of items) {
-    const relPath = relative(rootDir, resolve(d.filePath)).replaceAll(
-      "\\",
-      "/",
-    );
-    const encodedHref = `${baseHref}${encodePosixPath(relPath)}`;
-    const mime = getMimeTypeForFile(d.fileName);
-    const updatedIso = d.date && !isNaN(d.date.getTime())
-      ? d.date.toISOString()
-      : nowIso;
-    const rawId = `${d.gameKey || "item"}:${
-      d.machineName || d.fileName
-    }:${d.fileName}`;
-    const safeUrn = `urn:humble:${encodeURIComponent(rawId)}`;
-    const lengthAttr = d.file_size && d.file_size > 0
-      ? ` length="${d.file_size}"`
-      : "";
-
-    let coverLinks = "";
-    const localCoverPath = opts?.localCoversByItem?.get(d);
-    if (localCoverPath) {
-      const coverRel = relative(rootDir, resolve(localCoverPath)).replaceAll(
-        "\\",
-        "/",
-      );
-      const coverHref = `${baseHref}${encodePosixPath(coverRel)}`;
-      const coverMime = getMimeTypeForFile(localCoverPath);
-      coverLinks =
-        `\n    <link rel="http://opds-spec.org/image" href="${
-          escapeXml(coverHref)
-        }" type="${coverMime}"/>` +
-        `\n    <link rel="http://opds-spec.org/image/thumbnail" href="${
-          escapeXml(coverHref)
-        }" type="${coverMime}"/>`;
-    } else if (d.icon) {
-      const cleanIconPath = d.icon.split("#")[0].split("?")[0];
-      const iconMime = getMimeTypeForFile(cleanIconPath);
-      const finalIconMime = iconMime === "application/octet-stream"
-        ? "image/jpeg"
-        : iconMime;
-      coverLinks =
-        `\n    <link rel="http://opds-spec.org/image" href="${
-          escapeXml(d.icon)
-        }" type="${finalIconMime}"/>` +
-        `\n    <link rel="http://opds-spec.org/image/thumbnail" href="${
-          escapeXml(d.icon)
-        }" type="${finalIconMime}"/>`;
-    }
-
-    entries.push(`  <entry>
-    <title>${escapeXml(d.name || d.fileName)}</title>
-    <id>${escapeXml(safeUrn)}</id>
-    <updated>${escapeXml(updatedIso)}</updated>
-    <author><name>${escapeXml(d.publisher || "Humble Bundle")}</name></author>
-    <category term="${escapeXml(d.bundle || "Humble Bundle")}" label="${
-      escapeXml(d.bundle || "Humble Bundle")
-    }"/>
-    <summary type="text">${
-      escapeXml(`${d.bundle} (${d.structName})`)
-    }</summary>${coverLinks}
-    <link rel="http://opds-spec.org/acquisition" href="${
-      escapeXml(encodedHref)
-    }" type="${mime}"${lengthAttr}/>
-  </entry>`);
-  }
-
-  const navLinks: string[] = [];
-  if (opts?.selfHref) {
-    navLinks.push(
-      `  <link rel="self" href="${
-        escapeXml(opts.selfHref)
-      }" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>`,
-    );
-  }
-  if (opts?.startHref) {
-    navLinks.push(
-      `  <link rel="start" href="${
-        escapeXml(opts.startHref)
-      }" type="application/atom+xml;profile=opds-catalog;kind=navigation"/>`,
-    );
-  }
-  if (opts?.openSearchHref) {
-    navLinks.push(
-      `  <link rel="search" href="${
-        escapeXml(opts.openSearchHref)
-      }" type="application/opensearchdescription+xml" title="Search Humble Bundle Library"/>`,
-    );
-  }
-  if (opts?.prevHref) {
-    navLinks.push(
-      `  <link rel="previous" href="${
-        escapeXml(opts.prevHref)
-      }" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>`,
-    );
-  }
-  if (opts?.nextHref) {
-    navLinks.push(
-      `  <link rel="next" href="${
-        escapeXml(opts.nextHref)
-      }" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>`,
-    );
-  }
-  const navBlock = navLinks.length > 0 ? `\n${navLinks.join("\n")}` : "";
-
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<feed xmlns="http://www.w3.org/2005/Atom" xmlns:opds="http://opds-spec.org/2010/catalog">
-  <id>urn:humble:library:root</id>
-  <title>${escapeXml(title)}</title>
-  <updated>${escapeXml(nowIso)}</updated>
-  <author><name>Humble Bundle Ebook Downloader</name></author>${navBlock}
-${entries.join("\n")}
-</feed>
-`;
-}
-
-function buildOpdsNavigationXml(
-  title: string,
-  selfHref: string,
-  entries: Array<
-    {
-      id: string;
-      title: string;
-      href: string;
-      summary: string;
-      kind: "navigation" | "acquisition";
-    }
-  >,
-): string {
-  const nowIso = new Date().toISOString();
-  const body = entries.map((e) =>
-    `  <entry>
-    <title>${escapeXml(e.title)}</title>
-    <id>${escapeXml(e.id)}</id>
-    <updated>${escapeXml(nowIso)}</updated>
-    <content type="text">${escapeXml(e.summary)}</content>
-    <link rel="subsection" href="${
-      escapeXml(e.href)
-    }" type="application/atom+xml;profile=opds-catalog;kind=${e.kind}"/>
-  </entry>`
-  ).join("\n");
-
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<feed xmlns="http://www.w3.org/2005/Atom" xmlns:opds="http://opds-spec.org/2010/catalog">
-  <id>urn:humble:nav:${encodeURIComponent(selfHref)}</id>
-  <title>${escapeXml(title)}</title>
-  <updated>${escapeXml(nowIso)}</updated>
-  <author><name>Humble Bundle Ebook Downloader</name></author>
-  <link rel="self" href="${
-    escapeXml(selfHref)
-  }" type="application/atom+xml;profile=opds-catalog;kind=navigation"/>
-  <link rel="start" href="/opds/nav.xml" type="application/atom+xml;profile=opds-catalog;kind=navigation"/>
-  <link rel="search" href="/opensearch.xml" type="application/opensearchdescription+xml" title="Search Library"/>
-${body}
-</feed>
-`;
-}
-
-export function escapeCsvCell(val: unknown): string {
-  const s = String(val ?? "");
-  return `"${s.replaceAll('"', '""')}"`;
-}
-
-/**
- * Discovers local cover art sidecars using one `Deno.readDir` per unique parent folder
- * (50-100x fewer syscalls on USB/NAS mounts than probing 6 extensions x N items).
- */
-async function discoverLocalCovers(
-  items: DownloadInfo[],
-): Promise<Map<DownloadInfo, string>> {
-  const itemsByDir = new Map<string, DownloadInfo[]>();
-  for (const d of items) {
-    const dir = dirname(resolve(d.filePath));
-    let list = itemsByDir.get(dir);
-    if (!list) {
-      list = [];
-      itemsByDir.set(dir, list);
-    }
-    list.push(d);
-  }
-
-  const found = new Map<DownloadInfo, string>();
-  const dirs = [...itemsByDir.keys()];
-  const BATCH = 16;
-  for (let i = 0; i < dirs.length; i += BATCH) {
-    const batch = dirs.slice(i, i + BATCH);
-    await Promise.all(
-      batch.map(async (dir) => {
-        const coversByStem = new Map<string, string>();
-        try {
-          for await (const entry of Deno.readDir(dir)) {
-            if (!entry.isFile) continue;
-            const ext = extname(entry.name).toLowerCase();
-            if (!COVER_EXT_SET.has(ext)) continue;
-            const stemLower = stripFileExtension(entry.name).toLowerCase();
-            if (!coversByStem.has(stemLower)) {
-              coversByStem.set(stemLower, resolve(dir, entry.name));
-            }
-          }
-        } catch {
-          return;
-        }
-        if (coversByStem.size === 0) return;
-        for (const d of itemsByDir.get(dir) ?? []) {
-          const itemStemLower = stripFileExtension(d.fileName).toLowerCase();
-          const cover = coversByStem.get(itemStemLower);
-          if (cover) found.set(d, cover);
-        }
-      }),
-    );
-  }
-  return found;
-}
-
-/**
- * Exports the resolved library catalog as `catalog.json`, `catalog.csv`, and optionally `opds.xml`.
- */
-export async function exportCatalog(
-  filteredBundles: DownloadInfo[],
-  downloadFolder: string,
-  opts: { opds?: boolean; title?: string } = {},
-): Promise<void> {
-  const catalogEntries = filteredBundles.map((d) => ({
-    name: d.name,
-    bundle: d.bundle,
-    publisher: d.publisher ?? "",
-    gameKey: d.gameKey,
-    machineName: d.machineName,
-    format: d.structName,
-    fileName: d.fileName,
-    filePath: d.filePath,
-    fileSize: d.file_size ?? 0,
-    date: isNaN(d.date.getTime()) ? "" : d.date.toISOString(),
-    sha1: d.sha1 ?? "",
-    md5: d.md5 ?? "",
-  }));
-
-  await writeJsonFile(downloadFolder, "catalog.json", catalogEntries);
-
-  const header = [
-    "name",
-    "bundle",
-    "publisher",
-    "gameKey",
-    "machineName",
-    "format",
-    "fileName",
-    "filePath",
-    "fileSize",
-    "date",
-    "sha1",
-    "md5",
-  ].join(",");
-  const rows = catalogEntries.map((e) =>
-    [
-      e.name,
-      e.bundle,
-      e.publisher,
-      e.gameKey,
-      e.machineName,
-      e.format,
-      e.fileName,
-      e.filePath,
-      e.fileSize,
-      e.date,
-      e.sha1,
-      e.md5,
-    ]
-      .map(escapeCsvCell)
-      .join(",")
-  );
-  await writeFileAtomic(
-    resolve(downloadFolder, "catalog.csv"),
-    `${[header, ...rows].join("\n")}\n`,
-  );
-
-  if (opts.opds) {
-    const localCovers = await discoverLocalCovers(filteredBundles);
-    const opdsXml = buildOpdsFeedXml(
-      filteredBundles,
-      downloadFolder,
-      opts.title ?? "Humble Bundle Library",
-      { localCoversByItem: localCovers },
-    );
-    await writeFileAtomic(resolve(downloadFolder, "opds.xml"), opdsXml);
-  }
-}
-
-function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function parseHttpByteRange(
-  rangeHeader: string,
-  fileSize: number,
-): { start: number; end: number } | "unsatisfiable" | "invalid" {
-  const trimmed = rangeHeader.trim();
-  if (!/^bytes=/i.test(trimmed)) return "invalid";
-  const spec = trimmed.slice(6).trim();
-  // Multi-range requests aren't needed; reject cleanly if comma present
-  if (spec.includes(",")) return "invalid";
-
-  // Suffix range: bytes=-500
-  const suffixMatch = /^-(\d+)$/.exec(spec);
-  if (suffixMatch) {
-    const suffixLen = Number(suffixMatch[1]);
-    if (!Number.isFinite(suffixLen) || suffixLen <= 0 || fileSize <= 0) {
-      return "unsatisfiable";
-    }
-    const start = Math.max(0, fileSize - suffixLen);
-    return { start, end: fileSize - 1 };
-  }
-
-  // Standard range: bytes=start-end or bytes=start-
-  const stdMatch = /^(\d+)-(\d*)$/.exec(spec);
-  if (!stdMatch) return "invalid";
-  const start = Number(stdMatch[1]);
-  const end = stdMatch[2]
-    ? Math.min(Number(stdMatch[2]), fileSize - 1)
-    : fileSize - 1;
-  if (
-    !Number.isFinite(start) ||
-    !Number.isFinite(end) ||
-    start < 0 ||
-    start >= fileSize ||
-    start > end
-  ) {
-    return "unsatisfiable";
-  }
-  return { start, end };
-}
-
-/**
- * Streams a `[start, end]` byte slice from an open file in constant 64 KiB memory
- * (prevents OOM on multi-GB video/comic Range requests on memory-constrained ARM servers).
- */
-function createBoundedFileRangeStream(
-  file: Deno.FsFile,
-  start: number,
-  length: number,
-): ReadableStream<Uint8Array> {
-  let remaining = length;
-  let initialized = false;
-  let closed = false;
-
-  const closeFile = () => {
-    if (!closed) {
-      closed = true;
-      try {
-        file.close();
-      } catch {
-        // ignore
-      }
-    }
-  };
-
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
-        if (!initialized) {
-          await file.seek(start, Deno.SeekMode.Start);
-          initialized = true;
-        }
-        if (remaining <= 0) {
-          closeFile();
-          controller.close();
-          return;
-        }
-        const toRead = Math.min(remaining, RANGE_STREAM_CHUNK);
-        const buf = new Uint8Array(toRead);
-        const n = await file.read(buf);
-        if (n === null || n === 0) {
-          closeFile();
-          controller.close();
-          return;
-        }
-        remaining -= n;
-        controller.enqueue(n === toRead ? buf : buf.subarray(0, n));
-        if (remaining <= 0) {
-          closeFile();
-          controller.close();
-        }
-      } catch (err) {
-        closeFile();
-        controller.error(err);
-      }
-    },
-    cancel() {
-      closeFile();
-    },
-  });
-}
-
 export type UiJobAction = "sync" | "verify" | "repair" | "sidecars";
 
 export interface OpdsServerControlOptions {
@@ -564,13 +172,12 @@ export interface OpdsServerControlOptions {
   ) => void;
 }
 
-const MAX_EXTRACTED_COVER_CACHE = 128;
-
 /**
- * Builds the HTTP request handler for the hardened OPDS 1.2 + local library server
- * (strict allowlist `/files/`, on-the-fly `/covers/<idx>` CBZ/EPUB thumbnails, constant-memory
- * streaming Range, HEAD/405/416/ETag/304, OPDS 1.2 navigation feeds, OpenSearch,
- * optional `--serve-auth`, CSRF-guarded `--ui` control plane, and live catalog refresh).
+ * Builds the HTTP request handler for the hardened OPDS 1.2 + OPDS 2.0 + PSE 1.1 +
+ * local library server (strict allowlist `/files/`, stable content-keyed `/covers/<id>`,
+ * `/opds/pse/<id>/page/<n>` CBZ page streaming, constant-memory streaming Range,
+ * HEAD/405/416/ETag/304, OpenSearch, optional `--serve-auth`, CSRF-guarded `--ui` control plane,
+ * and live catalog refresh).
  */
 export function createOpdsHttpHandler(
   items: DownloadInfo[],
@@ -583,10 +190,12 @@ export function createOpdsHttpHandler(
   let currentItems: DownloadInfo[] = [...items];
   let currentCovers: ReadonlyMap<DownloadInfo, string> = localCovers;
   const allowedFiles = new Map<string, string>();
+  const itemByStableId = new Map<string, DownloadInfo>();
   const coverThumbCache = new Map<
     string,
     { bytes: Uint8Array; mime: string }
   >();
+  const psePageCountCache = new Map<DownloadInfo, number>();
 
   const rebuildAllowlist = (
     nextItems: DownloadInfo[],
@@ -595,6 +204,8 @@ export function createOpdsHttpHandler(
     currentItems = [...nextItems];
     currentCovers = nextCovers;
     allowedFiles.clear();
+    itemByStableId.clear();
+    psePageCountCache.clear();
     const registerAllowed = (absPath: string) => {
       const resolved = resolve(absPath);
       const rel = relative(rootDir, resolved);
@@ -603,6 +214,7 @@ export function createOpdsHttpHandler(
     };
     for (const d of currentItems) {
       registerAllowed(d.filePath);
+      itemByStableId.set(computeStableItemId(d), d);
       const cover = currentCovers.get(d);
       if (cover) registerAllowed(cover);
     }
@@ -622,6 +234,35 @@ export function createOpdsHttpHandler(
     rebuildAllowlist(localOnly, nextCovers);
   });
 
+  const populatePsePageCounts = async (
+    slice: DownloadInfo[],
+  ): Promise<Map<DownloadInfo, number>> => {
+    const cbzToProbe = slice.filter(
+      (d) =>
+        d.filePath.toLowerCase().endsWith(".cbz") &&
+        !psePageCountCache.has(d),
+    );
+    const BATCH = 12;
+    for (let i = 0; i < cbzToProbe.length; i += BATCH) {
+      await Promise.all(
+        cbzToProbe.slice(i, i + BATCH).map(async (d) => {
+          const summary = await readCbzArchiveSummary(d.filePath);
+          psePageCountCache.set(d, summary?.pageCount ?? 0);
+        }),
+      );
+    }
+    return psePageCountCache;
+  };
+
+  const resolveItemByIdOrIndex = (idStr: string): DownloadInfo | undefined => {
+    const byStable = itemByStableId.get(idStr);
+    if (byStable) return byStable;
+    if (/^\d+$/.test(idStr)) {
+      return currentItems[Number(idStr)];
+    }
+    return undefined;
+  };
+
   const filterItemsFromUrl = (url: URL): DownloadInfo[] => {
     const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
     const bundle = (url.searchParams.get("bundle") ?? "").trim().toLowerCase();
@@ -639,11 +280,24 @@ export function createOpdsHttpHandler(
       ) {
         return false;
       }
-      if (bundle && (d.bundle || "").toLowerCase() !== bundle) return false;
-      if (publisher && (d.publisher || "").toLowerCase() !== publisher) {
+      if (
+        bundle &&
+        (d.bundle || "Humble Bundle").toLowerCase() !== bundle
+      ) {
         return false;
       }
-      if (format && (d.structName || "").toLowerCase() !== format) return false;
+      if (
+        publisher &&
+        (d.publisher || "Unknown Publisher").toLowerCase() !== publisher
+      ) {
+        return false;
+      }
+      if (
+        format &&
+        (d.structName || "Other").toLowerCase() !== format
+      ) {
+        return false;
+      }
       return true;
     });
 
@@ -656,16 +310,19 @@ export function createOpdsHttpHandler(
   };
 
   return async (req: Request): Promise<Response> => {
-    if (!checkServeAuth(req, serverOpts?.serveAuth)) {
+    const url = new URL(req.url);
+    if (!checkServeAuth(req, url, serverOpts?.serveAuth)) {
+      const challenge = serverOpts?.serveAuth?.includes(":")
+        ? 'Basic realm="Humble Bundle Library"'
+        : 'Bearer realm="Humble Bundle Library"';
       return new Response("Unauthorized", {
         status: 401,
         headers: {
-          "www-authenticate": 'Basic realm="Humble Bundle Library"',
+          "www-authenticate": challenge,
         },
       });
     }
 
-    const url = new URL(req.url);
     const pathname = url.pathname;
     const method = req.method.toUpperCase();
     const isHead = method === "HEAD";
@@ -717,7 +374,20 @@ export function createOpdsHttpHandler(
           );
         }
         try {
-          const parsed = JSON.parse(await req.text()) as { action?: string };
+          const rawBody = await readBoundedBodyText(req);
+          if (rawBody === undefined) {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                message: "Request body exceeds 1 MiB limit",
+              }),
+              {
+                status: 413,
+                headers: { "content-type": "application/json; charset=utf-8" },
+              },
+            );
+          }
+          const parsed = JSON.parse(rawBody) as { action?: string };
           const action = parsed.action as UiJobAction;
           if (
             action !== "sync" && action !== "verify" && action !== "repair" &&
@@ -785,7 +455,19 @@ export function createOpdsHttpHandler(
           );
         }
         try {
-          const rawBody = await req.text();
+          const rawBody = await readBoundedBodyText(req);
+          if (rawBody === undefined) {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                error: "Request body exceeds 1 MiB limit",
+              }),
+              {
+                status: 413,
+                headers: { "content-type": "application/json; charset=utf-8" },
+              },
+            );
+          }
           let cookieText = rawBody;
           if (
             (req.headers.get("content-type") ?? "").includes("application/json")
@@ -807,7 +489,9 @@ export function createOpdsHttpHandler(
             );
           }
           const targetCookiePath = resolve(rootDir, "cookie.txt");
-          await writeFileAtomic(targetCookiePath, `${cookieText.trim()}\n`);
+          await writeFileAtomic(targetCookiePath, `${cookieText.trim()}\n`, {
+            mode: 0o600,
+          });
           const expiry = parseCookieExpiry(cookieText);
           serverOpts.onCookiesUpdated?.(targetCookiePath);
           return new Response(
@@ -1022,6 +706,57 @@ export function createOpdsHttpHandler(
       });
     }
 
+    // OPDS 2.0 JSON catalog (`/opds/v2/catalog.json`)
+    if (pathname === "/opds/v2" || pathname === "/opds/v2/catalog.json") {
+      const matched = filterItemsFromUrl(url);
+      const q = (url.searchParams.get("q") ?? "").trim();
+      const page = Math.max(1, Number(url.searchParams.get("page") ?? 1) || 1);
+      const limit = Math.max(
+        1,
+        Math.min(1000, Number(url.searchParams.get("limit") ?? 250) || 250),
+      );
+      const totalPages = Math.max(1, Math.ceil(matched.length / limit));
+      const slice = matched.slice((page - 1) * limit, page * limit);
+      const pseCounts = await populatePsePageCounts(slice);
+
+      const buildPageHref = (p: number) => {
+        const nextUrl = new URL(url.toString());
+        nextUrl.searchParams.set("page", String(p));
+        nextUrl.searchParams.set("limit", String(limit));
+        return `/opds/v2/catalog.json${nextUrl.search}`;
+      };
+
+      const catalog = buildOpdsV2CatalogJson(slice, rootDir, {
+        title: q
+          ? `Humble Bundle Library — Search: ${q}`
+          : "Humble Bundle Library",
+        selfHref: `/opds/v2/catalog.json${url.search}`,
+        totalItems: matched.length,
+        page,
+        itemsPerPage: limit,
+        prevHref: page > 1 ? buildPageHref(page - 1) : undefined,
+        nextHref: page < totalPages ? buildPageHref(page + 1) : undefined,
+        localCoversByItem: currentCovers,
+        psePageCountsByItem: pseCounts,
+      });
+      return new Response(isHead ? null : JSON.stringify(catalog, null, 2), {
+        headers: {
+          "content-type": "application/opds+json; charset=utf-8",
+        },
+      });
+    }
+
+    // OPDS Page Streaming Extension (PSE 1.1): `/opds/pse/<id>/page/<n>`
+    if (pathname.startsWith("/opds/pse/")) {
+      const match = /^\/opds\/pse\/([^/]+)\/page\/(\d+)$/.exec(pathname);
+      if (!match) {
+        return new Response("Not Found", { status: 404 });
+      }
+      const item = resolveItemByIdOrIndex(match[1]);
+      const pageIdx = Number(match[2]);
+      return await handlePsePageRequest(item, pageIdx, isHead);
+    }
+
     if (pathname === "/opds" || pathname === "/opds.xml") {
       const matched = filterItemsFromUrl(url);
       const q = (url.searchParams.get("q") ?? "").trim();
@@ -1032,6 +767,7 @@ export function createOpdsHttpHandler(
       );
       const totalPages = Math.max(1, Math.ceil(matched.length / limit));
       const slice = matched.slice((page - 1) * limit, page * limit);
+      const pseCounts = await populatePsePageCounts(slice);
 
       const buildPageHref = (p: number) => {
         const nextUrl = new URL(url.toString());
@@ -1047,6 +783,8 @@ export function createOpdsHttpHandler(
         {
           fileBaseHref: "/files/",
           localCoversByItem: currentCovers,
+          psePageCountsByItem: pseCounts,
+          enableDynamicCovers: true,
           selfHref: `${pathname}${url.search}`,
           startHref: "/opds/nav.xml",
           openSearchHref: "/opensearch.xml",
@@ -1064,325 +802,40 @@ export function createOpdsHttpHandler(
 
     // On-the-fly cover extraction endpoint for `.cbz` / `.epub` items without sidecar covers
     if (pathname.startsWith("/covers/")) {
-      const idxStr = pathname.slice("/covers/".length);
-      if (!/^\d+$/.test(idxStr)) {
-        return new Response("Not Found", { status: 404 });
-      }
-      const idx = Number(idxStr);
-      const item = currentItems[idx];
-      if (!item) {
-        return new Response("Not Found", { status: 404 });
-      }
-      const cacheKey = item.filePath;
-      const cached = coverThumbCache.get(cacheKey);
-      if (cached) {
-        return new Response(
-          isHead ? null : (cached.bytes as Uint8Array<ArrayBuffer>),
-          {
-            headers: {
-              "content-type": cached.mime,
-              "content-length": String(cached.bytes.byteLength),
-              "cache-control": "public, max-age=86400",
-            },
-          },
-        );
-      }
-      const extracted = await extractEmbeddedCoverFromArchive(item.filePath);
-      if (!extracted || extracted.bytes.byteLength === 0) {
-        return new Response("Not Found", { status: 404 });
-      }
-      const mime = getMimeTypeForFile(`cover${extracted.ext}`);
-      if (coverThumbCache.size >= MAX_EXTRACTED_COVER_CACHE) {
-        const oldest = coverThumbCache.keys().next().value;
-        if (oldest) coverThumbCache.delete(oldest);
-      }
-      coverThumbCache.set(cacheKey, { bytes: extracted.bytes, mime });
-      return new Response(
-        isHead ? null : (extracted.bytes as Uint8Array<ArrayBuffer>),
-        {
-          headers: {
-            "content-type": mime,
-            "content-length": String(extracted.bytes.byteLength),
-            "cache-control": "public, max-age=86400",
-          },
-        },
-      );
+      const idStr = pathname.slice("/covers/".length);
+      const item = resolveItemByIdOrIndex(idStr);
+      return await handleCoverRequest(item, coverThumbCache, isHead);
     }
 
     if (pathname.startsWith("/files/")) {
       const relEncoded = pathname.slice("/files/".length);
-      let relDecoded: string;
-      try {
-        relDecoded = relEncoded
-          .split("/")
-          .map((seg) => decodeURIComponent(seg))
-          .join("/");
-      } catch {
-        return new Response("Bad Request", { status: 400 });
-      }
-      const normalizedRel = relDecoded.replaceAll("\\", "/");
-      if (
-        !normalizedRel ||
-        normalizedRel.includes("..") ||
-        isAbsolute(normalizedRel)
-      ) {
-        return new Response("Forbidden", { status: 403 });
-      }
-      // Strict allowlist check: blocks internal JSON/SQLite/log files and symlinks
-      const targetPath = allowedFiles.get(normalizedRel);
-      if (!targetPath) {
-        return new Response("Forbidden", { status: 403 });
-      }
-
-      let st: Deno.FileInfo;
-      try {
-        st = await Deno.lstat(targetPath);
-        if (!st.isFile) return new Response("Not Found", { status: 404 });
-      } catch {
-        return new Response("Not Found", { status: 404 });
-      }
-
-      const mime = getMimeTypeForFile(targetPath);
-      const mtimeMs = st.mtime?.getTime() ?? 0;
-      const etag = `W/"${st.size}-${mtimeMs}"`;
-      const lastModified = st.mtime ? st.mtime.toUTCString() : undefined;
-      const baseHeaders: Record<string, string> = {
-        "content-type": mime,
-        "accept-ranges": "bytes",
-        etag,
-        ...(lastModified ? { "last-modified": lastModified } : {}),
-        "cache-control": mime.startsWith("image/")
-          ? "public, max-age=86400"
-          : "private, max-age=60",
-      };
-
-      const ifNoneMatch = req.headers.get("if-none-match");
-      if (ifNoneMatch && ifNoneMatch.trim() === etag) {
-        return new Response(null, { status: 304, headers: baseHeaders });
-      }
-
-      const rangeHeader = req.headers.get("range");
-      if (rangeHeader) {
-        const parsedRange = parseHttpByteRange(rangeHeader, st.size);
-        if (parsedRange === "unsatisfiable") {
-          return new Response("Range Not Satisfiable", {
-            status: 416,
-            headers: {
-              ...baseHeaders,
-              "content-range": `bytes */${st.size}`,
-            },
-          });
-        }
-        if (parsedRange !== "invalid") {
-          const { start, end } = parsedRange;
-          const len = end - start + 1;
-          const headers = {
-            ...baseHeaders,
-            "content-length": String(len),
-            "content-range": `bytes ${start}-${end}/${st.size}`,
-          };
-          if (isHead) {
-            return new Response(null, { status: 206, headers });
-          }
-          const f = await Deno.open(targetPath, { read: true });
-          const stream = createBoundedFileRangeStream(f, start, len);
-          return new Response(stream, { status: 206, headers });
-        }
-      }
-
-      const headers = {
-        ...baseHeaders,
-        "content-length": String(st.size),
-      };
-      if (isHead) {
-        return new Response(null, { status: 200, headers });
-      }
-      const file = await Deno.open(targetPath, { read: true });
-      return new Response(file.readable, { headers });
+      return await handleStaticFileRequest(
+        req,
+        relEncoded,
+        allowedFiles,
+        isHead,
+      );
     }
 
     if (pathname === "/" || pathname === "/index.html") {
       const matched = filterItemsFromUrl(url);
-      const page = Math.max(1, Number(url.searchParams.get("page") ?? 1) || 1);
-      const pageSize = 100;
-      const totalPages = Math.max(1, Math.ceil(matched.length / pageSize));
-      const slice = matched.slice((page - 1) * pageSize, page * pageSize);
-
-      const itemIdxByRef = new Map<DownloadInfo, number>();
-      for (let i = 0; i < currentItems.length; i++) {
-        itemIdxByRef.set(currentItems[i], i);
-      }
-      const rowsHtml = slice
-        .map((d) => {
-          const relPath = relative(rootDir, resolve(d.filePath)).replaceAll(
-            "\\",
-            "/",
-          );
-          const href = `/files/${encodePosixPath(relPath)}`;
-          const cover = currentCovers.get(d);
-          const lowerName = d.fileName.toLowerCase();
-          const idx = itemIdxByRef.get(d);
-          const coverSrc = cover
-            ? `/files/${
-              encodePosixPath(
-                relative(rootDir, resolve(cover)).replaceAll("\\", "/"),
-              )
-            }`
-            : (idx !== undefined &&
-                (lowerName.endsWith(".cbz") || lowerName.endsWith(".epub")))
-            ? `/covers/${idx}`
-            : undefined;
-          const thumbHtml = coverSrc
-            ? `<img src="${
-              escapeHtml(coverSrc)
-            }" alt="" loading="lazy" style="width:32px;height:44px;object-fit:cover;border-radius:3px;vertical-align:middle;margin-right:8px;" />`
-            : "";
-          return `<tr><td>${thumbHtml}<a href="${escapeHtml(href)}">${
-            escapeHtml(d.name || d.fileName)
-          }</a></td><td>${escapeHtml(d.bundle)}</td><td>${
-            escapeHtml(d.publisher ?? "")
-          }</td><td>${escapeHtml(d.structName)}</td></tr>`;
-        })
-        .join("\n");
-
-      const pageHref = (p: number) => {
-        const u = new URL(url.toString());
-        u.searchParams.set("page", String(p));
-        return `/${u.search}`;
-      };
-      const pagerHtml = totalPages > 1
-        ? `<div class="pager">${
-          page > 1
-            ? `<a href="${escapeHtml(pageHref(page - 1))}">&laquo; Prev</a>`
-            : ""
-        } <span>Page ${page} of ${totalPages} (${matched.length} items)</span> ${
-          page < totalPages
-            ? `<a href="${escapeHtml(pageHref(page + 1))}">Next &raquo;</a>`
-            : ""
-        }</div>`
-        : "";
-
-      const uiPanelHtml = serverOpts?.enableUi
-        ? `<section class="ui-panel">
-  <div style="display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;justify-content:space-between">
-    <div><strong>Control Plane</strong> &middot; <span id="sse-status">Connecting live events...</span></div>
-    <div style="display:flex;gap:.4rem;flex-wrap:wrap">
-      <button type="button" data-job="verify">Verify</button>
-      <button type="button" data-job="repair">Repair</button>
-      <button type="button" data-job="sync">Sync</button>
-      <button type="button" data-job="sidecars">Sidecars</button>
-      <button type="button" id="cancel-job">Cancel</button>
-    </div>
-  </div>
-  <div id="live-progress" style="display:none;margin-top:.5rem;font-size:.9rem;color:#333">
-    <progress id="live-progress-bar" max="100" value="0" style="width:100%;height:10px"></progress>
-    <div id="live-progress-text"></div>
-  </div>
-  <details style="margin-top:.5rem" id="history-details">
-    <summary>Recent Runs</summary>
-    <div id="history-list" style="margin-top:.4rem;font-size:.88rem">Loading...</div>
-  </details>
-  <details style="margin-top:.5rem">
-    <summary>Refresh Humble Bundle Cookies (cookie.txt)</summary>
-    <textarea id="cookie-box" rows="4" style="width:100%;margin:.4rem 0" placeholder="Paste Netscape cookies.txt or Cookie: header here..."></textarea>
-    <button type="button" id="save-cookies">Save cookie.txt</button>
-    <span id="cookie-msg" style="margin-left:.6rem"></span>
-  </details>
-</section>
-<script>
-(() => {
-  const es = new EventSource('/api/events');
-  const st = document.getElementById('sse-status');
-  const lp = document.getElementById('live-progress');
-  const lpb = document.getElementById('live-progress-bar');
-  const lpt = document.getElementById('live-progress-text');
-  const fmtMb = (b) => (b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : (b / 1024).toFixed(0) + ' KB');
-  const loadHistory = async () => {
-    try {
-      const r = await fetch('/api/history');
-      if (!r.ok) return;
-      const rows = await r.json();
-      const el = document.getElementById('history-list');
-      if (!rows.length) { el.textContent = 'No runs recorded yet.'; return; }
-      el.innerHTML = '<table><thead><tr><th>When</th><th>Command</th><th>Items</th><th>Failed</th><th>Exit</th></tr></thead><tbody>' +
-        rows.slice(0, 10).map((x) => '<tr><td>' + String(x.startedAt || '').replace('T',' ').slice(0,19) + '</td><td>' + x.command + '</td><td>' + x.downloaded + '</td><td>' + x.failed + '</td><td>' + x.exitCode + '</td></tr>').join('') +
-        '</tbody></table>';
-    } catch {}
-  };
-  document.getElementById('history-details')?.addEventListener('toggle', (e) => { if (e.target.open) loadHistory(); });
-  es.addEventListener('ready', () => { st.textContent = 'Live event stream connected'; });
-  es.addEventListener('log', (e) => { try { st.textContent = JSON.parse(e.data).message; } catch {} });
-  es.addEventListener('cycle:start', (e) => { try { const d = JSON.parse(e.data); st.textContent = 'Running ' + d.command + '...'; lp.style.display = 'block'; } catch {} });
-  es.addEventListener('transfer:progress', (e) => {
-    try {
-      const d = JSON.parse(e.data);
-      lp.style.display = 'block';
-      const pct = d.bytesTotal > 0 ? Math.min(100, Math.round((d.bytesDone / d.bytesTotal) * 100)) : 0;
-      lpb.value = pct;
-      lpt.textContent = (d.active ?? 0) + ' active | ' + fmtMb(d.bytesPerSec ?? 0) + '/s | ' + fmtMb(d.bytesDone ?? 0) + '/' + fmtMb(d.bytesTotal ?? 0) + ' | ' + (d.failed ?? 0) + ' failed';
-    } catch {}
-  });
-  es.addEventListener('transfer:complete', (e) => { try { const d = JSON.parse(e.data); st.textContent = 'Completed ' + d.fileName; } catch {} });
-  es.addEventListener('transfer:error', (e) => { try { const d = JSON.parse(e.data); st.textContent = 'Error ' + d.fileName + ': ' + d.error; } catch {} });
-  es.addEventListener('cycle:complete', (e) => { try { const d = JSON.parse(e.data); st.textContent = 'Finished ' + d.command + ' (exit ' + d.exitCode + ')'; loadHistory(); } catch {} });
-  for (const btn of document.querySelectorAll('button[data-job]')) {
-    btn.addEventListener('click', async () => {
-      const action = btn.getAttribute('data-job');
-      const r = await fetch('/api/jobs', { method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({ action }) });
-      const j = await r.json();
-      st.textContent = j.message || (j.ok ? 'Started ' + action : 'Failed');
-    });
-  }
-  document.getElementById('cancel-job')?.addEventListener('click', async () => {
-    const r = await fetch('/api/jobs/cancel', { method: 'POST' });
-    const j = await r.json();
-    st.textContent = j.message || 'Cancelled';
-  });
-  document.getElementById('save-cookies')?.addEventListener('click', async () => {
-    const val = document.getElementById('cookie-box').value;
-    const msg = document.getElementById('cookie-msg');
-    const r = await fetch('/api/cookies', { method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({ cookies: val }) });
-    const j = await r.json();
-    msg.textContent = j.ok ? 'Saved cookie.txt' + (j.expiresAt ? ' (expires ' + j.expiresAt + ')' : '') : ('Error: ' + j.error);
-  });
-})();
-</script>`
-        : "";
-
-      const html = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Humble Bundle Library (${matched.length} items)</title>
-<style>
-  body { font-family: system-ui, sans-serif; max-width: 1120px; margin: 2rem auto; padding: 0 1rem; color: #222; }
-  header { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; justify-content: space-between; margin-bottom: 1rem; }
-  input[type=search] { padding: .45rem .7rem; min-width: 260px; border: 1px solid #ccc; border-radius: 6px; }
-  .ui-panel { background: #f8f9fb; border: 1px solid #e1e5eb; border-radius: 8px; padding: .8rem 1rem; margin-bottom: 1rem; }
-  table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: .5rem .6rem; border-bottom: 1px solid #eee; }
-  th { background: #f6f6f6; }
-  a { color: #0b57d0; text-decoration: none; }
-  a:hover { text-decoration: underline; }
-  .pager { display: flex; gap: 1rem; align-items: center; justify-content: center; margin: 1.2rem 0; }
-</style>
-</head>
-<body>
-<header>
-  <div><strong>Humble Bundle Library</strong> (${matched.length} local items) &middot; <a href="/opds/nav.xml">OPDS Navigation</a> &middot; <a href="/opds.xml">OPDS Feed</a></div>
-  <form method="get" action="/"><input type="search" name="q" value="${
-        escapeHtml(url.searchParams.get("q") ?? "")
-      }" placeholder="Search titles, bundles, publishers..." /></form>
-</header>
-${uiPanelHtml}
-<table>
-  <thead><tr><th>Title</th><th>Bundle</th><th>Publisher</th><th>Format</th></tr></thead>
-  <tbody>${rowsHtml}</tbody>
-</table>
-${pagerHtml}
-</body>
-</html>`;
+      // When Bearer auth is active, pass `?token=` to browser EventSource since EventSource cannot send headers
+      const authHeader = req.headers.get("authorization") ?? "";
+      const bearerToken = serverOpts?.serveAuth &&
+          !serverOpts.serveAuth.includes(":") &&
+          authHeader.startsWith("Bearer ")
+        ? authHeader.slice(7).trim()
+        : undefined;
+      const html = renderLibraryHtmlPage({
+        url,
+        rootDir,
+        matched,
+        localCovers: currentCovers,
+        enableUi: Boolean(serverOpts?.enableUi),
+        sseEventsHref: bearerToken
+          ? `/api/events?token=${encodeURIComponent(bearerToken)}`
+          : "/api/events",
+      });
       return new Response(isHead ? null : html, {
         headers: { "content-type": "text/html; charset=utf-8" },
       });
@@ -1393,7 +846,7 @@ ${pagerHtml}
 }
 
 /**
- * Starts the built-in HTTP OPDS 1.2 & local library server (`serve` command),
+ * Starts the built-in HTTP OPDS 1.2 / 2.0 / PSE 1.1 & local library server (`serve` command),
  * filtering to locally present downloaded files on disk and running until `signal` aborts.
  */
 export async function serveOpdsCatalog(
@@ -1427,7 +880,7 @@ export async function serveOpdsCatalog(
       signal,
       onListen({ hostname: h, port: p }) {
         console.log(
-          `Serving ${localItems.length} local item(s) at http://${h}:${p}/ (OPDS nav: http://${h}:${p}/opds/nav.xml, feed: http://${h}:${p}/opds.xml${
+          `Serving ${localItems.length} local item(s) at http://${h}:${p}/ (OPDS 1.2: http://${h}:${p}/opds/nav.xml, OPDS 2.0: http://${h}:${p}/opds/v2/catalog.json${
             options.ui ? ", Web UI control plane enabled" : ""
           }${
             options.serveAuth ? ", auth enabled" : ""

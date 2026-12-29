@@ -5,14 +5,19 @@ import { red } from "@std/fmt/colors";
 import { resolve } from "@std/path";
 
 import {
+  runAuditMediaCommand,
   runCalibreImportCommand,
   runCbr2CbzCommand,
   runChecksumsCommand,
   runCleanupTrashCommand,
   runDuplicatesCommand,
+  runEnrichCommand,
   runHistoryCommand,
+  runMirrorCommand,
+  runOptimizeCbzCommand,
   runRestoreTrashCommand,
   runSidecarsCommand,
+  runUpgradesCommand,
 } from "./commands/maintenance.ts";
 import { runServeCommand } from "./commands/serve.ts";
 import { readCookiesFromBrowser } from "./utils/browserCookies.ts";
@@ -29,7 +34,11 @@ import {
   parseOptions,
 } from "./utils/constants.ts";
 import { exportChecksumManifests } from "./utils/dedup.ts";
-import { MOUNT_SENTINEL_FILE, runDoctorDiagnostics } from "./utils/doctor.ts";
+import {
+  checkMountGuard,
+  MOUNT_SENTINEL_FILE,
+  runDoctorDiagnostics,
+} from "./utils/doctor.ts";
 import {
   cleanupActivePartFilesSync,
   clearExtractionQueue,
@@ -50,7 +59,11 @@ import {
   ensureDirCached,
   readJsonFile,
 } from "./utils/fsStore.ts";
-import { deleteEmptyFolders } from "./utils/fsWalk.ts";
+import {
+  deleteEmptyFolders,
+  inspectFilesystemCapabilities,
+  statFilesBatched,
+} from "./utils/fsWalk.ts";
 import {
   hasSubsetFilter,
   parseCookieExpiry,
@@ -90,9 +103,11 @@ import {
 import {
   generateAudioPlaylists,
   writeExternalLinkSidecars,
+  writeReadingListsCbl,
 } from "./utils/sidecars.ts";
 import {
   createTrackedChecksumMap,
+  type FileHistoryRecord,
   getFailedEntryMatchKey,
   LibraryStateStore,
   openLibraryStateStore,
@@ -156,30 +171,6 @@ interface ActiveCycleState {
   ctx?: RunContext;
 }
 
-/**
- * Verifies that `<downloadFolder>` contains an existing SQLite catalog, legacy
- * JSON cache, or mount sentinel (`.humble-dl.mount-id`) when
- * `--require-existing-cache` is enabled, preventing accidental syncs or cleanup
- * runs against an unmounted USB/NAS directory.
- */
-async function checkMountGuard(downloadFolder: string): Promise<boolean> {
-  const probes = [
-    MOUNT_SENTINEL_FILE,
-    SQLITE_CATALOG_FILENAME,
-    "bundles.json",
-    "checksums.json",
-  ];
-  for (const name of probes) {
-    try {
-      const st = await Deno.stat(resolve(downloadFolder, name));
-      if (st.isFile) return true;
-    } catch {
-      // keep checking
-    }
-  }
-  return false;
-}
-
 async function ensureMountSentinel(downloadFolder: string): Promise<void> {
   const sentinelPath = resolve(downloadFolder, MOUNT_SENTINEL_FILE);
   try {
@@ -192,6 +183,90 @@ async function ensureMountSentinel(downloadFolder: string): Promise<void> {
       // Non-fatal if mount sentinel cannot be written
     }
   }
+}
+
+/**
+ * Compares previous vs current bundles and produces `file_history` records whenever
+ * an existing item gains a new format or receives a revised file hash on Humble CDN.
+ */
+function detectFileRevisionHistory(
+  prevBundles: Bundle[],
+  currBundles: Bundle[],
+): FileHistoryRecord[] {
+  if (prevBundles.length === 0 || currBundles.length === 0) return [];
+  const prevMap = new Map<
+    string,
+    {
+      formats: Set<string>;
+      hashes: Map<string, { hash: string; size: number }>;
+    }
+  >();
+  for (const b of prevBundles) {
+    for (const sp of b.subproducts ?? []) {
+      const key = `${b.gamekey}::${sp.machine_name}`.toLowerCase();
+      const formats = new Set<string>();
+      const hashes = new Map<string, { hash: string; size: number }>();
+      for (const dl of sp.downloads ?? []) {
+        for (const st of dl.download_struct ?? []) {
+          const fmt = (st.name || dl.platform || "").trim().toUpperCase();
+          if (fmt) formats.add(fmt);
+          const h = (st.sha1 || st.md5 || "").toLowerCase();
+          if (fmt && h) hashes.set(fmt, { hash: h, size: st.file_size ?? 0 });
+        }
+      }
+      prevMap.set(key, { formats, hashes });
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const records: FileHistoryRecord[] = [];
+  for (const b of currBundles) {
+    for (const sp of b.subproducts ?? []) {
+      const key = `${b.gamekey}::${sp.machine_name}`.toLowerCase();
+      const prev = prevMap.get(key);
+      if (!prev) continue;
+      for (const dl of sp.downloads ?? []) {
+        for (const st of dl.download_struct ?? []) {
+          const fmt = (st.name || dl.platform || "").trim().toUpperCase();
+          if (!fmt) continue;
+          const h = (st.sha1 || st.md5 || "").toLowerCase();
+          if (!prev.formats.has(fmt)) {
+            records.push({
+              gamekey: b.gamekey,
+              machineName: sp.machine_name,
+              itemName: sp.human_name || sp.machine_name,
+              bundleTitle: b.product?.human_name || b.gamekey,
+              eventType: "format_upgrade",
+              oldFormat: [...prev.formats].sort().join(","),
+              newFormat: fmt,
+              newHash: h || undefined,
+              newSize: st.file_size,
+              recordedAt: nowIso,
+            });
+          } else if (h) {
+            const oldInfo = prev.hashes.get(fmt);
+            if (oldInfo && oldInfo.hash && oldInfo.hash !== h) {
+              records.push({
+                gamekey: b.gamekey,
+                machineName: sp.machine_name,
+                itemName: sp.human_name || sp.machine_name,
+                bundleTitle: b.product?.human_name || b.gamekey,
+                eventType: "hash_revision",
+                oldFormat: fmt,
+                newFormat: fmt,
+                oldHash: oldInfo.hash,
+                newHash: h,
+                oldSize: oldInfo.size,
+                newSize: st.file_size,
+                recordedAt: nowIso,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+  return records;
 }
 
 async function fileExists(path: string): Promise<boolean> {
@@ -252,22 +327,7 @@ async function main(): Promise<void> {
     authExpiresAt && authExpiresAt.getTime() - Date.now() < 48 * 3600_000,
   );
 
-  if (command === COMMANDS.doctor) {
-    const report = await runDoctorDiagnostics(
-      options,
-      cookieExpiry,
-      getDetectedBrowserCookieError(),
-    );
-    Deno.exit(report.healthy ? EXIT_CODES.OK : EXIT_CODES.PARTIAL_FAILURE);
-  }
-
-  if (command === COMMANDS.choices) {
-    const period = options._?.[1]?.toString() || "home";
-    const choice = await fetchHumbleChoices(options, period);
-    printHumbleChoices(choice, Boolean(options.json));
-    Deno.exit(EXIT_CODES.OK);
-  }
-
+  // Always evaluate `--check-auth` BEFORE `doctor` / `choices` so `--check-auth` works reliably
   if (options.checkAuth) {
     const browserErr = getDetectedBrowserCookieError();
     const status = options.authToken ? await checkAuthStatus(options) : {
@@ -305,6 +365,22 @@ async function main(): Promise<void> {
       }
     }
     Deno.exit(status.authenticated ? EXIT_CODES.OK : EXIT_CODES.AUTH_ERROR);
+  }
+
+  if (command === COMMANDS.doctor) {
+    const report = await runDoctorDiagnostics(
+      options,
+      cookieExpiry,
+      getDetectedBrowserCookieError(),
+    );
+    Deno.exit(report.healthy ? EXIT_CODES.OK : EXIT_CODES.PARTIAL_FAILURE);
+  }
+
+  if (command === COMMANDS.choices) {
+    const period = options._?.[1]?.toString() || "home";
+    const choice = await fetchHumbleChoices(options, period);
+    printHumbleChoices(choice, Boolean(options.json));
+    Deno.exit(EXIT_CODES.OK);
   }
 
   let lastCookieAlertMs = 0;
@@ -475,6 +551,17 @@ async function main(): Promise<void> {
               cycleAuthToken = refreshed.cookieHeader;
               latestAuthToken = refreshed.cookieHeader;
             }
+            const bExp = refreshed.expiry;
+            const bExpired = Boolean(
+              bExp?.hasExpiredAuthCookie && !bExp.earliestAuthExpiresAt,
+            );
+            const bExpAt = bExpired
+              ? undefined
+              : (bExp?.earliestAuthExpiresAt ?? bExp?.earliestExpiresAt);
+            const bSoon = Boolean(
+              bExpAt && bExpAt.getTime() - Date.now() < 48 * 3600_000,
+            );
+            await maybeSendCookieAlert(bExpired, bSoon, bExpAt);
           } catch (err) {
             if (!options.json) {
               console.warn(
@@ -567,6 +654,9 @@ async function main(): Promise<void> {
       } catch (err) {
         if (abortController.signal.aborted) break;
         if (err instanceof AuthError) {
+          console.error(
+            `[Watch] Cycle #${cycle} authentication error: ${err.message} (will retry on next cycle after cookies are refreshed)`,
+          );
           if (options.webhook && !options.dryRun) {
             await sendAlertWebhook(
               options.webhook,
@@ -577,10 +667,10 @@ async function main(): Promise<void> {
               options.webhookFormat ?? "generic",
             ).catch(() => {});
           }
-          throw err;
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error(`[Watch] Cycle #${cycle} failed: ${msg}`);
         }
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[Watch] Cycle #${cycle} failed: ${msg}`);
       }
 
       if (abortController.signal.aborted) break;
@@ -663,8 +753,11 @@ async function runCycle(
 
   const isMachineReadableFieldOutput = command === COMMANDS.bundles &&
     Boolean(options.field?.length);
+  // Avoid creating <downloadFolder>/humblebundle.log on disk under `--dry-run` unless `--log-file` was explicitly requested
   const resolvedLogFile = options.logFile
     ? resolve(options.logFile)
+    : options.dryRun
+    ? undefined
     : resolve(options.downloadFolder, logFileName);
 
   const progress = new MultiBarWrapper({
@@ -751,7 +844,10 @@ async function runCycle(
   let allTroves: Trove[] = [];
   let printedJson = false;
   let loadedFailedEntries: FailedDownload[] = [];
+  const deferredWatchFailedEntries: FailedDownload[] = [];
   const attemptedFailedKeys = new Set<string>();
+  let commandForcedExitCode: number | undefined;
+  let mediaMutatedCount = 0;
 
   const loadStoredFailed = async (): Promise<FailedDownload[]> => {
     if (stateStore) return stateStore.loadFailedDownloads();
@@ -774,6 +870,27 @@ async function runCycle(
     } else if (command === COMMANDS.history) {
       const res = runHistoryCommand(options, progress, stateStore);
       printedJson = res.printedJson;
+    } else if (
+      command === COMMANDS.search &&
+      !options.update &&
+      !options.forceUpdate &&
+      !options.diff &&
+      stateStore &&
+      stateStore.countBundles() > 0 &&
+      (options._?.slice(1).map(String).join(" ") || options.filter || "")
+        .trim()
+    ) {
+      // Sub-millisecond SQLite FTS5 fast path: skips deserializing 1,000+ bundle JSON blobs
+      progress.stop();
+      const query = (options._?.slice(1).map(String).join(" ") ||
+        options.filter || "").trim();
+      const ftsRes = stateStore.searchAll(query, {
+        ...options,
+        filter: undefined,
+        limit: options.limit ?? 200,
+      });
+      printSqliteSearchResults(ftsRes, query, Boolean(options.json));
+      printedJson = Boolean(options.json);
     } else if (command === COMMANDS.checksums) {
       await runChecksumsCommand(
         options,
@@ -872,12 +989,18 @@ async function runCycle(
             ),
           }))
           : allBundles;
-        if (command !== COMMANDS.unclaimed && command !== COMMANDS.search) {
+        if (
+          command !== COMMANDS.unclaimed &&
+          command !== COMMANDS.search &&
+          command !== COMMANDS.upgrades
+        ) {
           if (
             command === COMMANDS.ebooks ||
             command === COMMANDS.cleanupEbooks ||
             command === COMMANDS.calibreImport ||
-            command === COMMANDS.cbr2cbz
+            command === COMMANDS.cbr2cbz ||
+            command === COMMANDS.optimizeCbz ||
+            command === COMMANDS.enrich
           ) {
             filteredBundles = filterEbooks(
               bundlesForFilter,
@@ -985,6 +1108,7 @@ async function runCycle(
             );
             if (f.permanent || isCoolingDown) {
               skipKeys.add(getFailedEntryMatchKey(f));
+              deferredWatchFailedEntries.push(f);
             } else {
               dueTransientCount++;
             }
@@ -1048,20 +1172,24 @@ async function runCycle(
             );
           }
         }
+        const extraFormats = [
+          options.opds ? "opds.xml" : "",
+          options.html ? "catalog.html" : "",
+        ].filter(Boolean);
+        const extraLabel = extraFormats.length > 0
+          ? `, ${extraFormats.join(", ")}`
+          : "";
         if (options.dryRun) {
           progress.log(
-            `[Dry Run] Would export ${filteredBundles.length} items to catalog.json, catalog.csv${
-              options.opds ? ", and opds.xml" : ""
-            } in ${options.downloadFolder}`,
+            `[Dry Run] Would export ${filteredBundles.length} items to catalog.json, catalog.csv${extraLabel} in ${options.downloadFolder}`,
           );
         } else {
           await exportCatalog(filteredBundles, options.downloadFolder, {
             opds: Boolean(options.opds),
+            html: Boolean(options.html),
           });
           progress.log(
-            `Exported ${filteredBundles.length} items to catalog.json, catalog.csv${
-              options.opds ? ", and opds.xml" : ""
-            } in ${options.downloadFolder}`,
+            `Exported ${filteredBundles.length} items to catalog.json, catalog.csv${extraLabel} in ${options.downloadFolder}`,
           );
         }
       } else if (command === COMMANDS.serve) {
@@ -1087,7 +1215,7 @@ async function runCycle(
               mappedCmd,
               mappedBehavior,
               combinedSignal,
-              {},
+              activeState,
               1,
               eventSink,
             ),
@@ -1122,6 +1250,71 @@ async function runCycle(
           options,
           progress,
           signal,
+        );
+        printedJson = res.printedJson;
+        mediaMutatedCount += res.converted;
+      } else if (command === COMMANDS.auditMedia) {
+        const res = await runAuditMediaCommand(
+          filteredBundles,
+          options,
+          progress,
+          signal,
+        );
+        printedJson = res.printedJson;
+        if (res.issueCount > 0) {
+          commandForcedExitCode = EXIT_CODES.PARTIAL_FAILURE;
+        }
+      } else if (command === COMMANDS.optimizeCbz) {
+        const res = await runOptimizeCbzCommand(
+          filteredBundles,
+          checksums,
+          totals,
+          options,
+          progress,
+          signal,
+        );
+        printedJson = res.printedJson;
+        mediaMutatedCount += res.optimized;
+      } else if (command === COMMANDS.enrich) {
+        const res = await runEnrichCommand(
+          filteredBundles,
+          stateStore,
+          totals,
+          options,
+          progress,
+          signal,
+        );
+        printedJson = res.printedJson;
+      } else if (command === COMMANDS.mirror) {
+        const destDir = options._?.[1]?.toString()?.trim();
+        if (!destDir) {
+          progress.stop();
+          const msg =
+            "Please specify a destination directory for mirror (e.g. `mirror /mnt/backup -d ./books`).";
+          if (options.json) {
+            writeRawStdout(`${JSON.stringify({ error: msg }, null, 2)}\n`);
+          } else {
+            console.error(red(`Error: ${msg}`));
+          }
+          return EXIT_CODES.CLI_ERROR;
+        }
+        const res = await runMirrorCommand(
+          filteredBundles,
+          checksums,
+          stateStore,
+          destDir,
+          totals,
+          options,
+          progress,
+          signal,
+        );
+        printedJson = res.printedJson;
+      } else if (command === COMMANDS.upgrades) {
+        const res = runUpgradesCommand(
+          allBundles,
+          stateStore,
+          options,
+          progress,
         );
         printedJson = res.printedJson;
       } else if (command === COMMANDS.stats) {
@@ -1216,6 +1409,36 @@ async function runCycle(
           ctx,
         );
       } else if (!behavior.cleanupOnly) {
+        // USB / filesystem portability pre-flight check before starting downloads
+        if (!options.dryRun && filteredBundles.length > 0) {
+          const fsCaps = await inspectFilesystemCapabilities(
+            options.downloadFolder,
+            filteredBundles,
+            Boolean(options.linkDuplicates),
+          );
+          for (const w of fsCaps.warnings) {
+            progress.log(`Warning: ${w}`);
+          }
+        }
+        // Record cross-sync format upgrades / hash revisions in SQLite file_history
+        if (
+          stateStore &&
+          !options.dryRun &&
+          previousBundlesForDiff.length > 0 &&
+          allBundles.length > 0
+        ) {
+          const revRecords = detectFileRevisionHistory(
+            previousBundlesForDiff,
+            allBundles,
+          );
+          if (revRecords.length > 0) {
+            try {
+              stateStore.recordFileHistory(revRecords);
+            } catch {
+              // Non-fatal
+            }
+          }
+        }
         downloadItems(
           filteredBundles,
           progress,
@@ -1259,6 +1482,20 @@ async function runCycle(
           );
         }
       }
+      if (options.readingList) {
+        const lists = await writeReadingListsCbl(
+          filteredBundles,
+          options,
+          progress,
+        );
+        if (lists.length > 0) {
+          progress.log(
+            `${
+              options.dryRun ? "[Dry Run] Would generate" : "Generated"
+            } ${lists.length} .cbl comic reading list(s)`,
+          );
+        }
+      }
       if (options.externalLinks && allBundles.length > 0) {
         const linkCount = await writeExternalLinkSidecars(
           allBundles,
@@ -1296,6 +1533,7 @@ async function runCycle(
           options,
           progress,
           signal,
+          { silentJson: true },
         ).catch(() => {});
       }
     }
@@ -1361,22 +1599,46 @@ async function runCycle(
         } else {
           stateStore.clearFailedDownloads();
         }
-      } else if (currentFailed.length > 0) {
-        stateStore.saveFailedDownloads(currentFailed);
+      } else if (
+        currentFailed.length > 0 || deferredWatchFailedEntries.length > 0
+      ) {
+        const mergedMap = new Map<string, FailedDownload>();
+        for (const f of deferredWatchFailedEntries) {
+          mergedMap.set(getFailedEntryMatchKey(f), f);
+        }
+        for (const f of currentFailed) {
+          mergedMap.set(getFailedEntryMatchKey(f), f);
+        }
+        stateStore.saveFailedDownloads([...mergedMap.values()]);
       } else if (!subsetFilterActive && (totals.skippedDownloads ?? 0) === 0) {
         stateStore.clearFailedDownloads();
       }
     }
 
-    // Targeted UPDATE for local_path links in SQLite items table (zero FTS5 rebuild / QLC write amp)
+    // Targeted UPDATE for local_path links in SQLite items table (ONLY for items actually present on disk,
+    // excluding failed/skipped items and cleanup-only runs).
     if (
       stateStore &&
       !options.dryRun &&
       !behavior.readOnly &&
+      !behavior.cleanupOnly &&
       filteredBundles.length > 0 &&
       !subsetFilterActive
     ) {
-      stateStore.updateItemLocalPaths(filteredBundles);
+      const failedKeySet = new Set(
+        (totals.failedDownloads ?? []).map((f) => getFailedEntryMatchKey(f)),
+      );
+      const candidates = filteredBundles.filter((d) =>
+        !failedKeySet.has(getFailedEntryMatchKey(d))
+      );
+      const statMap = await statFilesBatched(candidates.map((d) => d.filePath));
+      const presentOnDisk = candidates.filter((d) => {
+        const st = statMap.get(d.filePath);
+        return Boolean(st?.isFile && st.size > 0);
+      });
+      if (presentOnDisk.length > 0) {
+        stateStore.updateItemLocalPaths(presentOnDisk);
+      }
     }
     void allTroves;
 
@@ -1407,6 +1669,8 @@ async function runCycle(
       (options.notifyKomga || options.notifyKavita || options.notifyAbs) &&
       ((totals.downloadedBytes ?? 0) > 0 ||
         (totals.extractedArchives ?? 0) > 0 ||
+        (totals.movedFiles ?? 0) > 0 ||
+        mediaMutatedCount > 0 ||
         (command === COMMANDS.sidecars && totals.doneDownloads > 0))
     ) {
       await triggerMediaServerScans(
@@ -1442,9 +1706,10 @@ async function runCycle(
       printRunSummary(totals, Boolean(options.json));
     }
 
-    const exitCode = (totals.failedDownloads?.length ?? 0) > 0
-      ? EXIT_CODES.PARTIAL_FAILURE
-      : EXIT_CODES.OK;
+    const exitCode = commandForcedExitCode ??
+      ((totals.failedDownloads?.length ?? 0) > 0
+        ? EXIT_CODES.PARTIAL_FAILURE
+        : EXIT_CODES.OK);
 
     // Persist completed run summary into SQLite `run_history`
     if (
@@ -1457,6 +1722,10 @@ async function runCycle(
         command === COMMANDS.sidecars ||
         command === COMMANDS.calibreImport ||
         command === COMMANDS.cbr2cbz ||
+        command === COMMANDS.auditMedia ||
+        command === COMMANDS.optimizeCbz ||
+        command === COMMANDS.enrich ||
+        command === COMMANDS.mirror ||
         command === COMMANDS.checksums)
     ) {
       try {

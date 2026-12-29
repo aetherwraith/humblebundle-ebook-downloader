@@ -1,6 +1,6 @@
 import { newQueue } from "@henrygd/queue";
 import { delay } from "@std/async/delay";
-import { basename } from "@std/path";
+import { basename, resolve } from "@std/path";
 import {
   MultiBarWrapper,
   progressDebug,
@@ -11,17 +11,41 @@ import {
   COMMAND_SCHEMA,
   COMMANDS,
   LegacyUnmigratedError,
-  retryOptions,
   userAgent,
 } from "./constants.ts";
 import { readJsonFile, writeJsonFile } from "./fsStore.ts";
 import {
+  extractLastPathSegment,
   isMigratedPlatformKey,
   normalizeBundleKey,
   parseBundleKeys,
-  parseCookieInput,
   safeDecodeURIComponent,
 } from "./generic.ts";
+import {
+  assertAuthenticatedResponse,
+  fetchWithRetry,
+  getHtmlHeaders,
+  getRequestHeaders,
+  getRscHeaders,
+  onAuthTokenChanged,
+  parseRetryAfterMs,
+  setDefaultHttpRetries,
+  setDefaultHttpTimeoutSeconds,
+  waitWithCallerAbort,
+} from "./httpClient.ts";
+import {
+  CachedSignedMap,
+  convertLibraryItemToBundle as mapLibraryItemToBundle,
+  convertVaultItemsToTroves,
+  enrichMigratedBundlesFromLegacy,
+  extractInlineSignedUrls,
+  HumbleChoiceMonth,
+  HumbleChoiceProduct,
+  isNextJsSoft404,
+  mapSubscriptionProducts,
+  mergeUnmigratedLegacyBundles,
+  RawLibraryItem,
+} from "./humbleMappers.ts";
 import {
   encodeRfc3986Path,
   extractFlightBytesFromHtml,
@@ -30,57 +54,51 @@ import {
   resolveFlightRefs,
 } from "./rscFlight.ts";
 import type { LibraryStateStore } from "./sqliteCatalog.ts";
-import { globalRateLimitCoordinator } from "./streamProgress.ts";
-
 import { DownloadInfo, Options, Queues, Totals } from "../types/general.ts";
-import { Download as TroveDownload, Trove } from "../types/trove.ts";
-import {
-  Bundle,
-  Category,
-  Download as BundleDownload,
-  DownloadStruct,
-  Platform,
-  SubProduct,
-} from "../types/bundle.ts";
+import { Trove } from "../types/trove.ts";
+import { Bundle } from "../types/bundle.ts";
 
-// Base Humble Bundle web origin
+export {
+  convertVaultItemsToTroves,
+  extractInlineSignedUrls,
+  fetchWithRetry,
+  getRequestHeaders,
+  isNextJsSoft404,
+  mergeUnmigratedLegacyBundles,
+  parseRetryAfterMs,
+  setDefaultHttpRetries,
+  setDefaultHttpTimeoutSeconds,
+};
+export type { HumbleChoiceMonth, HumbleChoiceProduct };
+
 const BASE_URL = "https://www.humblebundle.com";
 const LIBRARY_PATH = "/home/library";
-
-// Cache of in-flight or completed bundle detail refreshes keyed by gameKey
-const refreshedBundlesCache = new Map<string, Promise<Bundle>>();
-// Legacy gamekeys confirmed unmigrated (404 / Next.js soft-404) during this session
-const unmigratedLegacyKeys = new Set<string>();
-
-// Cache of discovered Next.js Server Action hashes & chunk JS contents
-const nextActionIdCache = new Map<string, string>();
-const chunkTextCache = new Map<string, Promise<string>>();
-const knownChunkPathsByRoute = new Map<string, string[]>();
-
-// Signed URL caches (with expiration timestamps) for Vault & Bundle entitlements
-interface CachedSignedMap {
-  // subproductMachineName -> downloadKey -> encodedRelativePath -> signedUrl
-  signedUrls: Record<string, Record<string, Record<string, string>>>;
-  expiresAtMs: number;
-}
-const vaultSignedUrlsCache = new Map<string, Promise<CachedSignedMap>>();
-const entitlementSignedUrlsCache = new Map<string, Promise<CachedSignedMap>>();
+const MAX_SIGNED_URL_CACHE_ENTRIES = 2000;
+const MAX_REFRESHED_BUNDLES_CACHE = 500;
+const REFRESHED_BUNDLE_TTL_MS = 30 * 60_000;
 const textDecoder = new TextDecoder();
 
-let lastSignedCacheAuthToken: string | undefined;
-
-function ensureSignedCachesForToken(authToken: string): void {
-  if (
-    lastSignedCacheAuthToken !== undefined &&
-    lastSignedCacheAuthToken !== authToken
-  ) {
-    entitlementSignedUrlsCache.clear();
-    vaultSignedUrlsCache.clear();
-    refreshedBundlesCache.clear();
-    unmigratedLegacyKeys.clear();
-  }
-  lastSignedCacheAuthToken = authToken;
+// Bounded + TTL cache of bundle detail refreshes keyed by gameKey (isolated from caller AbortSignals)
+interface CachedBundleRefresh {
+  promise: Promise<Bundle>;
+  fetchedAtMs: number;
 }
+const refreshedBundlesCache = new Map<string, CachedBundleRefresh>();
+const unmigratedLegacyKeys = new Set<string>();
+
+// Next.js Server Action ID cache + scanned chunk URL registry (discards raw JS text after scanning!)
+const nextActionIdCache = new Map<string, string>();
+const scannedChunkUrls = new Set<string>();
+const knownChunkPathsByRoute = new Map<string, string[]>();
+const vaultSignedUrlsCache = new Map<string, Promise<CachedSignedMap>>();
+const entitlementSignedUrlsCache = new Map<string, Promise<CachedSignedMap>>();
+
+onAuthTokenChanged(() => {
+  entitlementSignedUrlsCache.clear();
+  vaultSignedUrlsCache.clear();
+  refreshedBundlesCache.clear();
+  unmigratedLegacyKeys.clear();
+});
 
 function extractScriptChunkPaths(text: string): string[] {
   const paths = new Set<string>();
@@ -106,147 +124,6 @@ function registerChunkPaths(routeKey: string, text: string): string[] {
   return knownChunkPathsByRoute.get(routeKey) ?? [];
 }
 
-let defaultHttpTimeoutMs = 30_000;
-let defaultHttpMaxAttempts = retryOptions.maxAttempts ?? 3;
-
-export function setDefaultHttpTimeoutSeconds(seconds?: number): void {
-  if (seconds === undefined || isNaN(seconds)) return;
-  defaultHttpTimeoutMs = seconds <= 0 ? 0 : Math.round(seconds * 1000);
-}
-
-export function setDefaultHttpRetries(retries?: number): void {
-  if (retries === undefined || !Number.isFinite(retries) || retries < 1) {
-    defaultHttpMaxAttempts = retryOptions.maxAttempts ?? 3;
-    return;
-  }
-  defaultHttpMaxAttempts = Math.max(1, Math.floor(retries));
-}
-
-export function parseRetryAfterMs(
-  headerVal: string | null,
-): number | undefined {
-  if (!headerVal) return undefined;
-  const sec = Number(headerVal);
-  if (!isNaN(sec) && sec > 0) {
-    return Math.min(sec * 1000, 30_000);
-  }
-  const dateMs = Date.parse(headerVal);
-  if (!isNaN(dateMs)) {
-    const diff = dateMs - Date.now();
-    if (diff > 0) return Math.min(diff, 30_000);
-  }
-  return undefined;
-}
-
-/**
- * Performs an HTTP fetch with automatic retries for transient network errors,
- * HTTP 429 Too Many Requests (coordinated across workers via `globalRateLimitCoordinator`),
- * and 5xx server errors.
- */
-export async function fetchWithRetry(
-  url: string | URL,
-  init?: RequestInit,
-  maxAttempts = defaultHttpMaxAttempts,
-): Promise<Response> {
-  const attempts = Math.max(1, maxAttempts);
-  let attempt = 0;
-  let lastError: unknown;
-  while (attempt < attempts) {
-    attempt++;
-    await globalRateLimitCoordinator.waitIfPaused(init?.signal ?? undefined);
-    try {
-      const timeoutSignal = defaultHttpTimeoutMs > 0
-        ? AbortSignal.timeout(defaultHttpTimeoutMs)
-        : undefined;
-      const signal = init?.signal && timeoutSignal
-        ? AbortSignal.any([init.signal, timeoutSignal])
-        : (init?.signal ?? timeoutSignal);
-      const response = await fetch(url, { ...init, signal });
-      if (
-        (response.status === 429 || response.status >= 500) &&
-        attempt < attempts
-      ) {
-        const retryAfter = parseRetryAfterMs(
-          response.headers.get("retry-after"),
-        );
-        const baseWait = retryAfter ??
-          Math.round(
-            (retryOptions.minTimeout ?? 500) * Math.pow(2, attempt - 1) *
-              (0.75 + Math.random() * 0.5),
-          );
-        await response.body?.cancel().catch(() => {});
-        if (response.status === 429 || response.status === 503) {
-          globalRateLimitCoordinator.notifyRateLimited(baseWait);
-          await globalRateLimitCoordinator.waitIfPaused(
-            init?.signal ?? undefined,
-          );
-        } else {
-          await delay(baseWait, { signal: init?.signal ?? undefined });
-        }
-        continue;
-      }
-      return response;
-    } catch (err) {
-      if (init?.signal?.aborted) {
-        throw err;
-      }
-      lastError = err;
-      if (attempt >= attempts) {
-        throw err;
-      }
-      const waitMs = Math.round(
-        (retryOptions.minTimeout ?? 500) * Math.pow(2, attempt - 1) *
-          (0.75 + Math.random() * 0.5),
-      );
-      await delay(waitMs, { signal: init?.signal ?? undefined });
-    }
-  }
-  throw lastError ?? new Error(`Failed to fetch ${url}`);
-}
-
-/**
- * Builds HTTP headers including user agent and parsed Humble Bundle session cookies.
- *
- * @param options Runtime options containing authToken (Netscape cookies.txt, Cookie header, or token)
- * @returns Headers instance
- */
-let lastAuthTokenRaw: string | undefined;
-let lastAuthTokenCookie = "";
-
-function getMemoizedCookieHeader(authToken: string): string {
-  if (authToken !== lastAuthTokenRaw) {
-    lastAuthTokenRaw = authToken;
-    lastAuthTokenCookie = parseCookieInput(authToken);
-  }
-  return lastAuthTokenCookie;
-}
-
-export function getRequestHeaders(options: Options): Headers {
-  ensureSignedCachesForToken(options.authToken);
-  const headers = new Headers();
-  headers.set("Accept", "application/json");
-  headers.set("Accept-Charset", "utf-8");
-  headers.set("User-Agent", userAgent);
-  headers.set("Cookie", getMemoizedCookieHeader(options.authToken));
-  return headers;
-}
-
-function getHtmlHeaders(baseHeaders: Headers): Headers {
-  const h = new Headers(baseHeaders);
-  h.set(
-    "Accept",
-    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-  );
-  return h;
-}
-
-function getRscHeaders(baseHeaders: Headers): Headers {
-  const h = new Headers(baseHeaders);
-  h.set("RSC", "1");
-  h.set("Accept", "text/x-component");
-  return h;
-}
-
 let actionIdsLoadPromise: Promise<void> | undefined;
 let actionIdsLoadedFolder: string | undefined;
 let activeWebStateStore: LibraryStateStore | undefined;
@@ -258,7 +135,8 @@ const inFlightActionIdLookups = new Map<string, Promise<string>>();
  */
 export function setWebStateStore(store?: LibraryStateStore): void {
   activeWebStateStore = store;
-  if (store && actionIdsLoadedFolder !== store.downloadFolder) {
+  const resolvedStoreDir = store ? resolve(store.downloadFolder) : undefined;
+  if (resolvedStoreDir && actionIdsLoadedFolder !== resolvedStoreDir) {
     actionIdsLoadPromise = undefined;
     actionIdsLoadedFolder = undefined;
   }
@@ -266,11 +144,10 @@ export function setWebStateStore(store?: LibraryStateStore): void {
 
 async function ensureActionIdsLoaded(options: Options): Promise<void> {
   if (!options.downloadFolder) return;
-  if (
-    !actionIdsLoadPromise || actionIdsLoadedFolder !== options.downloadFolder
-  ) {
+  const normFolder = resolve(options.downloadFolder);
+  if (!actionIdsLoadPromise || actionIdsLoadedFolder !== normFolder) {
     const loadGen = actionCacheGeneration;
-    actionIdsLoadedFolder = options.downloadFolder;
+    actionIdsLoadedFolder = normFolder;
     actionIdsLoadPromise = (async () => {
       try {
         let saved: unknown;
@@ -281,10 +158,7 @@ async function ensureActionIdsLoaded(options: Options): Promise<void> {
           }
         }
         if (!saved) {
-          saved = await readJsonFile(
-            options.downloadFolder,
-            "actionIds.json",
-          );
+          saved = await readJsonFile(normFolder, "actionIds.json");
         }
         if (
           actionCacheGeneration === loadGen &&
@@ -328,166 +202,6 @@ async function persistActionIds(options: Options): Promise<void> {
   );
 }
 
-/**
- * Dynamically discovers a Next.js Server Action ID (`createServerReference`) from the page's client chunks.
- */
-async function resolveNextActionId(
-  actionName: string,
-  pagePath: string,
-  options: Options,
-  signal?: AbortSignal,
-): Promise<string> {
-  if (signal?.aborted) {
-    throw signal.reason ?? new DOMException("Aborted", "AbortError");
-  }
-  await ensureActionIdsLoaded(options);
-  const cached = nextActionIdCache.get(actionName);
-  if (cached) return cached;
-
-  const routeKey = pagePath.startsWith("/home/library/")
-    ? "/home/library/[id]"
-    : pagePath;
-  const lookupKey = `${routeKey}::${actionName}`;
-  const waitWithCallerAbort = (promise: Promise<string>): Promise<string> => {
-    if (!signal) return promise;
-    return new Promise<string>((resolvePromise, rejectPromise) => {
-      if (signal.aborted) {
-        rejectPromise(
-          signal.reason ?? new DOMException("Aborted", "AbortError"),
-        );
-        return;
-      }
-      const onAbort = () =>
-        rejectPromise(
-          signal.reason ?? new DOMException("Aborted", "AbortError"),
-        );
-      signal.addEventListener("abort", onAbort, { once: true });
-      promise.then(
-        (v) => {
-          signal.removeEventListener("abort", onAbort);
-          resolvePromise(v);
-        },
-        (e) => {
-          signal.removeEventListener("abort", onAbort);
-          rejectPromise(e);
-        },
-      );
-    });
-  };
-
-  const inFlight = inFlightActionIdLookups.get(lookupKey);
-  if (inFlight) return waitWithCallerAbort(inFlight);
-
-  // Isolate shared chunk discovery from any individual caller's AbortSignal
-  const lookupPromise = (async () => {
-    for (let genRetry = 0; genRetry < 2; genRetry++) {
-      const startGen = actionCacheGeneration;
-      const scanChunks = async (
-        paths: string[],
-      ): Promise<string | undefined> => {
-        const BATCH_SIZE = 6;
-        let discoveredNew = false;
-        for (let i = 0; i < paths.length; i += BATCH_SIZE) {
-          if (actionCacheGeneration !== startGen) return undefined;
-          const batch = paths.slice(i, i + BATCH_SIZE);
-          const texts = await Promise.all(
-            batch.map((chPath) => {
-              let p = chunkTextCache.get(chPath);
-              if (!p) {
-                p = fetchWithRetry(`${BASE_URL}${chPath}`, {
-                  headers: { "User-Agent": userAgent },
-                }).then(async (r) => {
-                  if (r.ok) return await r.text();
-                  await r.body?.cancel().catch(() => {});
-                  chunkTextCache.delete(chPath);
-                  return "";
-                }).catch(() => {
-                  chunkTextCache.delete(chPath);
-                  return "";
-                });
-                chunkTextCache.set(chPath, p);
-              }
-              return p;
-            }),
-          );
-          if (actionCacheGeneration !== startGen) return undefined;
-
-          for (const js of texts) {
-            for (
-              const m of js.matchAll(
-                /createServerReference\)?\(\s*["']([a-f0-9]+)["']\s*,[\s\S]{0,200}?,\s*["']([^"']+)["']\s*\)/g,
-              )
-            ) {
-              if (nextActionIdCache.get(m[2]) !== m[1]) {
-                nextActionIdCache.set(m[2], m[1]);
-                discoveredNew = true;
-              }
-            }
-            const cachedAfterScan = nextActionIdCache.get(actionName);
-            if (cachedAfterScan) {
-              if (discoveredNew) await persistActionIds(options);
-              if (chunkTextCache.size > 64) chunkTextCache.clear();
-              return cachedAfterScan;
-            }
-          }
-        }
-        if (discoveredNew) {
-          await persistActionIds(options);
-        }
-        return nextActionIdCache.get(actionName);
-      };
-
-      const scanned = new Set<string>();
-      const initialPaths = knownChunkPathsByRoute.get(routeKey) ?? [];
-      if (initialPaths.length > 0) {
-        const found = await scanChunks(initialPaths);
-        if (found) return found;
-        if (actionCacheGeneration !== startGen) continue;
-        for (const p of initialPaths) scanned.add(p);
-      }
-
-      // Fallback to fetching full HTML once if chunks weren't cached yet or came from a partial RSC Flight payload
-      const pageResp = await fetchWithRetry(`${BASE_URL}${pagePath}`, {
-        headers: getHtmlHeaders(getRequestHeaders(options)),
-      });
-      if (!pageResp.ok) {
-        await pageResp.body?.cancel().catch(() => {});
-        throw new Error(
-          `Failed to load ${pagePath} to discover ${actionName}: HTTP ${pageResp.status}`,
-        );
-      }
-      const html = await pageResp.text();
-      if (actionCacheGeneration !== startGen) continue;
-      const allPaths = registerChunkPaths(routeKey, html);
-      const remainingPaths = allPaths.filter((p) => !scanned.has(p));
-      if (remainingPaths.length > 0) {
-        const found = await scanChunks(remainingPaths);
-        if (found) return found;
-        if (actionCacheGeneration !== startGen) continue;
-      }
-      break;
-    }
-
-    throw new Error(
-      `Could not locate Next.js Server Action "${actionName}" in ${pagePath} client bundles`,
-    );
-  })().finally(() => {
-    if (inFlightActionIdLookups.get(lookupKey) === lookupPromise) {
-      inFlightActionIdLookups.delete(lookupKey);
-    }
-  });
-
-  inFlightActionIdLookups.set(lookupKey, lookupPromise);
-  return waitWithCallerAbort(lookupPromise);
-}
-
-function normalizeApiPlatform(raw?: string): Platform {
-  const lower = raw?.toLowerCase();
-  if (lower === "win") return Platform.Windows;
-  if (lower === "osx") return Platform.MAC;
-  return (lower ?? Platform.Other) as Platform;
-}
-
 let inFlight409Invalidation: Promise<void> | undefined;
 let actionCacheGeneration = 0;
 const invalidatedActionIds = new Set<string>();
@@ -497,7 +211,6 @@ function invalidateActionCachesOn409(
   actionName?: string,
   staleActionId?: string,
 ): Promise<void> {
-  // Skip invalidation if another concurrent worker already refreshed or invalidated this stale ID
   if (
     staleActionId &&
     (invalidatedActionIds.has(staleActionId) ||
@@ -508,12 +221,13 @@ function invalidateActionCachesOn409(
     return inFlight409Invalidation ?? Promise.resolve();
   }
   if (inFlight409Invalidation) return inFlight409Invalidation;
+  if (invalidatedActionIds.size > 32) invalidatedActionIds.clear();
   if (staleActionId) invalidatedActionIds.add(staleActionId);
   actionCacheGeneration++;
   inFlight409Invalidation = (async () => {
     try {
       nextActionIdCache.clear();
-      chunkTextCache.clear();
+      scannedChunkUrls.clear();
       knownChunkPathsByRoute.clear();
       inFlightActionIdLookups.clear();
       actionIdsLoadPromise = Promise.resolve();
@@ -533,6 +247,132 @@ function invalidateActionCachesOn409(
     }
   })();
   return inFlight409Invalidation;
+}
+
+/**
+ * Dynamically discovers a Next.js Server Action ID (`createServerReference`) from the page's client chunks.
+ * Discards raw JS text immediately after scanning to avoid retaining 10-30 MB in memory.
+ */
+async function resolveNextActionId(
+  actionName: string,
+  pagePath: string,
+  options: Options,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
+  await ensureActionIdsLoaded(options);
+  const cached = nextActionIdCache.get(actionName);
+  if (cached) return cached;
+
+  const routeKey = pagePath.startsWith("/home/library/")
+    ? "/home/library/[id]"
+    : pagePath;
+  const lookupKey = `${routeKey}::${actionName}`;
+
+  const inFlight = inFlightActionIdLookups.get(lookupKey);
+  if (inFlight) return waitWithCallerAbort(inFlight, signal);
+
+  const lookupPromise = (async () => {
+    for (let genRetry = 0; genRetry < 2; genRetry++) {
+      const startGen = actionCacheGeneration;
+      const scanChunks = async (
+        paths: string[],
+      ): Promise<string | undefined> => {
+        const BATCH_SIZE = 6;
+        let discoveredNew = false;
+        const unscanned = paths.filter((p) => !scannedChunkUrls.has(p));
+        for (let i = 0; i < unscanned.length; i += BATCH_SIZE) {
+          if (actionCacheGeneration !== startGen) return undefined;
+          const batch = unscanned.slice(i, i + BATCH_SIZE);
+          const texts = await Promise.all(
+            batch.map(async (chPath) => {
+              try {
+                const r = await fetchWithRetry(`${BASE_URL}${chPath}`, {
+                  headers: { "User-Agent": userAgent },
+                });
+                if (r.ok) {
+                  const js = await r.text();
+                  scannedChunkUrls.add(chPath);
+                  return js;
+                }
+                await r.body?.cancel().catch(() => {});
+              } catch {
+                // ignore transient chunk fetch failure
+              }
+              return "";
+            }),
+          );
+          if (actionCacheGeneration !== startGen) return undefined;
+
+          for (const js of texts) {
+            if (!js) continue;
+            for (
+              const m of js.matchAll(
+                /createServerReference\)?\(\s*["']([a-f0-9]+)["']\s*,[\s\S]{0,200}?,\s*["']([^"']+)["']\s*\)/g,
+              )
+            ) {
+              if (nextActionIdCache.get(m[2]) !== m[1]) {
+                nextActionIdCache.set(m[2], m[1]);
+                discoveredNew = true;
+              }
+            }
+            const cachedAfterScan = nextActionIdCache.get(actionName);
+            if (cachedAfterScan) {
+              if (discoveredNew) await persistActionIds(options);
+              return cachedAfterScan;
+            }
+          }
+        }
+        if (discoveredNew) {
+          await persistActionIds(options);
+        }
+        return nextActionIdCache.get(actionName);
+      };
+
+      const initialPaths = knownChunkPathsByRoute.get(routeKey) ?? [];
+      if (initialPaths.length > 0) {
+        const found = await scanChunks(initialPaths);
+        if (found) return found;
+        if (actionCacheGeneration !== startGen) continue;
+      }
+
+      const pageResp = await fetchWithRetry(`${BASE_URL}${pagePath}`, {
+        headers: getHtmlHeaders(getRequestHeaders(options)),
+      });
+      await assertAuthenticatedResponse(
+        pageResp,
+        `Page ${pagePath} for ${actionName}`,
+      );
+      if (!pageResp.ok) {
+        await pageResp.body?.cancel().catch(() => {});
+        throw new Error(
+          `Failed to load ${pagePath} to discover ${actionName}: HTTP ${pageResp.status}`,
+        );
+      }
+      const html = await pageResp.text();
+      if (actionCacheGeneration !== startGen) continue;
+      const allPaths = registerChunkPaths(routeKey, html);
+      if (allPaths.length > 0) {
+        const found = await scanChunks(allPaths);
+        if (found) return found;
+        if (actionCacheGeneration !== startGen) continue;
+      }
+      break;
+    }
+
+    throw new Error(
+      `Could not locate Next.js Server Action "${actionName}" in ${pagePath} client bundles`,
+    );
+  })().finally(() => {
+    if (inFlightActionIdLookups.get(lookupKey) === lookupPromise) {
+      inFlightActionIdLookups.delete(lookupKey);
+    }
+  });
+
+  inFlightActionIdLookups.set(lookupKey, lookupPromise);
+  return waitWithCallerAbort(lookupPromise, signal);
 }
 
 async function executeServerActionRsc(
@@ -571,23 +411,7 @@ async function executeServerActionRsc(
       continue;
     }
 
-    if (resp.status === 401 || resp.status === 403) {
-      await resp.body?.cancel().catch(() => {});
-      throw new AuthError(
-        `${errorLabel} unauthorized: HTTP ${resp.status} ${resp.statusText}`,
-      );
-    }
-
-    const redirectHdr = resp.headers.get("x-nextjs-redirect") ?? "";
-    if (
-      (resp.url && /\/login\b/i.test(resp.url)) ||
-      /\/login\b/i.test(redirectHdr)
-    ) {
-      await resp.body?.cancel().catch(() => {});
-      throw new AuthError(
-        `${errorLabel} redirected to login — Humble Bundle session expired`,
-      );
-    }
+    await assertAuthenticatedResponse(resp, errorLabel);
 
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
@@ -603,10 +427,6 @@ async function executeServerActionRsc(
   throw new Error(`${errorLabel} failed after retry`);
 }
 
-/**
- * Invokes a Next.js Server Action on `pagePath`, automatically handling deployment skew (`HTTP 409`)
- * by re-discovering the fresh action ID once if needed.
- */
 async function invokeNextServerAction<T = unknown>(
   actionName: string,
   pagePath: string,
@@ -634,72 +454,6 @@ async function invokeNextServerAction<T = unknown>(
     }
   }
   throw new Error(`Empty response from Server Action ${actionName}`);
-}
-
-interface RawDownloadStruct {
-  id?: string;
-  arch?: string | null;
-  fileSize?: number | null;
-  md5?: string | null;
-  sha1?: string | null;
-  name?: string | null;
-  size?: string | null;
-  timestamp?: number | null;
-  small?: number | null;
-  uploadedAt?: string | null;
-  externalLink?: string | null;
-  url?: {
-    web?: string | null;
-    bittorrent?: string | null;
-  } | null;
-}
-
-interface RawPlatformDownload {
-  id?: string;
-  key?: string;
-  desktopAppOnly?: boolean;
-  downloadIdentifier?: string | null;
-  downloadVersionNumber?: number | null;
-  platform?: string;
-  downloadStruct?: RawDownloadStruct[];
-  updatedAt?: string | null;
-  createdAt?: string | null;
-}
-
-interface RawDownloadEntitlement {
-  id?: string;
-  title?: string;
-  type?: string | null;
-  publisher?: string | null;
-  icon?: string | null;
-  customCtaLabel?: string | null;
-  customCtaUrl?: string | null;
-  signedUrls?: unknown;
-  downloads?: RawPlatformDownload[];
-}
-
-interface RawKeyEntitlement {
-  id?: string;
-  title?: string;
-  redeemedAt?: string | null;
-  expired?: boolean;
-  redemptionData?: Record<string, unknown> | null;
-}
-
-interface RawLibraryItem {
-  id: string;
-  productEntitlementId?: string | null;
-  title: string;
-  subTitle?: string | null;
-  itemType?: string | null;
-  type?: string | null;
-  deliveryMethods?: string[] | null;
-  choiceDate?: string | null;
-  releaseDate?: string | null;
-  entitlements?: {
-    keys?: RawKeyEntitlement[];
-    downloads?: RawDownloadEntitlement[];
-  };
 }
 
 function encodeLibraryKeyPath(gameKey: string): string {
@@ -731,10 +485,6 @@ async function decodeRscOrHtmlResponse(
   return extractFlightBytesFromHtml(html);
 }
 
-/**
- * Fetches `/home/library` and extracts `UserLibrary` props (`vaultItems` and `bundleItems`).
- * Verifies authentication if the library payload is absent.
- */
 async function fetchUserLibraryProps(
   options: Options,
 ): Promise<RawUserLibraryProps> {
@@ -742,20 +492,15 @@ async function fetchUserLibraryProps(
   const response = await fetchWithRetry(`${BASE_URL}${LIBRARY_PATH}`, {
     headers,
   });
+  await assertAuthenticatedResponse(response, "Humble Library");
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
-    if (response.status === 401 || response.status === 403) {
-      throw new AuthError(
-        `Failed to fetch Humble Library: HTTP ${response.status} ${response.statusText}. Please verify your cookie.txt / auth token.`,
-      );
-    }
     throw new Error(
       `Failed to fetch Humble Library: HTTP ${response.status} ${response.statusText}. Please verify your cookie.txt / auth token.`,
     );
   }
 
   const flightBytes = await decodeRscOrHtmlResponse(response, LIBRARY_PATH);
-
   const rows = parseRscStream(flightBytes);
   for (const [, rowVal] of rows) {
     const found = findObjectWithKeys(rowVal, ["vaultItems", "bundleItems"]);
@@ -764,7 +509,6 @@ async function fetchUserLibraryProps(
     }
   }
 
-  // Check session-status to produce a clear authentication error message
   const statusResp = await fetchWithRetry(
     `${BASE_URL}/api/auth/session-status`,
     { headers: getRequestHeaders(options) },
@@ -831,75 +575,6 @@ export async function checkAuthStatus(
   }
 }
 
-function slugifyMachineName(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "") || "item";
-}
-
-function inferPublisherFromBundleTitle(
-  bundleTitle: string,
-): string | undefined {
-  const byMatch = bundleTitle.match(/\s+by\s+([^()[\]]+)$/i);
-  return byMatch?.[1]?.trim() || undefined;
-}
-
-/**
- * Extracts a valid 3-level `signedUrls` map (`subproductMachineName -> downloadKey -> relPath -> url`)
- * embedded inline on a `userLibraryItem` download entitlement, when present.
- */
-export function extractInlineSignedUrls(
-  raw: unknown,
-): CachedSignedMap | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const rec = raw as Record<string, unknown>;
-  const candidateMap = rec.signedUrls && typeof rec.signedUrls === "object" &&
-      !Array.isArray(rec.signedUrls)
-    ? (rec.signedUrls as Record<string, unknown>)
-    : rec;
-
-  const validated: Record<string, Record<string, Record<string, string>>> = {};
-  let urlCount = 0;
-
-  for (const [subKey, dlGroup] of Object.entries(candidateMap)) {
-    if (!dlGroup || typeof dlGroup !== "object" || Array.isArray(dlGroup)) {
-      continue;
-    }
-    const subOut: Record<string, Record<string, string>> = {};
-    for (
-      const [dlKey, files] of Object.entries(dlGroup as Record<string, unknown>)
-    ) {
-      if (!files || typeof files !== "object" || Array.isArray(files)) continue;
-      const filesOut: Record<string, string> = {};
-      for (
-        const [rel, signed] of Object.entries(files as Record<string, unknown>)
-      ) {
-        if (typeof signed === "string" && /^https?:\/\//i.test(signed)) {
-          filesOut[rel] = signed;
-          urlCount++;
-        }
-      }
-      if (Object.keys(filesOut).length > 0) {
-        subOut[dlKey] = filesOut;
-      }
-    }
-    if (Object.keys(subOut).length > 0) {
-      validated[subKey] = subOut;
-    }
-  }
-
-  if (urlCount === 0) return undefined;
-
-  const now = Date.now();
-  const rawExp = typeof rec.expiresAt === "string"
-    ? Date.parse(rec.expiresAt)
-    : NaN;
-  const expiresAtMs = Number.isFinite(rawExp) ? rawExp : now + 30 * 60_000;
-
-  return { signedUrls: validated, expiresAtMs };
-}
-
 function seedInlineSignedUrlsCache(
   entitlementId: string | undefined,
   rawSignedUrls: unknown,
@@ -914,204 +589,19 @@ function seedInlineSignedUrlsCache(
   entitlementSignedUrlsCache.set(entitlementId, Promise.resolve(extracted));
 }
 
-/**
- * Maps a Next.js `userLibraryItem` from `/home/library/<id>` into the canonical `Bundle` structure.
- */
 export function convertLibraryItemToBundle(
   gameKey: string,
   item: RawLibraryItem,
 ): Bundle {
-  const inferredPublisher = inferPublisherFromBundleTitle(item.title);
-  const subproducts: SubProduct[] = [];
-  let earliestCreatedMs = Infinity;
-
-  for (const ent of item.entitlements?.downloads ?? []) {
-    seedInlineSignedUrlsCache(ent.id, ent.signedUrls);
-    const rawDownloads = ent.downloads ?? [];
-    const firstKey = rawDownloads[0]?.key ?? "";
-    const derivedSubProductMachine = firstKey
-      ? firstKey.replace(
-        /_(ebook|audio|video|windows|win|mac|osx|linux|android|asmjs|comedy|other)$/i,
-        "",
-      )
-      : slugifyMachineName(ent.title ?? ent.id ?? "item");
-
-    const mappedDownloads: BundleDownload[] = [];
-    for (const dl of rawDownloads) {
-      for (const ts of [dl.createdAt, dl.updatedAt]) {
-        if (ts) {
-          const ms = Date.parse(ts);
-          if (!isNaN(ms) && ms < earliestCreatedMs) earliestCreatedMs = ms;
-        }
-      }
-
-      const mappedStructs: DownloadStruct[] = (dl.downloadStruct ?? []).map(
-        (st) => ({
-          sha1: st.sha1 ?? undefined,
-          md5: st.md5 ?? undefined,
-          name: st.name ?? undefined,
-          human_size: st.size ?? "",
-          file_size: st.fileSize ?? undefined,
-          small: st.small ?? undefined,
-          timestamp: st.timestamp ?? undefined,
-          uploaded_at: st.uploadedAt ?? undefined,
-          external_link: st.externalLink ??
-            (!st.url?.web && ent.customCtaUrl ? ent.customCtaUrl : undefined),
-          arch: st.arch ?? undefined,
-          url: st.url?.web
-            ? {
-              web: st.url.web,
-              ...(st.url.bittorrent ? { bittorrent: st.url.bittorrent } : {}),
-            }
-            : undefined,
-        }),
-      );
-
-      // Surface external-link-only items when downloadStruct is empty
-      if (mappedStructs.length === 0 && ent.customCtaUrl) {
-        mappedStructs.push({
-          name: ent.customCtaLabel || "External Link",
-          human_size: "",
-          external_link: ent.customCtaUrl,
-        });
-      }
-
-      mappedDownloads.push({
-        desktop_app_only: Boolean(dl.desktopAppOnly),
-        machine_name: dl.key ?? derivedSubProductMachine,
-        download_struct: mappedStructs,
-        options_dict: null,
-        download_identifier: dl.downloadIdentifier ?? null,
-        platform: normalizeApiPlatform(dl.platform),
-        download_version_number: dl.downloadVersionNumber ?? null,
-      });
-    }
-
-    // Surface external-link-only items even when rawDownloads itself is empty
-    if (mappedDownloads.length === 0 && ent.customCtaUrl) {
-      mappedDownloads.push({
-        desktop_app_only: false,
-        machine_name: derivedSubProductMachine,
-        download_struct: [
-          {
-            name: ent.customCtaLabel || "External Link",
-            human_size: "",
-            external_link: ent.customCtaUrl,
-          },
-        ],
-        options_dict: null,
-        download_identifier: null,
-        platform: Platform.Other,
-        download_version_number: null,
-      });
-    }
-
-    const pubName = ent.publisher || inferredPublisher || "";
-    subproducts.push({
-      entitlement_id: ent.id,
-      machine_name: derivedSubProductMachine,
-      url: "",
-      downloads: mappedDownloads,
-      library_family_name: null,
-      payee: {
-        human_name: pubName,
-        machine_name: pubName ? slugifyMachineName(pubName) : "",
-      },
-      human_name: ent.title ?? derivedSubProductMachine,
-      custom_download_page_box_css: null,
-      custom_download_page_box_html: null,
-      icon: ent.icon ?? null,
-    });
-  }
-
-  const unredeemedKeyItems: { human_name: string }[] = [];
-  for (const k of item.entitlements?.keys ?? []) {
-    const rec = k.redemptionData ?? {};
-    const hasKeyVal = Boolean(
-      k.redeemedAt || rec.keyValue || rec.keyFormatted || rec.redeemed_key_val,
-    );
-    if (!hasKeyVal && !k.expired && k.title) {
-      unredeemedKeyItems.push({ human_name: k.title });
-    }
-  }
-
-  const createdIso = item.choiceDate ||
-    item.releaseDate ||
-    (Number.isFinite(earliestCreatedMs)
-      ? new Date(earliestCreatedMs).toISOString()
-      : "");
-  const updatedIso = (item as unknown as { updatedAt?: string }).updatedAt ||
-    undefined;
-  const nowIso = new Date().toISOString();
-
-  return {
-    amount_spent: 0,
-    product: {
-      category: item.type === "subscriptioncontent" ||
-          item.itemType === "entitlement-group"
-        ? Category.Subscriptioncontent
-        : Category.Bundle,
-      machine_name: slugifyMachineName(item.title),
-      empty_tpkds: unredeemedKeyItems,
-      post_purchase_text: "",
-      human_name: item.title,
-      partial_gift_enabled: false,
-    },
-    gamekey: gameKey,
-    uid: item.id,
-    created: createdIso,
-    ...(updatedIso ? { updated_at: updatedIso } : {}),
-    synced_at: nowIso,
-    missed_credit: null,
-    subproducts,
-    total_choices: 0,
-    choices_remaining: 0,
-    currency: null,
-    is_giftee: false,
-    claimed: true,
-    total: 0,
-    path_ids: [],
-  };
+  return mapLibraryItemToBundle(gameKey, item, (entId, rawSigned) => {
+    seedInlineSignedUrlsCache(entId, rawSigned);
+  });
 }
 
 /**
  * Fetches order details for an individual bundle (`productEntitlementId` on `/home/library/<id>`
  * or `group/<id>` on `/home/library/group/<id>`).
- * Supports JSON responses as fallback for unit tests.
- *
- * @param baseUrl Base Humble Bundle URL
- * @param gameKey Bundle productEntitlementId, `group/<id>`, or legacy gamekey
- * @param headers HTTP headers with auth session
- * @returns Bundle order details
  */
-/**
- * Detects Next.js App Router soft-404 RSC Flight rows (e.g.
- * `E{"digest":"NEXT_HTTP_ERROR_FALLBACK;404"}` or `NEXT_NOT_FOUND`)
- * returned with HTTP 200 on `/home/library/<missing-or-legacy-key>`.
- */
-export function isNextJsSoft404(rows: Map<string, unknown>): boolean {
-  for (const [, val] of rows) {
-    if (typeof val === "string") {
-      if (
-        val.includes("NEXT_HTTP_ERROR_FALLBACK;404") ||
-        val.includes("NEXT_NOT_FOUND")
-      ) {
-        return true;
-      }
-    } else if (val && typeof val === "object") {
-      const digest = (val as { digest?: unknown }).digest;
-      if (
-        typeof digest === "string" &&
-        (digest.includes("NEXT_HTTP_ERROR_FALLBACK;404") ||
-          digest.includes("NEXT_NOT_FOUND"))
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 export async function fetchBundleDetails(
   baseUrl: string,
   gameKey: string,
@@ -1122,7 +612,6 @@ export async function fetchBundleDetails(
   const maxParseAttempts = 4;
 
   for (let attempt = 1; attempt <= maxParseAttempts; attempt++) {
-    // Switch to full HTML on attempt 2 (instead of burning 3 RSC retries) when RSC payload omits details
     const reqHeaders = attempt === 1 || attempt === 3
       ? getRscHeaders(headers)
       : getHtmlHeaders(headers);
@@ -1130,13 +619,9 @@ export async function fetchBundleDetails(
       `${baseUrl}${itemPath}`,
       { headers: reqHeaders, signal },
     );
+    await assertAuthenticatedResponse(response, `Bundle ${gameKey}`);
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
-      if (response.status === 401 || response.status === 403) {
-        throw new AuthError(
-          `Authentication failed fetching bundle ${gameKey}: HTTP ${response.status} ${response.statusText}`,
-        );
-      }
       throw new Error(
         `Failed to fetch bundle details for ${gameKey}: HTTP ${response.status} ${response.statusText}`,
       );
@@ -1147,23 +632,10 @@ export async function fetchBundleDetails(
       return await response.json();
     }
 
-    // Fail fast without sleeping if redirected to /login (unauthenticated or expired session)
-    const nextRedirect = response.headers.get("x-nextjs-redirect") ?? "";
-    if (
-      (response.url && /\/login\b/i.test(response.url)) ||
-      /\/login\b/i.test(nextRedirect)
-    ) {
-      await response.body?.cancel().catch(() => {});
-      throw new AuthError(
-        `Session redirected to login while fetching ${itemPath}`,
-      );
-    }
-
     const flightBytes = await decodeRscOrHtmlResponse(
       response,
       "/home/library/[id]",
     );
-
     const rows = parseRscStream(flightBytes);
     for (const [, rowVal] of rows) {
       const found = findObjectWithKeys(rowVal, ["userLibraryItem"]);
@@ -1178,7 +650,6 @@ export async function fetchBundleDetails(
       }
     }
 
-    // Fail fast on Next.js soft-404 instead of burning 4 retries with backoff
     if (isNextJsSoft404(rows)) {
       throw new Error(
         `Failed to fetch bundle details for ${gameKey}: HTTP 404 Not Found`,
@@ -1204,7 +675,6 @@ interface SignedUrlActionResult {
   };
 }
 
-// Micro-batch queue for signing multiple bundle entitlements in a single Server Action call
 interface SignedBatchCallbacks {
   resolve: (val: CachedSignedMap) => void;
   reject: (err: unknown) => void;
@@ -1226,12 +696,9 @@ function parseSignedBatchResult(
     throw new Error(formatError(res));
   }
   const now = Date.now();
-  const parsedExp = res.data.expiresAt
-    ? Date.parse(res.data.expiresAt)
-    : now + 3600_000;
-  const expiresAtMs = Number.isFinite(parsedExp)
-    ? Math.max(parsedExp, now + 6 * 60_000)
-    : now + 3600_000;
+  const parsedExp = res.data.expiresAt ? Date.parse(res.data.expiresAt) : NaN;
+  // Never inflate a server-returned near-expiry/past timestamp into a fake 6-min fresh window
+  const expiresAtMs = Number.isFinite(parsedExp) ? parsedExp : now + 3600_000;
   return {
     signedUrls: res.data.signedUrls,
     expiresAtMs,
@@ -1259,7 +726,6 @@ function flushSignedBatch(
       }
     })
     .catch(async (err) => {
-      // Single-item fallback if a multi-item signing batch failed (so 1 revoked entitlement doesn't fail 24 siblings)
       if (ids.length > 1 && !(err instanceof AuthError)) {
         await Promise.all(
           entries.map(async ([singleId, callbacks]) => {
@@ -1309,8 +775,6 @@ function enqueueSignedBatchItem(
   }
 }
 
-const MAX_SIGNED_URL_CACHE_ENTRIES = 2000;
-
 function getOrRefreshCachedSignedMap(
   cache: Map<string, Promise<CachedSignedMap>>,
   key: string,
@@ -1328,28 +792,31 @@ function getOrRefreshCachedSignedMap(
   } else {
     const existing = cache.get(key);
     if (existing) {
-      return existing.then((cached) => {
-        if (cached.expiresAtMs > Date.now() + 5 * 60_000) {
-          return cached;
-        }
-        if (cache.get(key) !== existing) {
+      return waitWithCallerAbort(
+        existing.then((cached) => {
+          if (cached.expiresAtMs > Date.now() + 5 * 60_000) {
+            return cached;
+          }
+          if (cache.get(key) !== existing) {
+            return getOrRefreshCachedSignedMap(
+              cache,
+              key,
+              false,
+              startFetch,
+              signal,
+            );
+          }
+          cache.delete(key);
           return getOrRefreshCachedSignedMap(
             cache,
             key,
-            false,
+            true,
             startFetch,
             signal,
           );
-        }
-        cache.delete(key);
-        return getOrRefreshCachedSignedMap(
-          cache,
-          key,
-          true,
-          startFetch,
-          signal,
-        );
-      });
+        }),
+        signal,
+      );
     }
   }
   if (cache.size >= MAX_SIGNED_URL_CACHE_ENTRIES) {
@@ -1363,22 +830,7 @@ function getOrRefreshCachedSignedMap(
       cache.delete(key);
     }
   });
-  if (!signal) return promise;
-  return new Promise<CachedSignedMap>((resolve, reject) => {
-    const onAbort = () =>
-      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (val) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(val);
-      },
-      (err) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
+  return waitWithCallerAbort(promise, signal);
 }
 
 function fetchEntitlementSignedMap(
@@ -1393,41 +845,39 @@ function fetchEntitlementSignedMap(
     entitlementId,
     forceRefresh,
     () =>
-      new Promise<CachedSignedMap>(
-        (resolvePromise, rejectPromise) => {
-          const flush = (b: PendingSignedBatch) => {
-            pendingEntitlementBatches.delete(gameKey);
-            flushSignedBatch(
-              b,
-              "getSignedUrlsForEntitlements",
-              encodeLibraryKeyPath(gameKey),
-              (res) =>
-                `Unable to sign bundle download URLs (${
-                  res?.code ?? "unknown error"
-                })`,
-            );
-          };
-
-          let batch = pendingEntitlementBatches.get(gameKey);
-          if (!batch) {
-            const newBatch: PendingSignedBatch = {
-              options,
-              items: new Map(),
-              timer: createBatchTimer(() => flush(newBatch)),
-            };
-            pendingEntitlementBatches.set(gameKey, newBatch);
-            batch = newBatch;
-          }
-
-          enqueueSignedBatchItem(
-            batch,
-            entitlementId,
-            resolvePromise,
-            rejectPromise,
-            () => flush(batch!),
+      new Promise<CachedSignedMap>((resolvePromise, rejectPromise) => {
+        const flush = (b: PendingSignedBatch) => {
+          pendingEntitlementBatches.delete(gameKey);
+          flushSignedBatch(
+            b,
+            "getSignedUrlsForEntitlements",
+            encodeLibraryKeyPath(gameKey),
+            (res) =>
+              `Unable to sign bundle download URLs (${
+                res?.code ?? "unknown error"
+              })`,
           );
-        },
-      ),
+        };
+
+        let batch = pendingEntitlementBatches.get(gameKey);
+        if (!batch) {
+          const newBatch: PendingSignedBatch = {
+            options,
+            items: new Map(),
+            timer: createBatchTimer(() => flush(newBatch)),
+          };
+          pendingEntitlementBatches.set(gameKey, newBatch);
+          batch = newBatch;
+        }
+
+        enqueueSignedBatchItem(
+          batch,
+          entitlementId,
+          resolvePromise,
+          rejectPromise,
+          () => flush(batch!),
+        );
+      }),
     signal,
   );
 }
@@ -1458,11 +908,9 @@ function lookupSignedUrlInMap(
     return undefined;
   };
 
-  // 1. Direct match on subproductMachineName
   const direct = tryDownloadGroup(signedUrls[subproductMachineName]);
   if (direct) return direct;
 
-  // 2. If downloadKey is known, match specifically on downloadKey across the batch
   if (downloadKey) {
     for (const dlGroup of Object.values(signedUrls)) {
       const files = dlGroup?.[downloadKey];
@@ -1474,8 +922,6 @@ function lookupSignedUrlInMap(
     }
   }
 
-  // 3. Single-subproduct fallback only — never scan across unrelated subproducts in a multi-item batch,
-  // which could collide on generic filenames like `bonus.pdf` or `soundtrack.zip`.
   const entries = Object.values(signedUrls);
   if (entries.length === 1) {
     return tryDownloadGroup(entries[0]);
@@ -1485,13 +931,7 @@ function lookupSignedUrlInMap(
 
 /**
  * Signs or refreshes a bundle item's download URL via `getSignedUrlsForEntitlements`,
- * falling back to re-querying bundle details when needed.
- *
- * @param download Target download item
- * @param options Runtime options containing authToken
- * @param forceRefresh Bypass any cached signed URL
- * @param signal Optional AbortSignal to bail immediately on cancellation
- * @returns Fresh signed URL
+ * falling back to single-item signing or re-querying bundle details when needed.
  */
 export async function refreshDownloadUrl(
   download: DownloadInfo,
@@ -1521,6 +961,31 @@ export async function refreshDownloadUrl(
     if (signed) {
       return new URL(signed);
     }
+    // Single-item retry if a multi-item batch returned keys under an unexpected subproduct alias
+    if (Object.keys(cachedMap.signedUrls).length > 1) {
+      try {
+        const singleRes = await invokeNextServerAction<SignedUrlActionResult>(
+          "getSignedUrlsForEntitlements",
+          encodeLibraryKeyPath(download.gameKey),
+          [[download.entitlementId]],
+          options,
+          signal,
+        );
+        const singleMap = parseSignedBatchResult(
+          singleRes,
+          (r) => `Unable to sign single entitlement (${r?.code ?? "unknown"})`,
+        );
+        const singleSigned = lookupSignedUrlInMap(
+          singleMap.signedUrls,
+          download.machineName,
+          download.downloadKey,
+          relFile,
+        );
+        if (singleSigned) return new URL(singleSigned);
+      } catch (err) {
+        if (err instanceof AuthError) throw err;
+      }
+    }
   }
 
   const isLegacyKey = !isMigratedPlatformKey(download.gameKey);
@@ -1528,15 +993,25 @@ export async function refreshDownloadUrl(
     throw new LegacyUnmigratedError(download.bundle, download.gameKey);
   }
 
-  let bundlePromise = refreshedBundlesCache.get(download.gameKey);
-  if (!bundlePromise || forceRefresh) {
+  const nowMs = Date.now();
+  const cachedBundle = refreshedBundlesCache.get(download.gameKey);
+  let bundlePromise: Promise<Bundle>;
+  if (
+    !cachedBundle ||
+    forceRefresh ||
+    nowMs - cachedBundle.fetchedAtMs > REFRESHED_BUNDLE_TTL_MS
+  ) {
+    if (refreshedBundlesCache.size >= MAX_REFRESHED_BUNDLES_CACHE) {
+      const oldest = refreshedBundlesCache.keys().next().value;
+      if (oldest) refreshedBundlesCache.delete(oldest);
+    }
+    // Isolate shared bundle refresh from any single caller's AbortSignal
     const created = fetchBundleDetails(
       BASE_URL,
       download.gameKey,
       getRequestHeaders(options),
-      signal,
     ).catch((err) => {
-      if (refreshedBundlesCache.get(download.gameKey) === created) {
+      if (refreshedBundlesCache.get(download.gameKey)?.promise === created) {
         refreshedBundlesCache.delete(download.gameKey);
       }
       if (
@@ -1551,10 +1026,18 @@ export async function refreshDownloadUrl(
       throw err;
     });
     bundlePromise = created;
-    refreshedBundlesCache.set(download.gameKey, bundlePromise);
+    refreshedBundlesCache.set(download.gameKey, {
+      promise: created,
+      fetchedAtMs: nowMs,
+    });
+  } else {
+    bundlePromise = cachedBundle.promise;
   }
 
-  const bundleDetails: Bundle = await bundlePromise;
+  const bundleDetails: Bundle = await waitWithCallerAbort(
+    bundlePromise,
+    signal,
+  );
 
   let fallbackUrl: URL | undefined;
   for (const subProduct of bundleDetails.subproducts) {
@@ -1568,6 +1051,7 @@ export async function refreshDownloadUrl(
           download.gameKey,
           options,
           forceRefresh,
+          signal,
         );
         const signed = lookupSignedUrlInMap(
           cachedMap.signedUrls,
@@ -1578,16 +1062,10 @@ export async function refreshDownloadUrl(
         if (signed) return new URL(signed);
       }
 
-      let expectedWebBase = download.fileName;
-      if (download.webFilename) {
-        try {
-          expectedWebBase = safeDecodeURIComponent(
-            basename(new URL(download.webFilename, BASE_URL).pathname),
-          );
-        } catch {
-          expectedWebBase = download.fileName;
-        }
-      }
+      // Use extractLastPathSegment so `#` and `?` in migrated filenames (e.g. `Issue #1.cbz`) never truncate
+      const expectedWebBase = download.webFilename
+        ? extractLastPathSegment(download.webFilename)
+        : download.fileName;
 
       for (const dl of subProduct.downloads) {
         for (const struct of dl.download_struct) {
@@ -1643,7 +1121,6 @@ async function fetchFilteredLibraryPage(
       fd.append("_1_hideRevealed", "false");
       fd.append("_1_hideExpired", "false");
       fd.append("_1_dateExpires", "");
-      // Field "0" MUST be appended after `_1_*` fields so streaming busboy decoding populates `$K1` first
       fd.append(
         "0",
         JSON.stringify([
@@ -1670,14 +1147,10 @@ async function fetchFilteredLibraryPage(
       }
     }
   }
-  return { results: [], pagination: { page, totalPages: 1, totalDocs: 0 } };
+  // Throw on unparseable RSC so fetchAllLibraryItems never treats a broken page as empty/complete!
+  throw new Error(`Unparseable filterUserLibrary response on page ${page}`);
 }
 
-/**
- * Queries Humble's paginated `filterUserLibrary` Server Action across all pages (`limit = 2000`)
- * to discover older migrated bundles (`productEntitlementId`) and Choice groups (`entitlement-group`)
- * beyond the ~200-item cap on `/home/library`'s SSR `bundleItems` prop.
- */
 async function fetchAllLibraryItems(
   options: Options,
 ): Promise<{ items: RawLibraryItem[]; complete: boolean }> {
@@ -1700,7 +1173,11 @@ async function fetchAllLibraryItems(
       if (authErr) return;
       try {
         const res = await fetchFilteredLibraryPage(pageNum, options);
-        if (res.results) allItems.push(...res.results);
+        if (!res.success || !Array.isArray(res.results)) {
+          failedPages.push(pageNum);
+          return;
+        }
+        allItems.push(...res.results);
       } catch (err) {
         if (err instanceof AuthError) {
           authErr = err;
@@ -1716,157 +1193,17 @@ async function fetchAllLibraryItems(
   for (const pageNum of failedPages) {
     try {
       const retried = await fetchFilteredLibraryPage(pageNum, options);
-      if (retried.results) allItems.push(...retried.results);
+      if (!retried.success || !Array.isArray(retried.results)) {
+        stillFailed++;
+      } else {
+        allItems.push(...retried.results);
+      }
     } catch (err) {
       if (err instanceof AuthError) throw err;
       stillFailed++;
     }
   }
   return { items: allItems, complete: stillFailed === 0 };
-}
-
-/**
- * Retains legacy (non-UUID) `Bundle` entries from a pre-migration `bundles.json` / `bundles.legacy.json`
- * when those bundles have not yet been migrated to Humble's new library (e.g. 2010–2013 orders),
- * preventing `clean()` from deleting already-downloaded files while avoiding duplicates for migrated bundles.
- */
-export function mergeUnmigratedLegacyBundles(
-  liveBundles: Bundle[],
-  legacyCandidates: Bundle[],
-  allLiveTitlesLower: ReadonlySet<string>,
-): Bundle[] {
-  if (legacyCandidates.length === 0) return [];
-
-  const liveSubproductNames = new Set<string>();
-  for (const lb of liveBundles) {
-    for (const sp of lb.subproducts) {
-      if (sp.downloads.length > 0 && sp.machine_name) {
-        liveSubproductNames.add(sp.machine_name.toLowerCase());
-      }
-    }
-  }
-
-  const retained: Bundle[] = [];
-  const seenGameKeys = new Set<string>();
-
-  for (const legacy of legacyCandidates) {
-    if (!legacy?.gamekey || isMigratedPlatformKey(legacy.gamekey)) continue;
-    if (seenGameKeys.has(legacy.gamekey)) continue;
-    seenGameKeys.add(legacy.gamekey);
-
-    const titleLower = legacy.product?.human_name?.trim().toLowerCase() ?? "";
-    if (titleLower && allLiveTitlesLower.has(titleLower)) {
-      continue;
-    }
-
-    const dlSubproducts = (legacy.subproducts ?? []).filter(
-      (sp) => sp.downloads && sp.downloads.length > 0 && sp.machine_name,
-    );
-    if (
-      dlSubproducts.length >= 2 &&
-      dlSubproducts.every((sp) =>
-        liveSubproductNames.has(sp.machine_name.toLowerCase())
-      )
-    ) {
-      continue;
-    }
-
-    retained.push(legacy);
-  }
-
-  return retained;
-}
-
-/**
- * Enriches migrated Next.js `Bundle` entries with historical metadata (`icon`, `payee`, `url`, and `created` date)
- * from pre-migration `bundles.legacy.json` / `bundles.json` when Humble's migrated endpoint omits them.
- */
-function enrichMigratedBundlesFromLegacy(
-  liveBundles: Bundle[],
-  legacyCandidates: Bundle[],
-): boolean {
-  if (liveBundles.length === 0 || legacyCandidates.length === 0) return false;
-
-  const needsEnrichment = liveBundles.some((b) =>
-    !b.created ||
-    b.created === "1970-01-01T00:00:00.000Z" ||
-    b.subproducts.some((sp) => !sp.icon || !sp.url || !sp.payee?.human_name)
-  );
-  if (!needsEnrichment) return false;
-
-  const legacySubByMachine = new Map<string, SubProduct>();
-  const legacyBundleByTitle = new Map<string, Bundle>();
-
-  for (const lb of legacyCandidates) {
-    const titleKey = lb.product?.human_name?.trim().toLowerCase();
-    if (titleKey) {
-      const prev = legacyBundleByTitle.get(titleKey);
-      if (
-        !prev ||
-        (lb.created &&
-          (!prev.created ||
-            Date.parse(lb.created) > Date.parse(prev.created)))
-      ) {
-        legacyBundleByTitle.set(titleKey, lb);
-      }
-    }
-    for (const sp of lb.subproducts ?? []) {
-      const keys = new Set<string>();
-      if (sp.machine_name) keys.add(sp.machine_name.toLowerCase());
-      for (const dl of sp.downloads ?? []) {
-        if (dl.machine_name) {
-          keys.add(
-            dl.machine_name
-              .replace(
-                /_(ebook|audio|video|windows|win|mac|osx|linux|android|asmjs|comedy|other)$/i,
-                "",
-              )
-              .toLowerCase(),
-          );
-        }
-      }
-      for (const k of keys) {
-        if (!legacySubByMachine.has(k)) {
-          legacySubByMachine.set(k, sp);
-        }
-      }
-    }
-  }
-
-  let mutated = false;
-  for (const bundle of liveBundles) {
-    const titleKey = bundle.product?.human_name?.trim().toLowerCase();
-    const matchedBundle = titleKey
-      ? legacyBundleByTitle.get(titleKey)
-      : undefined;
-    if (
-      matchedBundle?.created &&
-      (!bundle.created ||
-        bundle.created === "1970-01-01T00:00:00.000Z" ||
-        Date.parse(matchedBundle.created) < Date.parse(bundle.created))
-    ) {
-      bundle.created = matchedBundle.created;
-      mutated = true;
-    }
-
-    for (const sp of bundle.subproducts) {
-      const legacySp = legacySubByMachine.get(sp.machine_name.toLowerCase());
-      if (!legacySp) continue;
-      if (!sp.icon && legacySp.icon) {
-        sp.icon = legacySp.icon;
-        mutated = true;
-      }
-      if (!sp.url && legacySp.url) {
-        sp.url = legacySp.url;
-        mutated = true;
-      }
-      if (!sp.payee?.human_name && legacySp.payee?.human_name) {
-        sp.payee = legacySp.payee;
-        mutated = true;
-      }
-    }
-  }
-  return mutated;
 }
 
 const OFFLINE_CACHEABLE_COMMANDS = new Set<string>(
@@ -1877,8 +1214,8 @@ const OFFLINE_CACHEABLE_COMMANDS = new Set<string>(
 
 /**
  * Fetches all purchased bundles from the Humble Bundle account (`/home/library` + `filterUserLibrary`).
- * Uses the SQLite `LibraryStateStore` (`library.db`) as the primary cache with per-bundle WAL
- * checkpointing, and preserves unmigrated legacy orders (`is_legacy = 1`) until Humble migrates them.
+ * Uses `LibraryStateStore` (`library.db`) as the primary cache with crash-safe per-bundle WAL commits,
+ * and preserves unmigrated legacy orders (`is_legacy = 1`) until Humble migrates them.
  */
 export async function getAllBundles(
   options: Options,
@@ -1892,10 +1229,19 @@ export async function getAllBundles(
   if (stateStore) {
     setWebStateStore(stateStore);
   }
+  const targetBundleKeys = parseBundleKeys(options.bundleKey);
+  const rawRequestedKeys = (options.bundleKey ?? [])
+    .flatMap((entry) => entry.split(","))
+    .map((part) => normalizeBundleKey(part))
+    .filter(Boolean);
+
+  // Fast targeted SQLite load when `-k` is passed (avoids deserializing 1,000+ raw_json blobs!)
   const existingDiskBundles: Bundle[] = preloadedDiskBundles !== undefined
     ? preloadedDiskBundles
     : stateStore
-    ? stateStore.loadBundles()
+    ? (targetBundleKeys && !options.forceUpdate
+      ? stateStore.loadBundlesByKeys(targetBundleKeys)
+      : stateStore.loadBundles())
     : [];
 
   function sortBundlesByCreatedDesc(bundles: Bundle[]): Bundle[] {
@@ -1906,11 +1252,6 @@ export async function getAllBundles(
     return bundles.sort((a, b) => (times.get(b) ?? 0) - (times.get(a) ?? 0));
   }
 
-  const targetBundleKeys = parseBundleKeys(options.bundleKey);
-  const rawRequestedKeys = (options.bundleKey ?? [])
-    .flatMap((entry) => entry.split(","))
-    .map((part) => normalizeBundleKey(part))
-    .filter(Boolean);
   const cmd = options.command?.toLowerCase() ?? COMMANDS.ebooks;
   const offlineBundles = targetBundleKeys
     ? existingDiskBundles.filter((b) =>
@@ -1947,9 +1288,8 @@ export async function getAllBundles(
     return sortBundlesByCreatedDesc(offlineBundles);
   }
 
-  // Pool of any unmigrated legacy non-UUID bundles stored in SQLite
   const legacyPoolMap = new Map<string, Bundle>();
-  if (stateStore) {
+  if (stateStore && !targetBundleKeys) {
     for (const b of stateStore.loadLegacyBundles()) {
       if (b?.gamekey && !isMigratedPlatformKey(b.gamekey)) {
         legacyPoolMap.set(b.gamekey, b);
@@ -1986,8 +1326,14 @@ export async function getAllBundles(
 
   if (allTargetsAreExplicitUuids) {
     for (const k of rawRequestedKeys) {
-      allLiveBundleIds.add(k);
-      downloadableBundleIds.add(k);
+      // Reuse canonical cached key (`group/<uuid>`) when targeting a known Choice group by bare UUID
+      const groupAlias = `group/${k.toLowerCase()}`;
+      const canonicalId = !k.toLowerCase().startsWith("group/") &&
+          priorMigratedByKey.has(groupAlias)
+        ? priorMigratedByKey.get(groupAlias)!.gamekey
+        : k;
+      allLiveBundleIds.add(canonicalId);
+      downloadableBundleIds.add(canonicalId);
     }
   } else {
     let allItems: RawLibraryItem[] = [];
@@ -2050,7 +1396,7 @@ export async function getAllBundles(
             progress,
             `Network error fetching library (${
               err instanceof Error ? err.message : String(err)
-            }); falling back to cached bundles.json`,
+            }); falling back to cached catalog`,
           );
           totals.bundles = offlineBundles.length;
           return sortBundlesByCreatedDesc(offlineBundles);
@@ -2093,9 +1439,6 @@ export async function getAllBundles(
     [...allLiveBundleIds].map((id) => id.toLowerCase()),
   );
 
-  // Smart incremental delta sync:
-  // 1) `--update -k <key>` always refreshes explicitly targeted bundles even if cached.
-  // 2) `--update` also re-fetches cached bundles whose catalog timestamp advanced.
   const idsToFetch = [...allLiveBundleIds].filter((id) => {
     const lowerId = id.toLowerCase();
     if (targetBundleKeys && !targetBundleKeys.has(lowerId)) {
@@ -2108,7 +1451,6 @@ export async function getAllBundles(
       }
       if (options.update) {
         const liveUpdatedMs = liveMetaUpdatedAtById.get(lowerId);
-        // Compare directly against `existing.updated_at` when stored so `synced_at` never masks server updates
         const parsedUpdated = existing.updated_at
           ? Date.parse(existing.updated_at)
           : NaN;
@@ -2132,17 +1474,23 @@ export async function getAllBundles(
     }
     return true;
   });
-  const idsToFetchLower = new Set(idsToFetch.map((id) => id.toLowerCase()));
+  const idsToFetchLower = new Set<string>();
+  for (const id of idsToFetch) {
+    const l = id.toLowerCase();
+    idsToFetchLower.add(l);
+    if (!l.startsWith("group/")) idsToFetchLower.add(`group/${l}`);
+  }
 
-  const liveBundles: Bundle[] = cachedBundles.filter((b) => {
+  const liveBundlesByKey = new Map<string, Bundle>();
+  for (const b of cachedBundles) {
     const lowerKey = b.gamekey.toLowerCase();
-    if (idsToFetchLower.has(lowerKey)) return false;
-    if (targetBundleKeys && !targetBundleKeys.has(lowerKey)) return false;
+    if (idsToFetchLower.has(lowerKey)) continue;
+    if (targetBundleKeys && !targetBundleKeys.has(lowerKey)) continue;
     if (isCompleteLiveCatalog && !allLiveBundleIdsLower.has(lowerKey)) {
-      return false;
+      continue;
     }
-    return true;
-  });
+    liveBundlesByKey.set(lowerKey, b);
+  }
 
   if (idsToFetch.length > 0) {
     const headers = getRequestHeaders(options);
@@ -2189,8 +1537,10 @@ export async function getAllBundles(
             bundleDetails.updated_at = new Date(liveTs).toISOString();
           }
           bundleDetails.synced_at = new Date().toISOString();
-          liveBundles.push(bundleDetails);
-          // Crash-safe per-bundle WAL commit directly into SQLite (replaces bundles.checkpoint.ndjson)
+          liveBundlesByKey.set(
+            bundleDetails.gamekey.toLowerCase(),
+            bundleDetails,
+          );
           if (!options.dryRun && stateStore) {
             try {
               stateStore.upsertBundle(bundleDetails);
@@ -2206,7 +1556,10 @@ export async function getAllBundles(
           }
           const priorCached = priorMigratedByKey.get(bundleId.toLowerCase());
           if (priorCached) {
-            liveBundles.push(priorCached);
+            liveBundlesByKey.set(
+              priorCached.gamekey.toLowerCase(),
+              priorCached,
+            );
           }
           const failedTitle = liveTitleById.get(bundleId);
           if (failedTitle && !priorCached) {
@@ -2233,6 +1586,7 @@ export async function getAllBundles(
     }
   }
 
+  const liveBundles = [...liveBundlesByKey.values()];
   const enrichedMutated = enrichMigratedBundlesFromLegacy(
     liveBundles,
     legacyPool,
@@ -2281,103 +1635,7 @@ export async function getAllBundles(
 }
 
 /**
- * Converts Next.js `vaultItems` from `/home/library` into the `Trove[]` structure.
- */
-export function convertVaultItemsToTroves(
-  vaultItems: RawLibraryItem[],
-): Trove[] {
-  const troves: Trove[] = [];
-
-  for (const item of vaultItems) {
-    const cleanTitle = item.title
-      .replace(/\s*\(subscriber_vault\)\s*$/i, "")
-      .trim();
-
-    for (const ent of item.entitlements?.downloads ?? []) {
-      const subProductId = ent.id ?? slugifyMachineName(cleanTitle);
-      const downloadsMap: Record<string, TroveDownload> = {};
-      const platformCounts = new Map<string, number>();
-      let dateAddedSec = 0;
-
-      for (const dl of ent.downloads ?? []) {
-        const rawPlatform = dl.platform?.toLowerCase();
-        if (!rawPlatform) continue;
-        const platform = normalizeApiPlatform(rawPlatform);
-        const structs = (dl.downloadStruct ?? []).filter((s) => s?.url?.web);
-        for (const st of structs) {
-          const tsIso = st.uploadedAt ?? dl.updatedAt ?? dl.createdAt;
-          const tsSec = tsIso ? Math.floor(Date.parse(tsIso) / 1000) : 0;
-          if (
-            !isNaN(tsSec) && tsSec > 0 &&
-            (dateAddedSec === 0 || tsSec < dateAddedSec)
-          ) {
-            dateAddedSec = tsSec;
-          }
-
-          const count = platformCounts.get(platform) ?? 0;
-          platformCounts.set(platform, count + 1);
-          const mapKey = count === 0 ? platform : `${platform}_${count}`;
-          downloadsMap[mapKey] = {
-            uploaded_at: !isNaN(tsSec) ? tsSec : 0,
-            name: st.name ?? "ZIP",
-            url: {
-              web: st.url!.web!,
-              bittorrent: st.url!.bittorrent ?? "",
-            },
-            timestamp: st.timestamp ?? (!isNaN(tsSec) ? tsSec : 0),
-            machine_name: dl.key ?? `${subProductId}_${mapKey}`,
-            file_size: st.fileSize ?? 0,
-            small: st.small ?? 0,
-            size: st.size ?? "",
-            md5: st.md5 ?? "",
-            sha1: st.sha1 ?? undefined,
-          };
-        }
-      }
-
-      if (Object.keys(downloadsMap).length > 0) {
-        troves.push({
-          subProductId,
-          machine_name: `${subProductId}_trove`,
-          "hero-marketing-blurb": null,
-          "hero-background-image": null,
-          image: ent.icon ?? "",
-          "human-name": cleanTitle,
-          logo: null,
-          "all-access": false,
-          "trove-showcase-css": null,
-          "youtube-link": null,
-          "humble-original": true,
-          developers: [],
-          "background-color": null,
-          "marketing-blurb": "",
-          publishers: ent.publisher
-            ? [{ "publisher-name": ent.publisher }]
-            : null,
-          downloads: downloadsMap as Trove["downloads"],
-          "description-text": "",
-          "date-added": dateAddedSec,
-          "background-image": null,
-          popularity: 0,
-          "hero-character-image": null,
-          "hero-game-logo": null,
-          "carousel-content": { thumbnail: [], screenshot: [] },
-          "date-ended": 0,
-          trove_category: "general",
-          "is-client-hero": null,
-        });
-      }
-    }
-  }
-
-  return troves;
-}
-
-/**
  * Retrieves all items in the Humble Vault (formerly Humble Trove) catalog from `/home/library`.
- *
- * @param options Runtime options
- * @returns Array of Trove items
  */
 export async function getAllTroves(
   options: Options,
@@ -2409,17 +1667,6 @@ export async function getAllTroves(
   }
 }
 
-/**
- * Requests a signed download URL for a Humble Vault (Trove) asset via the `getVaultSignedUrls` Server Action.
- *
- * @param machine_name Platform download key (e.g. `gettingoveritwithbennettfoddy_linux`)
- * @param web Relative filename (`url.web` or `url.bittorrent`)
- * @param options Runtime options
- * @param subProductId Optional Vault subProduct identifier (e.g. `gettingoveritwithbennettfoddy`)
- * @param forceRefresh Bypass cached signed URLs
- * @param signal Optional AbortSignal
- * @returns URL object pointing to signed CDN download
- */
 const pendingVaultBatches: PendingSignedBatch[] = [];
 
 function fetchVaultSignedMapBatched(
@@ -2433,44 +1680,40 @@ function fetchVaultSignedMapBatched(
     subProductId,
     forceRefresh,
     () =>
-      new Promise<CachedSignedMap>(
-        (resolvePromise, rejectPromise) => {
-          const flush = (b: PendingSignedBatch) => {
-            const idx = pendingVaultBatches.indexOf(b);
-            if (idx !== -1) pendingVaultBatches.splice(idx, 1);
-            flushSignedBatch(
-              b,
-              "getVaultSignedUrls",
-              LIBRARY_PATH,
-              (res) =>
-                res?.code === "denied"
-                  ? `Humble Vault access denied (${res.code})`
-                  : `Failed to sign Vault URL (${
-                    res?.code ?? "unknown error"
-                  })`,
-            );
-          };
-
-          let batch = pendingVaultBatches.find((b) => b.items.size < 25);
-          if (!batch) {
-            const newBatch: PendingSignedBatch = {
-              options,
-              items: new Map(),
-              timer: createBatchTimer(() => flush(newBatch)),
-            };
-            pendingVaultBatches.push(newBatch);
-            batch = newBatch;
-          }
-
-          enqueueSignedBatchItem(
-            batch,
-            subProductId,
-            resolvePromise,
-            rejectPromise,
-            () => flush(batch!),
+      new Promise<CachedSignedMap>((resolvePromise, rejectPromise) => {
+        const flush = (b: PendingSignedBatch) => {
+          const idx = pendingVaultBatches.indexOf(b);
+          if (idx !== -1) pendingVaultBatches.splice(idx, 1);
+          flushSignedBatch(
+            b,
+            "getVaultSignedUrls",
+            LIBRARY_PATH,
+            (res) =>
+              res?.code === "denied"
+                ? `Humble Vault access denied (${res.code})`
+                : `Failed to sign Vault URL (${res?.code ?? "unknown error"})`,
           );
-        },
-      ),
+        };
+
+        let batch = pendingVaultBatches.find((b) => b.items.size < 25);
+        if (!batch) {
+          const newBatch: PendingSignedBatch = {
+            options,
+            items: new Map(),
+            timer: createBatchTimer(() => flush(newBatch)),
+          };
+          pendingVaultBatches.push(newBatch);
+          batch = newBatch;
+        }
+
+        enqueueSignedBatchItem(
+          batch,
+          subProductId,
+          resolvePromise,
+          rejectPromise,
+          () => flush(batch!),
+        );
+      }),
     signal,
   );
 }
@@ -2501,25 +1744,37 @@ export async function getTroveURL(
     machine_name,
     web,
   );
-  if (!signed) {
-    throw new Error(
-      `Could not find signed Vault URL for ${web} (${machine_name})`,
-    );
+  if (signed) return new URL(signed);
+
+  // Single-item retry if a multi-item Vault batch returned keys under a different subProductId alias
+  if (Object.keys(cachedMap.signedUrls).length > 1) {
+    try {
+      const singleRes = await invokeNextServerAction<SignedUrlActionResult>(
+        "getVaultSignedUrls",
+        LIBRARY_PATH,
+        [[resolvedSubProductId]],
+        options,
+        signal,
+      );
+      const singleMap = parseSignedBatchResult(
+        singleRes,
+        (res) => `Failed to sign Vault URL (${res?.code ?? "unknown error"})`,
+      );
+      const singleSigned = lookupSignedUrlInMap(
+        singleMap.signedUrls,
+        resolvedSubProductId,
+        machine_name,
+        web,
+      );
+      if (singleSigned) return new URL(singleSigned);
+    } catch (err) {
+      if (err instanceof AuthError) throw err;
+    }
   }
-  return new URL(signed);
-}
 
-export interface HumbleChoiceProduct {
-  title: string;
-  machineName?: string;
-  publisher?: string;
-  deliveryMethods?: string[];
-}
-
-export interface HumbleChoiceMonth {
-  period: string;
-  url: string;
-  products: HumbleChoiceProduct[];
+  throw new Error(
+    `Could not find signed Vault URL for ${web} (${machine_name})`,
+  );
 }
 
 /**
@@ -2543,27 +1798,14 @@ export async function fetchHumbleChoices(
       ? getRscHeaders(baseHeaders)
       : getHtmlHeaders(baseHeaders);
     const response = await fetchWithRetry(targetUrl, { headers, signal });
-
+    await assertAuthenticatedResponse(
+      response,
+      `Humble Choice (${cleanPeriod})`,
+    );
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
-      if (response.status === 401 || response.status === 403) {
-        throw new AuthError(
-          `Failed to fetch Humble Choice (${cleanPeriod}): HTTP ${response.status} ${response.statusText}. Please verify your cookie.txt / auth token.`,
-        );
-      }
       throw new Error(
         `Failed to fetch Humble Choice (${cleanPeriod}): HTTP ${response.status} ${response.statusText}`,
-      );
-    }
-
-    const nextRedirect = response.headers.get("x-nextjs-redirect") ?? "";
-    if (
-      (response.url && /\/login\b/i.test(response.url)) ||
-      /\/login\b/i.test(nextRedirect)
-    ) {
-      await response.body?.cancel().catch(() => {});
-      throw new AuthError(
-        `Session redirected to login while fetching ${pagePath}`,
       );
     }
 
@@ -2600,38 +1842,4 @@ export async function fetchHumbleChoices(
   throw new Error(
     `Could not locate Humble Choice products for "${cleanPeriod}" on ${pagePath}`,
   );
-}
-
-function mapSubscriptionProducts(rawList: unknown[]): HumbleChoiceProduct[] {
-  const products: HumbleChoiceProduct[] = [];
-  const seen = new Set<string>();
-  for (const entry of rawList) {
-    if (!entry || typeof entry !== "object") continue;
-    const rec = entry as Record<string, unknown>;
-    const title = typeof rec.title === "string"
-      ? rec.title.trim()
-      : typeof rec.human_name === "string"
-      ? rec.human_name.trim()
-      : "";
-    if (!title || seen.has(title)) continue;
-    seen.add(title);
-    const machineName = typeof rec.machineName === "string"
-      ? rec.machineName
-      : typeof rec.machine_name === "string"
-      ? rec.machine_name
-      : undefined;
-    const publisher = typeof rec.publisher === "string"
-      ? rec.publisher
-      : undefined;
-    const deliveryMethods = Array.isArray(rec.deliveryMethods)
-      ? rec.deliveryMethods.filter((m): m is string => typeof m === "string")
-      : undefined;
-    products.push({
-      title,
-      ...(machineName ? { machineName } : {}),
-      ...(publisher ? { publisher } : {}),
-      ...(deliveryMethods?.length ? { deliveryMethods } : {}),
-    });
-  }
-  return products;
 }

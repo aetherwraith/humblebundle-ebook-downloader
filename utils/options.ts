@@ -36,6 +36,7 @@ import {
   OPTION_SCHEMA,
   SUPPORTED_AUDIO_FORMATS,
   SUPPORTED_BUNDLE_FIELDS,
+  SUPPORTED_CBZ_FORMATS,
   SUPPORTED_EXPORT_SUMS,
   SUPPORTED_FORMATS,
   SUPPORTED_VIDEO_QUALITIES,
@@ -45,6 +46,7 @@ import {
 } from "./constants.ts";
 import { readJsonFileStrict } from "./fsStore.ts";
 import { hasSqliteCachedCatalog } from "./sqliteCatalog.ts";
+import { parseMediaServerTarget } from "./webhooks.ts";
 
 import { BundleRule, Options } from "../types/general.ts";
 import { Platform } from "../types/bundle.ts";
@@ -482,11 +484,9 @@ export function applyConfigAndEnv(
       } else if (lower === "false" || lower === "0" || lower === "no") {
         options[optKey] = false;
         configuredKeys.add(optKey);
-      } else if (!options.json) {
-        console.warn(
-          yellow(
-            `Warning: Ignoring invalid boolean env var ${envKey}="${rawVal}" (expected true/false/1/0/yes/no)`,
-          ),
+      } else {
+        optionError(
+          `Invalid boolean env var ${envKey}="${rawVal}" (expected true/false/1/0/yes/no)`,
         );
       }
     } else if (schema.type === "string[]") {
@@ -501,11 +501,9 @@ export function applyConfigAndEnv(
       if (Number.isFinite(num) && num >= 0) {
         options[optKey] = num;
         configuredKeys.add(optKey);
-      } else if (!options.json) {
-        console.warn(
-          yellow(
-            `Warning: Ignoring invalid numeric env var ${envKey}="${rawVal}"`,
-          ),
+      } else {
+        optionError(
+          `Invalid numeric env var ${envKey}="${rawVal}" (expected a non-negative number)`,
         );
       }
     }
@@ -695,6 +693,9 @@ export async function checkOptions(options: Options): Promise<void> {
     options.authToken && options.authToken.length < 1024 &&
     !options.authToken.includes(";")
   ) {
+    const looksLikeFilePath = !options.authToken.includes("=") &&
+      (/[\\/]/.test(options.authToken) ||
+        /\.(txt|cookies|cookie|json|cfg|conf)$/i.test(options.authToken));
     try {
       const candidatePath = resolve(options.authToken);
       const st = await Deno.stat(candidatePath);
@@ -709,31 +710,59 @@ export async function checkOptions(options: Options): Promise<void> {
         );
       }
     } catch (err) {
-      if (err instanceof Error && err.message.includes("is a directory")) {
+      if (err instanceof CliOptionError) {
         throw err;
       }
-      // Not a valid file path; treat as inline cookie/token string
+      if (looksLikeFilePath) {
+        optionError(
+          `--auth-token cookie file not found: "${options.authToken}"`,
+        );
+      }
+      // Not a file path; treat as inline cookie/token string
     }
   }
 
-  // Auto-detect authentication cookie file if token is not provided (skip on authMode="never" commands)
+  // Auto-detect authentication cookie file if token is not provided (skip on authMode="never" commands).
+  // If ./cookie.txt is expired, keep probing <downloadFolder>/cookie.txt so a fresh copy there wins.
   if (!options.authToken && earlySchema?.authMode !== "never") {
     const cookieCandidates = ["cookie.txt"];
     if (options.downloadFolder) {
       cookieCandidates.push(resolve(options.downloadFolder, "cookie.txt"));
     }
+    let fallbackExpired:
+      | { token: string; expiry?: CookieExpiryInfo; path: string }
+      | undefined;
     for (const candidate of cookieCandidates) {
       try {
         const st = await Deno.stat(candidate);
         if (!st.isFile) continue;
         const cookieContent = await Deno.readTextFile(candidate);
-        detectedCookieExpiry = parseCookieExpiry(cookieContent);
-        detectedCookieFilePath = resolve(candidate);
-        options.authToken = parseCookieInput(cookieContent);
-        if (options.authToken) break;
+        const exp = parseCookieExpiry(cookieContent);
+        const parsed = parseCookieInput(cookieContent);
+        const isExpired = Boolean(
+          exp?.hasExpiredAuthCookie && !exp.earliestAuthExpiresAt,
+        );
+        if (parsed && !isExpired) {
+          detectedCookieExpiry = exp;
+          detectedCookieFilePath = resolve(candidate);
+          options.authToken = parsed;
+          break;
+        }
+        if (!fallbackExpired && (parsed || isExpired)) {
+          fallbackExpired = {
+            token: parsed,
+            expiry: exp,
+            path: resolve(candidate),
+          };
+        }
       } catch {
         // Ignore missing or unreadable cookie.txt candidates
       }
+    }
+    if (!options.authToken && fallbackExpired) {
+      detectedCookieExpiry = fallbackExpired.expiry;
+      detectedCookieFilePath = fallbackExpired.path;
+      options.authToken = fallbackExpired.token;
     }
   }
 
@@ -746,7 +775,9 @@ export async function checkOptions(options: Options): Promise<void> {
     };
     for (const key of Object.keys(OPTION_SCHEMA)) {
       if (key === "help") continue;
-      if (key === "authToken" || key === "serveAuth") {
+      if (
+        key === "authToken" || key === "serveAuth" || key === "calibrePassword"
+      ) {
         canonical[key] = options[key] ? "[REDACTED]" : "";
       } else if (
         (key === "webhook" || key === "notifyKomga" || key === "notifyKavita" ||
@@ -847,7 +878,8 @@ export function validateInitialOptions(options: Options): void {
 
   const allowsExtraPositional = commandArg === COMMANDS.choices ||
     commandArg === COMMANDS.details ||
-    commandArg === COMMANDS.search;
+    commandArg === COMMANDS.search ||
+    commandArg === COMMANDS.mirror;
   const maxPositionals = commandArg === COMMANDS.search
     ? Infinity
     : allowsExtraPositional
@@ -1187,6 +1219,38 @@ export function processOptions(
   if (options.host !== undefined && !String(options.host).trim()) {
     optionError(`Invalid --host value: "${options.host}"`);
   }
+  if (options.cbzFormat !== undefined && String(options.cbzFormat) !== "") {
+    options.cbzFormat = options.cbzFormat
+      .trim()
+      .toLowerCase() as Options["cbzFormat"];
+    if (
+      !(SUPPORTED_CBZ_FORMATS as readonly string[]).includes(
+        options.cbzFormat ?? "",
+      )
+    ) {
+      optionError(
+        `Invalid --cbz-format value: "${options.cbzFormat}" (expected ${
+          SUPPORTED_CBZ_FORMATS.join(", ")
+        })`,
+      );
+    }
+  }
+  if (options.cbzQuality !== undefined) {
+    validateNumericOption(options.cbzQuality, "--cbz-quality", 1, false, true);
+    if (options.cbzQuality > 100) {
+      optionError(
+        `Invalid --cbz-quality value: "${options.cbzQuality}" (expected 1-100)`,
+      );
+    }
+  }
+  if (options.cbzMinSavings !== undefined) {
+    validateNumericOption(options.cbzMinSavings, "--cbz-min-savings", 0);
+    if (options.cbzMinSavings > 95) {
+      optionError(
+        `Invalid --cbz-min-savings value: "${options.cbzMinSavings}" (expected 0-95)`,
+      );
+    }
+  }
   for (
     const [flagName, rawSpec] of [
       ["--notify-komga", options.notifyKomga],
@@ -1195,15 +1259,7 @@ export function processOptions(
     ] as const
   ) {
     if (rawSpec !== undefined && rawSpec !== "") {
-      const trimmed = rawSpec.trim();
-      const basePart = trimmed.includes("|")
-        ? trimmed.split("|")[0].trim()
-        : trimmed.slice(0, trimmed.lastIndexOf(":")).trim();
-      const valid = /^https?:\/\/[^/\s]+/i.test(basePart) &&
-        (trimmed.includes("|")
-          ? Boolean(trimmed.split("|")[1]?.trim())
-          : trimmed.lastIndexOf(":") > 7);
-      if (!valid) {
+      if (!parseMediaServerTarget(rawSpec)) {
         optionError(
           `Invalid ${flagName} value: "${rawSpec}" (expected url|libraryId|apiKey or url:libraryId)`,
         );

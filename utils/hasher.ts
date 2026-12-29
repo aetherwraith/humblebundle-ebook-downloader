@@ -488,13 +488,17 @@ export async function hashFileDirect(
 
   const file = await Deno.open(filePath, { read: true });
 
-  // Non-FFI SHA-1 on > 16 MiB files: pull-based stream gives natural backpressure & zero aliasing
+  // Non-FFI SHA-1 on > 16 MiB files: pull-based stream gives natural backpressure & ping-pong pooled buffers
   if (!hasSyncSha1) {
     const md5Hasher = needMd5 ? createHash("md5") : undefined;
     let totalRead = 0;
+    const bufA = acquireReadBuffer();
+    const bufB = acquireReadBuffer();
+    let toggle = false;
     const pullStream = new ReadableStream<Uint8Array>({
       async pull(controller) {
-        const chunkBuf = new Uint8Array(DIRECT_FILE_READ_BUFFER_SIZE);
+        const chunkBuf = toggle ? bufB : bufA;
+        toggle = !toggle;
         const n = await file.read(chunkBuf);
         if (n === null) {
           controller.close();
@@ -518,6 +522,8 @@ export async function hashFileDirect(
       if (md5Hasher) res.md5 = md5Hasher.digest("hex");
       return res;
     } finally {
+      releaseReadBuffer(bufA);
+      releaseReadBuffer(bufB);
       try {
         file.close();
       } catch {

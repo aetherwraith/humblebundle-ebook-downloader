@@ -108,12 +108,13 @@ export class MultiBarWrapper {
   private cachedColumns = 80;
   private lastColumnsCheck = 0;
 
-  // Store original console methods
-  private originalConsole = {
-    log: console.log,
-    warn: console.warn,
-    error: console.error,
-    info: console.info,
+  // Re-entrant console patch stack so overlapping MultiBarWrapper instances restore cleanly
+  private static activeStack: MultiBarWrapper[] = [];
+  private static baseConsole?: {
+    log: typeof console.log;
+    warn: typeof console.warn;
+    error: typeof console.error;
+    info: typeof console.info;
   };
 
   constructor(
@@ -133,21 +134,38 @@ export class MultiBarWrapper {
       this.logFilePath = resolve(options.logFilePath);
     }
 
-    // Patch console methods to route through this.log (preserving stderr for console.error)
-    const patch = (method: "log" | "warn" | "error" | "info") => {
-      console[method] = (...args: unknown[]) => {
+    if (!MultiBarWrapper.baseConsole) {
+      MultiBarWrapper.baseConsole = {
+        log: console.log,
+        warn: console.warn,
+        error: console.error,
+        info: console.info,
+      };
+    }
+    MultiBarWrapper.activeStack.push(this);
+
+    const route =
+      (method: "log" | "warn" | "error" | "info") => (...args: unknown[]) => {
+        const top = MultiBarWrapper.activeStack[
+          MultiBarWrapper.activeStack.length - 1
+        ];
+        if (!top) {
+          MultiBarWrapper.baseConsole?.[method](...args);
+          return;
+        }
         if (method === "error") {
-          this.error(...args);
+          top.error(...args);
         } else {
-          this.log(...args);
+          top.log(...args);
         }
       };
-    };
 
-    patch("log");
-    patch("warn");
-    patch("error");
-    patch("info");
+    if (MultiBarWrapper.activeStack.length === 1) {
+      console.log = route("log");
+      console.warn = route("warn");
+      console.error = route("error");
+      console.info = route("info");
+    }
   }
 
   /**
@@ -209,7 +227,7 @@ export class MultiBarWrapper {
     }
   }
 
-  private writeToFile(level: "INFO" | "DEBUG", message: string) {
+  private writeToFile(level: "INFO" | "ERROR" | "DEBUG", message: string) {
     if (!this.logFilePath) return;
     const cleanMsg = stripAnsi(message);
     const line = `[${new Date().toISOString()}] [${level}] ${cleanMsg}\n`;
@@ -290,9 +308,9 @@ export class MultiBarWrapper {
       this.clearBars();
     }
     if (stream === "stderr") {
-      this.originalConsole.error(joined);
+      (MultiBarWrapper.baseConsole?.error ?? console.error)(joined);
     } else {
-      this.originalConsole.log(joined);
+      (MultiBarWrapper.baseConsole?.log ?? console.log)(joined);
     }
     if (!this.stopped) {
       this.lastLineCount = 0;
@@ -315,7 +333,7 @@ export class MultiBarWrapper {
 
   error(...messages: unknown[]) {
     const joined = this.formatMessages(messages);
-    this.writeToFile("INFO", joined);
+    this.writeToFile("ERROR", joined);
     if (this.quietTerminal) return;
     this.printTerminalLine(joined, "stderr");
   }
@@ -349,11 +367,21 @@ export class MultiBarWrapper {
     this.stopped = true;
     this.flushLogs();
 
-    // Restore console methods
-    console.log = this.originalConsole.log;
-    console.warn = this.originalConsole.warn;
-    console.error = this.originalConsole.error;
-    console.info = this.originalConsole.info;
+    // Restore console methods once the last active MultiBarWrapper stops
+    const stackIdx = MultiBarWrapper.activeStack.lastIndexOf(this);
+    if (stackIdx !== -1) {
+      MultiBarWrapper.activeStack.splice(stackIdx, 1);
+    }
+    if (
+      MultiBarWrapper.activeStack.length === 0 &&
+      MultiBarWrapper.baseConsole
+    ) {
+      console.log = MultiBarWrapper.baseConsole.log;
+      console.warn = MultiBarWrapper.baseConsole.warn;
+      console.error = MultiBarWrapper.baseConsole.error;
+      console.info = MultiBarWrapper.baseConsole.info;
+      MultiBarWrapper.baseConsole = undefined;
+    }
   }
 
   private clearBars() {

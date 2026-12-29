@@ -2,7 +2,11 @@ import { cyan, green, red, yellow } from "@std/fmt/colors";
 import { resolve } from "@std/path";
 import { formatBytes } from "./formatNumbers.ts";
 import { probeLockHeld, readJsonFileStrict } from "./fsStore.ts";
-import { getAvailableDiskSpaceBytes, statFilesBatched } from "./fsWalk.ts";
+import {
+  getAvailableDiskSpaceBytes,
+  inspectFilesystemCapabilities,
+  statFilesBatched,
+} from "./fsWalk.ts";
 import { CookieExpiryInfo, parseSize } from "./generic.ts";
 import { getHashBackendInfo } from "./hasher.ts";
 import { writeRawStdout } from "./progressWrapper.ts";
@@ -10,10 +14,35 @@ import {
   checkpointSqliteWal,
   checkSqliteIntegrity,
   getSqliteFailedCount,
+  SQLITE_CATALOG_FILENAME,
 } from "./sqliteCatalog.ts";
 import { Options } from "../types/general.ts";
 
 export const MOUNT_SENTINEL_FILE = ".humble-dl.mount-id";
+const ATOMIC_TMP_RE = /\.[0-9a-f]{8}\.tmp$/i;
+
+/**
+ * Unified USB/NAS mount guard shared between `index.ts` and `doctor.ts`.
+ */
+export async function checkMountGuard(
+  downloadFolder: string,
+): Promise<boolean> {
+  const probes = [
+    MOUNT_SENTINEL_FILE,
+    SQLITE_CATALOG_FILENAME,
+    "bundles.json",
+    "checksums.json",
+  ];
+  for (const name of probes) {
+    try {
+      const st = await Deno.stat(resolve(downloadFolder, name));
+      if (st.isFile) return true;
+    } catch {
+      // keep checking
+    }
+  }
+  return false;
+}
 
 export interface DoctorCheckItem {
   name: string;
@@ -204,6 +233,12 @@ export async function runDoctorDiagnostics(
 
   const applyFix = requestedFix && !activeLiveLock;
 
+  // Check SQLite catalog status early so legacy migrated failed.json doesn't produce false warnings
+  const sqliteCheck = await checkSqliteIntegrity(rootDir);
+  const failedInDb = sqliteCheck.exists
+    ? getSqliteFailedCount(rootDir)
+    : undefined;
+
   // 4. Optional legacy JSON state files integrity (quarantine corrupt files to `.corrupt.bak` under `--fix`)
   const jsonChecks: Array<{ file: string; expectArray?: boolean }> = [
     { file: "checksums.json" },
@@ -251,12 +286,17 @@ export async function runDoctorDiagnostics(
         : (res.data && typeof res.data === "object"
           ? Object.keys(res.data).length
           : 0);
-      const isFailedWarn = jc.file === "failed.json" && count > 0;
+      const isMigratedClearedFailed = jc.file === "failed.json" &&
+        sqliteCheck.exists && failedInDb === 0;
+      const isFailedWarn = jc.file === "failed.json" && count > 0 &&
+        !isMigratedClearedFailed;
       checks.push({
         name: jc.file,
         status: isFailedWarn ? "warn" : "ok",
         detail: isFailedWarn
           ? `${count} failed item(s) pending (run with --retry-failed)`
+          : isMigratedClearedFailed && count > 0
+          ? `Legacy migrated file (${count} stale entries; SQLite failed_downloads is empty)`
           : `Valid JSON (${count} entries)`,
       });
     }
@@ -265,7 +305,6 @@ export async function runDoctorDiagnostics(
   checks.push(lockCheckItem);
 
   // 5. SQLite catalog integrity (`library.db`) + pending failed_downloads + WAL checkpoint on `--fix`
-  const sqliteCheck = await checkSqliteIntegrity(rootDir);
   if (sqliteCheck.exists) {
     let walFixed = false;
     if (applyFix && sqliteCheck.ok && checkpointSqliteWal(rootDir)) {
@@ -278,7 +317,6 @@ export async function runDoctorDiagnostics(
       detail: sqliteCheck.detail,
       ...(walFixed ? { fixed: true } : {}),
     });
-    const failedInDb = getSqliteFailedCount(rootDir);
     if (failedInDb !== undefined && failedInDb > 0) {
       checks.push({
         name: "failedDownloads",
@@ -290,6 +328,7 @@ export async function runDoctorDiagnostics(
   }
 
   // 6. USB mount sentinel check
+  const mountGuardOk = await checkMountGuard(rootDir);
   const sentinelPath = resolve(rootDir, MOUNT_SENTINEL_FILE);
   try {
     const sentinel = (await Deno.readTextFile(sentinelPath)).trim();
@@ -303,26 +342,27 @@ export async function runDoctorDiagnostics(
   } catch {
     checks.push({
       name: "mountSentinel",
-      status: options.requireExistingCache ? "error" : "ok",
-      detail: options.requireExistingCache
-        ? `Missing ${MOUNT_SENTINEL_FILE} (drive may not be mounted)`
+      status: options.requireExistingCache && !mountGuardOk ? "error" : "ok",
+      detail: options.requireExistingCache && !mountGuardOk
+        ? `Missing ${MOUNT_SENTINEL_FILE} and cache files (drive may not be mounted)`
         : "Not initialized yet (created automatically on first sync)",
     });
   }
 
-  // 7. Single-pass scan for orphaned `.part`, `.extract.tmp`/`.old.tmp`, and `.trash` usage
+  // 7. Single-pass bounded-concurrency scan for orphaned `.part`, `.<hex8>.tmp`, `.extract.tmp`/`.old.tmp`, and `.trash` usage
   const partPaths: string[] = [];
   const tempDirs: string[] = [];
   const trashPaths: string[] = [];
 
   async function scanDir(dir: string, inTrash: boolean): Promise<void> {
+    const subdirs: Array<{ path: string; inTrash: boolean }> = [];
     try {
       for await (const entry of Deno.readDir(dir)) {
         if (entry.isSymlink) continue;
         const full = resolve(dir, entry.name);
         if (entry.isDirectory) {
           if (!inTrash && entry.name.toLowerCase() === ".trash") {
-            await scanDir(full, true);
+            subdirs.push({ path: full, inTrash: true });
           } else if (
             !inTrash &&
             (entry.name.endsWith(".extract.tmp") ||
@@ -331,7 +371,7 @@ export async function runDoctorDiagnostics(
           ) {
             tempDirs.push(full);
           } else {
-            await scanDir(full, inTrash);
+            subdirs.push({ path: full, inTrash });
           }
         } else if (entry.isFile) {
           if (inTrash) {
@@ -342,7 +382,8 @@ export async function runDoctorDiagnostics(
             entry.name.endsWith(".zip.tmp") ||
             entry.name.endsWith(".hlink.tmp") ||
             entry.name.endsWith(".snap.tmp") ||
-            entry.name.endsWith(".tail.bak")
+            entry.name.endsWith(".tail.bak") ||
+            ATOMIC_TMP_RE.test(entry.name)
           ) {
             partPaths.push(full);
           }
@@ -350,6 +391,12 @@ export async function runDoctorDiagnostics(
       }
     } catch {
       // Directory may not exist
+    }
+    const BATCH = 8;
+    for (let i = 0; i < subdirs.length; i += BATCH) {
+      await Promise.all(
+        subdirs.slice(i, i + BATCH).map((s) => scanDir(s.path, s.inTrash)),
+      );
     }
   }
   await scanDir(rootDir, false);
@@ -453,7 +500,23 @@ export async function runDoctorDiagnostics(
     });
   }
 
-  // 9. Hardware checksum acceleration status
+  // 9. USB / Filesystem portability check
+  const fsCaps = await inspectFilesystemCapabilities(
+    rootDir,
+    undefined,
+    Boolean(options.linkDuplicates || options.dedupDisk),
+  );
+  checks.push({
+    name: "filesystem",
+    status: fsCaps.warnings.length > 0 ? "warn" : "ok",
+    detail: fsCaps.warnings.length > 0
+      ? `${fsCaps.fsType} — ${fsCaps.warnings.join("; ")}`
+      : `${fsCaps.fsType} (hardlinks=${
+        fsCaps.supportsHardlinks ? "yes" : "no"
+      })`,
+  });
+
+  // 10. Hardware checksum acceleration status
   const hashInfo = getHashBackendInfo();
   checks.push({
     name: "hashEngines",

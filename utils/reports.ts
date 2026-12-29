@@ -5,6 +5,7 @@ import {
   diffAgainstCalibre,
   readCalibreLibrary,
 } from "./calibre.ts";
+import { normalizeCanonicalTitle } from "./canonicalDedup.ts";
 import {
   getChecksumCacheKey,
   getExpectedApiHashFingerprint,
@@ -25,6 +26,7 @@ import {
   writeRawStdout,
 } from "./progressWrapper.ts";
 import {
+  type FileHistoryRecord,
   type RunHistoryRecord,
   type SqliteCombinedSearchResult,
   unwrapChecksumsMap,
@@ -304,13 +306,39 @@ export async function printStorageReport(
   const statMap = await statFilesBatched(paths);
   const rawChecksums = unwrapChecksumsMap(checksums);
 
+  // Also detect `--extract-clean` extracted directories when archive file was removed
+  const missingExtractables: number[] = [];
+  for (let i = 0; i < filteredBundles.length; i++) {
+    const st = statMap.get(filteredBundles[i].filePath);
+    if (
+      (!st || !st.isFile || st.size === 0) &&
+      isExtractableArchive(filteredBundles[i].filePath)
+    ) {
+      missingExtractables.push(i);
+    }
+  }
+  const extractDirSet = new Set<number>();
+  if (missingExtractables.length > 0) {
+    const extractDirs = missingExtractables.map((idx) =>
+      getExtractedDirPath(filteredBundles[idx].filePath)
+    );
+    const dirStatMap = await statFilesBatched(extractDirs);
+    for (let j = 0; j < missingExtractables.length; j++) {
+      if (dirStatMap.get(extractDirs[j])?.isDirectory) {
+        extractDirSet.add(missingExtractables[j]);
+      }
+    }
+  }
+
   let catalogBytes = 0;
   let localBytes = 0;
   let localCount = 0;
   let embeddedCbzCount = 0;
   let duplicateHashCount = 0;
   let duplicateHashBytes = 0;
+  let hardlinkedCount = 0;
   const seenContentHashes = new Set<string>();
+  const seenInodes = new Set<string>();
   const byBundle = new Map<
     string,
     { count: number; localCount: number; bytes: number; localBytes: number }
@@ -324,14 +352,29 @@ export async function printStorageReport(
     { count: number; localBytes: number; bytes: number }
   >();
 
-  for (const item of filteredBundles) {
+  for (let idx = 0; idx < filteredBundles.length; idx++) {
+    const item = filteredBundles[idx];
     const apiSize = item.file_size ?? 0;
     catalogBytes += apiSize;
     const st = statMap.get(item.filePath);
-    const onDiskSize = st?.isFile ? st.size : 0;
+    const isExtractedDir = extractDirSet.has(idx);
+    const onDiskSize = st?.isFile ? st.size : (isExtractedDir ? apiSize : 0);
+
+    // Avoid double-counting hardlinked files (same dev + ino) in true physical disk usage
+    let physicalContribution = onDiskSize;
+    if (st?.isFile && st.ino !== null && st.dev !== null && st.ino > 0) {
+      const inodeKey = `${st.dev}:${st.ino}`;
+      if (seenInodes.has(inodeKey)) {
+        physicalContribution = 0;
+        hardlinkedCount++;
+      } else {
+        seenInodes.add(inodeKey);
+      }
+    }
+
     if (onDiskSize > 0) {
       localCount++;
-      localBytes += onDiskSize;
+      localBytes += physicalContribution;
     }
 
     const ck = getChecksumCacheKey(
@@ -345,10 +388,10 @@ export async function printStorageReport(
     const hashId = (cached?.sha1 || item.sha1 || cached?.md5 || item.md5 || "")
       .trim()
       .toLowerCase();
-    if (hashId && onDiskSize > 0) {
+    if (hashId && physicalContribution > 0) {
       if (seenContentHashes.has(hashId)) {
         duplicateHashCount++;
-        duplicateHashBytes += onDiskSize;
+        duplicateHashBytes += physicalContribution;
       } else {
         seenContentHashes.add(hashId);
       }
@@ -365,7 +408,7 @@ export async function printStorageReport(
     bEnt.bytes += apiSize;
     if (onDiskSize > 0) {
       bEnt.localCount++;
-      bEnt.localBytes += onDiskSize;
+      bEnt.localBytes += physicalContribution;
     }
     byBundle.set(bKey, bEnt);
 
@@ -373,14 +416,14 @@ export async function printStorageReport(
     const pEnt = byPublisher.get(pKey) ?? { count: 0, localBytes: 0, bytes: 0 };
     pEnt.count++;
     pEnt.bytes += apiSize;
-    pEnt.localBytes += onDiskSize;
+    pEnt.localBytes += physicalContribution;
     byPublisher.set(pKey, pEnt);
 
     const fKey = item.structName.toUpperCase();
     const fEnt = byFormat.get(fKey) ?? { count: 0, localBytes: 0, bytes: 0 };
     fEnt.count++;
     fEnt.bytes += apiSize;
-    fEnt.localBytes += onDiskSize;
+    fEnt.localBytes += physicalContribution;
     byFormat.set(fKey, fEnt);
   }
 
@@ -408,6 +451,7 @@ export async function printStorageReport(
             localCount,
             catalogBytes,
             localBytes,
+            hardlinkedCount,
             embeddedCbzCount,
             duplicateHashCount,
             duplicateHashBytes,
@@ -434,6 +478,13 @@ export async function printStorageReport(
       yellow(formatBytes(catalogBytes))
     } across ${totalBundlesCount} bundles`,
   );
+  if (hardlinkedCount > 0) {
+    console.log(
+      `  Hardlinked Files:     ${
+        green(String(hardlinkedCount))
+      } (zero extra disk space)`,
+    );
+  }
   if (embeddedCbzCount > 0) {
     console.log(`  Embedded ComicInfo:   ${embeddedCbzCount} CBZ archive(s)`);
   }
@@ -534,6 +585,7 @@ export function printSqliteSearchResults(
       bundle: i.bundleTitle,
       gameKey: i.gamekey,
       date: formatIsoDate(i.created),
+      ...(i.itemIndex !== undefined ? { itemIndex: i.itemIndex } : {}),
       product: i.name,
       platforms: i.platform ? i.platform.split(",").filter(Boolean) : [],
       formats: i.formats ? i.formats.split(",").filter(Boolean) : [],
@@ -571,7 +623,7 @@ export function printSqliteSearchResults(
   }
   for (let i = 0; i < combined.length; i++) {
     const r = combined[i];
-    const rawTag = r.kind === "key" ? "[KEY]" : `#${i + 1}`;
+    const rawTag = r.kind === "key" ? "[KEY]" : `#${r.itemIndex ?? i + 1}`;
     const paddedTag = r.kind === "key"
       ? yellow(rawTag.padEnd(6))
       : green(rawTag.padEnd(6));
@@ -632,12 +684,24 @@ export async function printBundlesList(
 
   let calibreMissingByGameKey: Map<string, number> | undefined;
   if (options?.notInCalibre) {
-    const calibreIdx = readCalibreLibrary(options.notInCalibre);
-    const diff = diffAgainstCalibre(filteredBundles, calibreIdx);
-    calibreMissingByGameKey = diff.bundlesMissingItems;
-    visibleBundles = visibleBundles.filter((b) =>
-      (calibreMissingByGameKey!.get(b.gamekey) ?? 0) > 0
-    );
+    try {
+      const calibreIdx = readCalibreLibrary(options.notInCalibre);
+      const diff = diffAgainstCalibre(filteredBundles, calibreIdx);
+      calibreMissingByGameKey = diff.bundlesMissingItems;
+      visibleBundles = visibleBundles.filter((b) =>
+        (calibreMissingByGameKey!.get(b.gamekey) ?? 0) > 0
+      );
+    } catch (err) {
+      const msg = `Could not read Calibre library at ${options.notInCalibre}: ${
+        err instanceof Error ? err.message : String(err)
+      }`;
+      if (jsonOutput) {
+        writeRawStdout(`${JSON.stringify({ error: msg }, null, 2)}\n`);
+      } else {
+        console.error(red(`Error: ${msg}`));
+      }
+      return;
+    }
   }
 
   const selectedFields = options?.field?.filter(Boolean) ?? [];
@@ -1587,4 +1651,205 @@ export function printRunSummary(totals: Totals, jsonOutput = false): void {
     }
   }
   console.log("");
+}
+
+export interface CrossBundleUpgradeEntry {
+  canonicalTitle: string;
+  itemName: string;
+  olderBundle: string;
+  olderGameKey: string;
+  olderFormats: string[];
+  olderDate: string;
+  newerBundle: string;
+  newerGameKey: string;
+  newerFormats: string[];
+  newerDate: string;
+  gainedFormats: string[];
+  reason: string;
+}
+
+export interface UpgradesReport {
+  crossBundleUpgrades: CrossBundleUpgradeEntry[];
+  recordedHistory: FileHistoryRecord[];
+}
+
+/**
+ * Analyzes bundles for cross-bundle edition/format upgrades (same canonical title appearing
+ * across multiple bundles with new/higher-fidelity formats like CBZ/EPUB/PDF (HD) or newer
+ * revisions) alongside persisted SQLite `file_history` records (`upgrades` command).
+ */
+export function buildUpgradesReport(
+  bundles: Bundle[],
+  fileHistory: FileHistoryRecord[] = [],
+  options?: Partial<Options>,
+): UpgradesReport {
+  const filters = options ? compileItemFilters(options) : undefined;
+  interface Occurrence {
+    bundle: string;
+    gameKey: string;
+    createdMs: number;
+    createdIso: string;
+    itemName: string;
+    formats: string[];
+    maxSize: number;
+    hashes: Set<string>;
+  }
+  const byTitle = new Map<string, Occurrence[]>();
+
+  for (const b of bundles) {
+    if (filters && !bundleMatchesFilters(b, filters)) continue;
+    const createdMs = new Date(b.created).getTime() || 0;
+    const createdIso = formatIsoDate(b.created);
+    for (const sp of b.subproducts ?? []) {
+      const canon = normalizeCanonicalTitle(sp.human_name || sp.machine_name);
+      if (!canon || canon.length < 3) continue;
+      const fmts = new Set<string>();
+      const hashes = new Set<string>();
+      let maxSize = 0;
+      for (const dl of sp.downloads ?? []) {
+        for (const st of dl.download_struct ?? []) {
+          if (st.name) fmts.add(st.name.trim().toUpperCase());
+          if (st.file_size && st.file_size > maxSize) maxSize = st.file_size;
+          if (st.sha1) hashes.add(st.sha1.toLowerCase());
+          else if (st.md5) hashes.add(st.md5.toLowerCase());
+        }
+      }
+      if (fmts.size === 0) continue;
+      const list = byTitle.get(canon) ?? [];
+      list.push({
+        bundle: b.product?.human_name || b.gamekey,
+        gameKey: b.gamekey,
+        createdMs,
+        createdIso,
+        itemName: sp.human_name || sp.machine_name,
+        formats: [...fmts].sort(),
+        maxSize,
+        hashes,
+      });
+      byTitle.set(canon, list);
+    }
+  }
+
+  const crossBundleUpgrades: CrossBundleUpgradeEntry[] = [];
+  for (const [canon, occurrences] of byTitle) {
+    if (occurrences.length < 2) continue;
+    // Deduplicate identical gamekeys
+    const uniqueByBundle = new Map<string, Occurrence>();
+    for (const occ of occurrences) {
+      if (!uniqueByBundle.has(occ.gameKey)) {
+        uniqueByBundle.set(occ.gameKey, occ);
+      }
+    }
+    const sorted = [...uniqueByBundle.values()].sort(
+      (a, b) => a.createdMs - b.createdMs,
+    );
+    if (sorted.length < 2) continue;
+    const oldest = sorted[0];
+    const newest = sorted[sorted.length - 1];
+    const oldSet = new Set(oldest.formats);
+    const gainedFormats = newest.formats.filter((f) => !oldSet.has(f));
+    const hashChanged = oldest.hashes.size > 0 &&
+      newest.hashes.size > 0 &&
+      ![...newest.hashes].some((h) => oldest.hashes.has(h));
+    if (gainedFormats.length === 0 && !hashChanged) continue;
+
+    const reasons: string[] = [];
+    if (gainedFormats.length > 0) {
+      reasons.push(`new format(s): ${gainedFormats.join(", ")}`);
+    }
+    if (hashChanged) {
+      reasons.push("updated file revision");
+    }
+
+    crossBundleUpgrades.push({
+      canonicalTitle: canon,
+      itemName: newest.itemName,
+      olderBundle: oldest.bundle,
+      olderGameKey: oldest.gameKey,
+      olderFormats: oldest.formats,
+      olderDate: oldest.createdIso,
+      newerBundle: newest.bundle,
+      newerGameKey: newest.gameKey,
+      newerFormats: newest.formats,
+      newerDate: newest.createdIso,
+      gainedFormats,
+      reason: reasons.join("; "),
+    });
+  }
+
+  crossBundleUpgrades.sort((a, b) =>
+    b.newerDate.localeCompare(a.newerDate) ||
+    a.itemName.localeCompare(b.itemName)
+  );
+
+  return {
+    crossBundleUpgrades,
+    recordedHistory: fileHistory,
+  };
+}
+
+export function printUpgradesReport(
+  bundles: Bundle[],
+  fileHistory: FileHistoryRecord[] = [],
+  jsonOutput = false,
+  options?: Partial<Options>,
+): UpgradesReport {
+  const report = buildUpgradesReport(bundles, fileHistory, options);
+  if (jsonOutput) {
+    writeRawStdout(`${JSON.stringify(report, null, 2)}\n`);
+    return report;
+  }
+
+  console.log(
+    `\n${
+      cyan(
+        `=== Cross-Bundle Upgrades & Revisions (${report.crossBundleUpgrades.length} title(s), ${report.recordedHistory.length} history event(s)) ===`,
+      )
+    }`,
+  );
+  if (report.crossBundleUpgrades.length === 0) {
+    console.log("  No cross-bundle format or file revision upgrades detected.");
+  } else {
+    for (const u of report.crossBundleUpgrades.slice(0, 50)) {
+      console.log(
+        `  ${green(u.itemName)} — ${yellow(u.reason)}`,
+      );
+      console.log(
+        `    Old (${u.olderDate || "?"}): ${u.olderBundle} [${
+          u.olderFormats.join(", ")
+        }]`,
+      );
+      console.log(
+        `    New (${u.newerDate || "?"}): ${u.newerBundle} [${
+          u.newerFormats.join(", ")
+        }]`,
+      );
+    }
+    if (report.crossBundleUpgrades.length > 50) {
+      console.log(
+        `  ... and ${
+          report.crossBundleUpgrades.length - 50
+        } more (use --json for full list)`,
+      );
+    }
+  }
+
+  if (report.recordedHistory.length > 0) {
+    console.log(`\n${cyan("--- Recorded File Revision History ---")}`);
+    for (const h of report.recordedHistory.slice(0, 25)) {
+      const when = h.recordedAt.replace("T", " ").slice(0, 19);
+      const detail = h.oldFormat && h.newFormat && h.oldFormat !== h.newFormat
+        ? `${h.oldFormat} -> ${h.newFormat}`
+        : h.oldHash && h.newHash
+        ? `${h.oldHash.slice(0, 8)} -> ${h.newHash.slice(0, 8)}`
+        : h.eventType;
+      console.log(
+        `  ${when} | ${
+          h.eventType.padEnd(14)
+        } | ${h.itemName} (${detail}) — ${h.bundleTitle}`,
+      );
+    }
+  }
+  console.log("");
+  return report;
 }

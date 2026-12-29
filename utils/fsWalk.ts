@@ -4,8 +4,8 @@ import { forgetEnsuredDir, LOCK_FILE_NAME, normalizeFsKey } from "./fsStore.ts";
 import { Options } from "../types/general.ts";
 
 const SKIP_FILE_EXT_RE = /\.(?:json|log|tmp|lock|ndjson|bak)$/i;
-const SKIP_FILE_WITH_PART_EXT_RE =
-  /\.(?:json|log|tmp|lock|ndjson|bak|part|part\.meta)$/i;
+const SKIP_FILE_WITH_PART_EXT_RE = /\.(?:json|log|tmp|lock|ndjson|bak|part)$/i;
+const SKIP_STAGING_DIR_RE = /\.(?:extract|old|cbr2cbz)\.tmp$/i;
 const ROTATED_LOG_RE = /^humblebundle\.log\.\d+$/i;
 export const CHECKSUM_MANIFEST_FILES = new Set(["SHA1SUMS", "MD5SUMS"]);
 export const MOUNT_SENTINEL_FILE_NAME = ".humble-dl.mount-id";
@@ -104,7 +104,10 @@ export async function* walkExistingFiles(
         if (entry.isSymlink) continue;
         const fullPath = joinResolved(dir, entry.name);
         if (entry.isDirectory) {
-          if (entry.name.toLowerCase() === ".trash") continue;
+          const lowerDir = entry.name.toLowerCase();
+          if (lowerDir === ".trash" || SKIP_STAGING_DIR_RE.test(lowerDir)) {
+            continue;
+          }
           if (skipDirPaths && skipDirPaths.has(normalizeFsKey(fullPath))) {
             continue;
           }
@@ -115,7 +118,6 @@ export async function* walkExistingFiles(
             entry.name === LOCK_FILE_NAME ||
             extSkipRe.test(entry.name) ||
             lowerName.endsWith(".part.meta") ||
-            lowerName.endsWith(".tail.bak") ||
             (dir === rootDir &&
               (CHECKSUM_MANIFEST_FILES.has(entry.name.toUpperCase()) ||
                 INTERNAL_ROOT_FILES.has(lowerName) ||
@@ -203,13 +205,15 @@ export async function statFilesBatched(
 }
 
 /**
- * Recursively removes empty subfolders within a directory, traversing sibling
- * subdirectories concurrently.
+ * Recursively removes empty subfolders within a directory, returning `true` when
+ * `folder` itself was removed so parents skip guaranteed-`ENOTEMPTY` syscalls.
+ * Bounds concurrency cleanly across levels instead of exponential fan-out.
  */
 export async function deleteEmptyFolders(
   folder: string,
   isRoot = true,
-): Promise<void> {
+  maxConcurrency = 16,
+): Promise<boolean> {
   try {
     const subDirs: string[] = [];
     let hasNonRemovableEntries = false;
@@ -220,24 +224,146 @@ export async function deleteEmptyFolders(
         hasNonRemovableEntries = true;
       }
     }
+    let remainingSubDirs = subDirs.length;
     if (subDirs.length > 0) {
-      const CONCURRENCY = 16;
-      for (let i = 0; i < subDirs.length; i += CONCURRENCY) {
-        await Promise.all(
-          subDirs.slice(i, i + CONCURRENCY).map((d) =>
-            deleteEmptyFolders(d, false)
+      const childConcurrency = Math.max(1, Math.min(maxConcurrency, 8));
+      for (let i = 0; i < subDirs.length; i += childConcurrency) {
+        const results = await Promise.all(
+          subDirs.slice(i, i + childConcurrency).map((d) =>
+            deleteEmptyFolders(
+              d,
+              false,
+              Math.max(1, Math.floor(maxConcurrency / 2)),
+            )
           ),
         );
+        for (const removed of results) {
+          if (removed) remainingSubDirs--;
+        }
       }
     }
 
-    if (!isRoot && !hasNonRemovableEntries) {
+    if (!isRoot && !hasNonRemovableEntries && remainingSubDirs === 0) {
       await Deno.remove(folder);
       forgetEnsuredDir(folder);
+      return true;
     }
   } catch {
-    // Suppress expected errors when directory is not empty
+    // Suppress expected errors when directory is not empty or unreadable
   }
+  return false;
+}
+
+export interface FilesystemCapabilities {
+  fsType?: string;
+  mountPoint?: string;
+  supportsHardlinks: boolean;
+  maxFileSizeBytes?: number;
+  warnings: string[];
+}
+
+const FAT32_MAX_FILE_BYTES = 4 * 1024 * 1024 * 1024 - 1; // 4 GiB - 1
+
+/**
+ * Inspects target filesystem characteristics (FAT32 4 GiB cap, exFAT/vfat lack of hardlinks)
+ * for USB portability pre-flight warnings in `doctor` and sync commands.
+ */
+export async function inspectFilesystemCapabilities(
+  targetDir: string,
+  plannedItems?: ReadonlyArray<{ filePath: string; file_size?: number }>,
+  needsHardlinks = false,
+): Promise<FilesystemCapabilities> {
+  const existingPath = await findExistingAncestor(targetDir);
+  let fsType: string | undefined;
+  let mountPoint: string | undefined;
+  const warnings: string[] = [];
+
+  try {
+    if (Deno.build.os === "linux") {
+      const mountsText = await Deno.readTextFile("/proc/mounts");
+      let bestLen = -1;
+      for (const line of mountsText.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        const cols = line.split(/\s+/);
+        if (cols.length < 3) continue;
+        const mnt = cols[1].replaceAll("\\040", " ");
+        const fst = cols[2].toLowerCase();
+        if (
+          (existingPath === mnt ||
+            existingPath.startsWith(mnt === "/" ? "/" : `${mnt}/`)) &&
+          mnt.length > bestLen
+        ) {
+          bestLen = mnt.length;
+          mountPoint = mnt;
+          fsType = fst;
+        }
+      }
+    } else if (Deno.build.os === "windows") {
+      const driveMatch = existingPath.match(/^([A-Za-z]):/);
+      if (driveMatch) {
+        const { success, stdout } = await new Deno.Command("powershell", {
+          args: [
+            "-NoProfile",
+            "-Command",
+            `(Get-Volume -DriveLetter '${
+              driveMatch[1].toUpperCase()
+            }').FileSystemType`,
+          ],
+          stdin: "null",
+          stdout: "piped",
+          stderr: "null",
+        }).output();
+        if (success) {
+          fsType = textDecoder.decode(stdout).trim().toLowerCase() || undefined;
+          mountPoint = `${driveMatch[1].toUpperCase()}:\\`;
+        }
+      }
+    }
+  } catch {
+    // Ignore mount inspection errors
+  }
+
+  const isFat32 = Boolean(
+    fsType && /^(?:vfat|fat32|msdos|fat)$/i.test(fsType),
+  );
+  const isExfat = Boolean(fsType && /^exfat$/i.test(fsType));
+  const supportsHardlinks = !isFat32 && !isExfat;
+  const maxFileSizeBytes = isFat32 ? FAT32_MAX_FILE_BYTES : undefined;
+
+  if (needsHardlinks && !supportsHardlinks) {
+    warnings.push(
+      `Target filesystem (${fsType}) does not support POSIX hardlinks; --link-duplicates / --dedup-disk will be skipped or fall back to copies.`,
+    );
+  }
+
+  if (plannedItems && plannedItems.length > 0) {
+    if (maxFileSizeBytes !== undefined) {
+      const oversized = plannedItems.filter(
+        (it) => (it.file_size ?? 0) > maxFileSizeBytes,
+      );
+      if (oversized.length > 0) {
+        warnings.push(
+          `${oversized.length} item(s) exceed FAT32's 4 GiB file size limit (e.g. ${
+            oversized[0].filePath
+          }). Consider formatting as exFAT/ext4/NTFS.`,
+        );
+      }
+    }
+    const longPaths = plannedItems.filter((it) => it.filePath.length > 250);
+    if (longPaths.length > 0) {
+      warnings.push(
+        `${longPaths.length} planned path(s) exceed 250 characters (may hit Windows MAX_PATH if mounted on Windows without LongPathsEnabled).`,
+      );
+    }
+  }
+
+  return {
+    fsType,
+    mountPoint,
+    supportsHardlinks,
+    maxFileSizeBytes,
+    warnings,
+  };
 }
 
 /**

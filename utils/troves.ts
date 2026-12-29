@@ -116,12 +116,13 @@ export function filterTroves(
 
         const rawTimestamp = download.uploaded_at || download.timestamp ||
           trove["date-added"];
-        const timestampMs = rawTimestamp
+        const timestampMs = rawTimestamp && rawTimestamp > 0
           ? (rawTimestamp < 1e11 ? rawTimestamp * 1000 : rawTimestamp)
-          : 0;
+          : NaN;
         const itemDate = new Date(timestampMs);
-        if (isNaN(itemDate.getTime())) continue;
-        if (!filters.matchesDate(itemDate)) continue;
+        if (!isNaN(itemDate.getTime()) && !filters.matchesDate(itemDate)) {
+          continue;
+        }
 
         const useTorrent = Boolean(options.torrent && download.url.bittorrent);
         const rawTargetUrl = useTorrent

@@ -1,5 +1,5 @@
 import { yellow } from "@std/fmt/colors";
-import { dirname, extname, relative, resolve } from "@std/path";
+import { basename, dirname, extname, relative, resolve } from "@std/path";
 import { getExtractedDirPath, isExtractableArchive } from "./archives.ts";
 import {
   ensureDirCached,
@@ -7,7 +7,7 @@ import {
   normalizeFsKey,
   renameWithWindowsRetry,
 } from "./fsStore.ts";
-import { stripFileExtension } from "./generic.ts";
+import { replaceFileExtension, stripFileExtension } from "./generic.ts";
 import {
   createStreamHasher,
   hashFileDirect,
@@ -255,6 +255,40 @@ export async function checksum(
  * @param downloadFolder Optional root download folder for relative path cache keys
  * @returns True if the file exists and passes hash verification
  */
+/**
+ * Checks whether a `.cbr` item was converted to a sibling `.cbz` via `cbr2cbz --delete-original`
+ * whose recorded `originalApiHash` still matches the expected Humble Bundle API hash.
+ */
+export async function resolveConvertedCbzSibling(
+  download: DownloadInfo,
+  rawCache: Record<string, Checksums>,
+  downloadFolder?: string,
+): Promise<
+  | {
+    cbzPath: string;
+    cbzCacheKey: string;
+    entry: Checksums;
+    stat: Deno.FileInfo;
+  }
+  | undefined
+> {
+  if (!download.filePath.toLowerCase().endsWith(".cbr")) return undefined;
+  const cbzPath = resolve(replaceFileExtension(download.filePath, ".cbz"));
+  const cbzBase = basename(cbzPath);
+  const cbzCacheKey = getChecksumCacheKey(cbzPath, cbzBase, downloadFolder);
+  const entry = rawCache[cbzCacheKey] ?? rawCache[cbzBase];
+  if (!entry?.originalApiHash) return undefined;
+  const expectedFp = getExpectedApiHashFingerprint(download);
+  if (expectedFp && entry.originalApiHash !== expectedFp) return undefined;
+  try {
+    const stat = await Deno.stat(cbzPath);
+    if (!stat.isFile || stat.size === 0) return undefined;
+    return { cbzPath, cbzCacheKey, entry, stat };
+  } catch {
+    return undefined;
+  }
+}
+
 export async function checkSignatureMatch(
   download: DownloadInfo,
   checksums: Record<string, Checksums>,
@@ -263,11 +297,51 @@ export async function checkSignatureMatch(
   downloadFolder?: string,
   workerPool?: CryptoWorkerPool,
 ): Promise<boolean> {
+  const rawCache = unwrapChecksumsMap(checksums);
   let stat: Deno.FileInfo;
   try {
     stat = await Deno.stat(download.filePath);
     if (!stat.isFile) return false;
   } catch {
+    // Recognize sibling `.cbz` produced by `cbr2cbz --delete-original`
+    const converted = await resolveConvertedCbzSibling(
+      download,
+      rawCache,
+      downloadFolder,
+    );
+    if (!converted) return false;
+    const fileMtime = converted.stat.mtime?.getTime();
+    if (
+      converted.entry.verifiedSize === converted.stat.size &&
+      (converted.entry.verifiedMtime === undefined ||
+        fileMtime === undefined ||
+        converted.entry.verifiedMtime === fileMtime)
+    ) {
+      return true;
+    }
+    if (
+      converted.entry.verifiedSize === converted.stat.size &&
+      converted.entry.sha1
+    ) {
+      const diskSha = workerPool
+        ? await workerPool.hashFile(converted.cbzPath, converted.stat.size, {
+          sha1: true,
+          md5: false,
+        })
+        : await checksum(converted.cbzPath, progress, converted.stat.size, {
+          sha1: true,
+          md5: false,
+        });
+      totals.checksums++;
+      if (diskSha.sha1 === converted.entry.sha1) {
+        checksums[converted.cbzCacheKey] = {
+          ...converted.entry,
+          verifiedSize: converted.stat.size,
+          ...(fileMtime !== undefined ? { verifiedMtime: fileMtime } : {}),
+        };
+        return true;
+      }
+    }
     return false;
   }
 
@@ -276,7 +350,6 @@ export async function checkSignatureMatch(
     download.fileName,
     downloadFolder,
   );
-  const rawCache = unwrapChecksumsMap(checksums);
   const previousEntry = rawCache[cacheKey] ?? rawCache[download.fileName];
   const fileMtime = stat.mtime?.getTime();
   const expectedApiFingerprint = getExpectedApiHashFingerprint(download);
@@ -445,11 +518,15 @@ export async function checkSignatureMatch(
       ? await workerPool.hashFile(download.filePath, stat.size, reqOpts)
       : await checksum(download.filePath, progress, stat.size, reqOpts);
     totals.checksums++;
+    // Carry forward any MD5 already computed from disk during the initial check to avoid a 3rd read
+    const freshWithExistingMd5: Checksums = lazyCheck.computedMd5 && hash.md5
+      ? { ...fresh, md5: hash.md5 }
+      : fresh;
     const lazyFresh = await verifyHashWithLazyMd5Fallback(
       download,
       download.filePath,
       stat.size,
-      fresh,
+      freshWithExistingMd5,
       progress,
       totals,
       workerPool,
@@ -777,7 +854,7 @@ async function moveFileCrossDevice(src: string, dst: string): Promise<void> {
     const msg = err instanceof Error ? err.message : String(err);
     if (
       err instanceof Deno.errors.NotSupported ||
-      /cross-device|EXDEV/i.test(msg)
+      /cross-device|EXDEV|os error 17\b|different disk drive/i.test(msg)
     ) {
       // Atomic cross-device copy via temp file + rename so crashes never leave a truncated target
       const tmpDst = `${dst}.${crypto.randomUUID().slice(0, 8)}.tmp`;
@@ -923,50 +1000,88 @@ async function transferSidecars(
     const dstDirKey = normalizeFsKey(dstDir);
     const dstIdxPromise = dirIndexCache?.get(dstDirKey);
     const dstIdx = dstIdxPromise ? await dstIdxPromise : undefined;
-    if (dstIdx) {
+    const registerDstMedia = () => {
+      if (!dstIdx) return;
       let dstSet = dstIdx.mediaByStem.get(targetStemKey);
       if (!dstSet) {
         dstSet = new Set<string>();
         dstIdx.mediaByStem.set(targetStemKey, dstSet);
       }
       dstSet.add(targetFsKey);
+    };
+    if (dstIdx && dstIdx !== idx) {
+      await withStemLock(dstIdx, targetStemKey, () => {
+        registerDstMedia();
+        return Promise.resolve();
+      });
+    } else {
+      registerDstMedia();
     }
 
     if (existingPairs.length === 0) return;
 
     const siblings = idx.mediaByStem.get(candidateStemKey);
-    const hasOtherMedia = Boolean(
-      siblings &&
-        (siblings.size > 1 ||
-          (siblings.size === 1 && !siblings.has(candidateFsKey))),
-    );
+    const hasOtherMedia = Boolean(siblings && siblings.size > 0);
     const copyInsteadOfMove = mode === "relocate" && hasOtherMedia;
 
+    const transferredSidecars: Array<{ ext: string; newSidecar: string }> = [];
     await Promise.all(
       existingPairs.map(async ({ ext, oldSidecar, key }) => {
         const newSidecar = `${targetStem}${ext}`;
+        let succeeded = false;
         if (mode === "relocate" && !copyInsteadOfMove) {
-          idx.sidecarByStemExt.delete(key);
-          await moveFileCrossDevice(oldSidecar, newSidecar).catch(() => {});
+          try {
+            await moveFileCrossDevice(oldSidecar, newSidecar);
+            idx.sidecarByStemExt.delete(key);
+            succeeded = true;
+          } catch {
+            // ignore
+          }
         } else if (copyInsteadOfMove) {
-          await copyFileAtomic(oldSidecar, newSidecar).catch(() => {});
+          try {
+            await copyFileAtomic(oldSidecar, newSidecar);
+            succeeded = true;
+          } catch {
+            // ignore
+          }
         } else {
           try {
             await Deno.link(oldSidecar, newSidecar);
+            succeeded = true;
           } catch (err) {
-            if (
-              !(err instanceof Deno.errors.NotFound) &&
-              !(err instanceof Deno.errors.AlreadyExists)
-            ) {
-              await copyFileAtomic(oldSidecar, newSidecar).catch(() => {});
+            if (err instanceof Deno.errors.AlreadyExists) {
+              succeeded = true;
+            } else if (!(err instanceof Deno.errors.NotFound)) {
+              try {
+                await copyFileAtomic(oldSidecar, newSidecar);
+                succeeded = true;
+              } catch {
+                // ignore
+              }
             }
           }
         }
-        if (dstIdx) {
-          dstIdx.sidecarByStemExt.set(`${targetStemKey}${ext}`, newSidecar);
+        if (succeeded) {
+          transferredSidecars.push({ ext, newSidecar });
         }
       }),
     );
+
+    if (dstIdx && transferredSidecars.length > 0) {
+      const recordDstSidecars = () => {
+        for (const { ext, newSidecar } of transferredSidecars) {
+          dstIdx.sidecarByStemExt.set(`${targetStemKey}${ext}`, newSidecar);
+        }
+      };
+      if (dstIdx !== idx) {
+        await withStemLock(dstIdx, targetStemKey, () => {
+          recordDstSidecars();
+          return Promise.resolve();
+        });
+      } else {
+        recordDstSidecars();
+      }
+    }
   });
 }
 
@@ -1054,10 +1169,15 @@ async function applyExistingCandidate(
           await Deno.link(candidatePath, targetPath);
         } catch (err) {
           if (err instanceof Deno.errors.AlreadyExists) {
-            await Deno.remove(targetPath).catch(() => {});
+            // Atomic replacement via tmpLink + rename so crashes never leave target missing
+            const tmpLink = `${targetPath}.${
+              crypto.randomUUID().slice(0, 8)
+            }.hlink.tmp`;
             try {
-              await Deno.link(candidatePath, targetPath);
+              await Deno.link(candidatePath, tmpLink);
+              await renameWithWindowsRetry(tmpLink, targetPath);
             } catch {
+              await Deno.remove(tmpLink).catch(() => {});
               await copyFileAtomic(candidatePath, targetPath);
             }
           } else {

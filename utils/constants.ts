@@ -64,6 +64,7 @@ export const SUPPORTED_BUNDLE_FIELDS = [
   "legacy",
 ] as const;
 export const SUPPORTED_EXPORT_SUMS = ["sha1", "md5", "both"] as const;
+export const SUPPORTED_CBZ_FORMATS = ["webp", "jpeg", "avif"] as const;
 export const SUPPORTED_BROWSERS = [
   "firefox",
   "librewolf",
@@ -130,6 +131,7 @@ export class CliOptionError extends Error {
 export const COMMANDS = {
   all: "all",
   audio: "audio",
+  auditMedia: "auditmedia",
   bundles: "bundles",
   calibreImport: "calibreimport",
   cbr2cbz: "cbr2cbz",
@@ -146,8 +148,11 @@ export const COMMANDS = {
   doctor: "doctor",
   duplicates: "duplicates",
   ebooks: "ebooks",
+  enrich: "enrich",
   export: "export",
   history: "history",
+  mirror: "mirror",
+  optimizeCbz: "optimizecbz",
   repair: "repair",
   restoreTrash: "restoretrash",
   search: "search",
@@ -156,6 +161,7 @@ export const COMMANDS = {
   stats: "stats",
   trove: "trove",
   unclaimed: "unclaimed",
+  upgrades: "upgrades",
   verify: "verify",
   videos: "videos",
 } as const;
@@ -218,6 +224,13 @@ export const COMMAND_ALIASES: Record<string, string> = {
   calibre: COMMANDS.calibreImport,
   "cbr-to-cbz": COMMANDS.cbr2cbz,
   "convert-cbr": COMMANDS.cbr2cbz,
+  "audit-media": COMMANDS.auditMedia,
+  audit: COMMANDS.auditMedia,
+  "enrich-metadata": COMMANDS.enrich,
+  backup: COMMANDS.mirror,
+  "optimize-cbz": COMMANDS.optimizeCbz,
+  "shrink-cbz": COMMANDS.optimizeCbz,
+  revisions: COMMANDS.upgrades,
   runs: COMMANDS.history,
   "restore-trash": COMMANDS.restoreTrash,
   untrash: COMMANDS.restoreTrash,
@@ -394,6 +407,60 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
       "Convert local .cbr archives to Stored .cbz (optionally embedding ComicInfo.xml & preserving API hash)",
     readOnly: true,
     requiresLock: true,
+    printsJsonDirectly: true,
+    offlineCacheable: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
+  },
+  [COMMANDS.auditMedia]: {
+    description:
+      "Audit local PDFs/EPUBs/CBZs for DRM encryption, broken spines, corrupt images, and truncated files",
+    readOnly: true,
+    skipChecksumSave: true,
+    skipChecksumLoad: true,
+    printsJsonDirectly: true,
+    offlineCacheable: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
+  },
+  [COMMANDS.optimizeCbz]: {
+    description:
+      "Re-encode oversized PNG/JPEG comic pages inside .cbz archives to WebP/AVIF/JPEG (--cbz-format, --cbz-quality, --cbz-min-savings)",
+    readOnly: true,
+    requiresLock: true,
+    printsJsonDirectly: true,
+    offlineCacheable: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
+  },
+  [COMMANDS.enrich]: {
+    description:
+      "Enrich ebook .opf sidecars with OpenLibrary metadata (authors, subjects, blurbs, publish dates) cached in library.db",
+    readOnly: true,
+    requiresLock: true,
+    skipChecksumSave: true,
+    skipChecksumLoad: true,
+    printsJsonDirectly: true,
+    offlineCacheable: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
+  },
+  [COMMANDS.mirror]: {
+    description:
+      "Incrementally mirror local library files, sidecars, and a consistent VACUUM INTO library.db snapshot to <destDir> (--clean)",
+    readOnly: true,
+    skipChecksumSave: true,
+    printsJsonDirectly: true,
+    offlineCacheable: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
+  },
+  [COMMANDS.upgrades]: {
+    description:
+      "Report cross-bundle edition/format upgrades and recorded file revision history from library.db",
+    readOnly: true,
+    skipChecksumSave: true,
+    skipChecksumLoad: true,
     printsJsonDirectly: true,
     offlineCacheable: true,
     supportsWatch: false,
@@ -1058,6 +1125,63 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     default: false,
     description:
       "Delete source `.cbr` file after successful verified conversion (`cbr2cbz --delete-original`)",
+  },
+  html: {
+    type: "boolean",
+    default: false,
+    description:
+      "Also generate a zero-server self-contained offline HTML catalog (`catalog.html`) during `export`",
+  },
+  readingList: {
+    type: "boolean",
+    default: false,
+    description:
+      "Generate ComicBookLover `.cbl` comic reading lists per bundle (for Komga, Kavita, Mylar, YACReader)",
+  },
+  calibreSyncMetadata: {
+    type: "boolean",
+    default: false,
+    description:
+      "Push `.opf` sidecars / Humble identifiers / tags into Calibre via `calibredb set_metadata` during `calibre-import`",
+  },
+  calibreAddFormats: {
+    type: "boolean",
+    default: false,
+    description:
+      "Merge missing ebook formats onto existing Calibre books via `calibredb add_format` during `calibre-import`",
+  },
+  calibreUser: {
+    type: "string",
+    description:
+      "Username for Calibre Content Server (`--calibre http://host:8080/#Library`)",
+  },
+  calibrePassword: {
+    type: "string",
+    description:
+      "Password for Calibre Content Server (`--calibre http://host:8080/#Library`)",
+  },
+  cbzFormat: {
+    type: "string",
+    default: "webp",
+    description:
+      "Target image codec for `optimize-cbz`: webp, jpeg, or avif (default webp)",
+  },
+  cbzQuality: {
+    type: "number",
+    default: 82,
+    description: "Target image quality (1-100) for `optimize-cbz` (default 82)",
+  },
+  cbzMinSavings: {
+    type: "number",
+    default: 10,
+    description:
+      "Minimum percentage size reduction required before replacing a `.cbz` in `optimize-cbz` (default 10)",
+  },
+  clean: {
+    type: "boolean",
+    default: false,
+    description:
+      "Remove orphaned files in destination directory no longer in the source library (`mirror --clean`)",
   },
 };
 

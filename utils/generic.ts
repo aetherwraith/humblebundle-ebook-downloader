@@ -32,6 +32,29 @@ export function stripFileExtension(filePath: string): string {
  * Replaces a file's extension (aware of compound extensions like `.hd.pdf` or `.tar.gz`)
  * with `newExt` (e.g. `".opf"` or `".jpg"`).
  */
+const utf8ByteEncoder = new TextEncoder();
+
+/**
+ * Truncates a filename (preserving its extension) so its UTF-8 encoding fits within
+ * `maxBytes` (default 255 bytes — the ext4/exFAT/NTFS single-component limit).
+ */
+export function truncateUtf8Filename(fileName: string, maxBytes = 255): string {
+  if (utf8ByteEncoder.encode(fileName).byteLength <= maxBytes) return fileName;
+  const stem = stripFileExtension(fileName);
+  const ext = fileName.slice(stem.length);
+  const extBytes = utf8ByteEncoder.encode(ext).byteLength;
+  const budget = Math.max(1, maxBytes - extBytes);
+  let out = "";
+  let used = 0;
+  for (const ch of stem) {
+    const chBytes = utf8ByteEncoder.encode(ch).byteLength;
+    if (used + chBytes > budget) break;
+    out += ch;
+    used += chBytes;
+  }
+  return `${out.replace(/[. ]+$/, "") || "file"}${ext}`;
+}
+
 export function replaceFileExtension(filePath: string, newExt: string): string {
   const prefixExt = newExt.startsWith(".") ? newExt : `.${newExt}`;
   return `${stripFileExtension(filePath)}${prefixExt}`;
@@ -144,7 +167,7 @@ export function aggregateHumbleCookies(
 
   const chosen = new Map<
     string,
-    { value: string; specificity: number; expiresSec: number }
+    { value: string; specificity: number; expiresSec: number; isAuth: boolean }
   >();
 
   for (const row of records) {
@@ -154,21 +177,12 @@ export function aggregateHumbleCookies(
     if (
       exp !== undefined &&
       Number.isFinite(exp) &&
-      exp > 0 &&
+      exp !== 0 &&
       exp <= MAX_VALID_EPOCH_SECONDS
     ) {
       if (exp < nowSec) {
         if (isAuth) hasExpiredAuthCookie = true;
         continue;
-      }
-      if (earliestSec === undefined || exp < earliestSec) {
-        earliestSec = exp;
-      }
-      if (
-        isAuth &&
-        (earliestAuthSec === undefined || exp < earliestAuthSec)
-      ) {
-        earliestAuthSec = exp;
       }
     }
 
@@ -191,7 +205,27 @@ export function aggregateHumbleCookies(
         value: row.value,
         specificity,
         expiresSec: effectiveExp,
+        isAuth,
       });
+    }
+  }
+
+  // Compute earliest expiry ONLY across the winning deduplicated cookies
+  for (const info of chosen.values()) {
+    if (
+      info.expiresSec > 0 &&
+      info.expiresSec < Number.MAX_SAFE_INTEGER &&
+      info.expiresSec <= MAX_VALID_EPOCH_SECONDS
+    ) {
+      if (earliestSec === undefined || info.expiresSec < earliestSec) {
+        earliestSec = info.expiresSec;
+      }
+      if (
+        info.isAuth &&
+        (earliestAuthSec === undefined || info.expiresSec < earliestAuthSec)
+      ) {
+        earliestAuthSec = info.expiresSec;
+      }
     }
   }
 
@@ -568,9 +602,9 @@ const VIDEO_QUALITY_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   ],
   [/720p|(?:^|[a-z_-])720(?:[_.-]|$)/i, "720p"],
   [/480p|(?:^|[a-z_-])480(?:[_.-]|$)/i, "480p"],
-  [/360p|(?:^|[a-z_-])360(?:[_.-]|$)/i, "360p"],
+  [/360p/i, "360p"],
   [/(?:^|[\W_])hd(?:$|[\W_])/i, "hd"],
-  [/(?:^|[\W_])sd(?:$|[\W_])/i, "sd"],
+  [/(?:^|[\W_])sd(?:\s*video)?(?:$|[\W_])(?![a-z])/i, "sd"],
 ];
 
 /**
