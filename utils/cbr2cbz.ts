@@ -1026,6 +1026,17 @@ export async function optimizeCbzLibrary(
   const optBar = progress && cbzItems.length > 0 && !options.json
     ? progress.create(cbzItems.length, 0, { file: "Optimizing CBZ" })
     : undefined;
+  if (progress && cbzItems.length > 0 && !options.json && !dryRun) {
+    progress.setSummaryProvider(() => {
+      const saved = Math.max(0, bytesBefore - bytesAfter);
+      const skipped = skippedNoPng + skippedLowSavings + skippedMissing;
+      return `Optimized: ${optimized} | Skipped: ${skipped}${
+        pagesDownscaled > 0 ? ` | Downscaled: ${pagesDownscaled} pgs` : ""
+      } | Saved: ${formatBytes(saved)}${
+        failed > 0 ? ` | Failed: ${failed}` : ""
+      }`;
+    });
+  }
 
   for (const item of cbzItems) {
     if (signal?.aborted) break;
@@ -1070,8 +1081,10 @@ export async function optimizeCbzLibrary(
       continue;
     }
 
+    optBar?.update(optBar.getValue(), { file: `Extracting: ${item.fileName}` });
     const stagingDir = await pickStagingDir(item.filePath, st.size, "cbr2cbz");
     registerActiveStagingDir(stagingDir);
+    let pageBar: ReturnType<MultiBarWrapper["create"]> | undefined;
     try {
       await Deno.mkdir(stagingDir, { recursive: true });
       const extRes = await extractZipArchive(item.filePath, stagingDir, {
@@ -1097,6 +1110,13 @@ export async function optimizeCbzLibrary(
         continue;
       }
 
+      optBar?.update(optBar.getValue(), { file: item.fileName });
+      pageBar = progress && !options.json
+        ? progress.create(targetPages.length, 0, {
+          file: `Encoding pages (${item.fileName})`,
+        })
+        : undefined;
+
       const newExt = `.${targetFormat}`;
       const entries: StoredZipSourceEntry[] = [];
       let transcodedCount = 0;
@@ -1107,11 +1127,13 @@ export async function optimizeCbzLibrary(
       );
       const replacements = new Map<string, { rel: string; path: string }>();
 
-      for (let i = 0; i < targetPages.length; i += encConcurrency) {
-        if (signal?.aborted) break;
-        const batch = targetPages.slice(i, i + encConcurrency);
-        await Promise.all(
-          batch.map(async (srcPagePath) => {
+      // Continuous pull-worker pool keeps all CPU cores busy without wave-barrier stalls
+      let nextPageIdx = 0;
+      const runPageWorker = async () => {
+        while (nextPageIdx < targetPages.length && !signal?.aborted) {
+          const srcPagePath = targetPages[nextPageIdx++];
+          const pageLabel = basename(srcPagePath);
+          try {
             const relPage = relative(stagingDir, srcPagePath);
             let downscaleHeight: number | undefined;
             if (maxHeight) {
@@ -1131,7 +1153,7 @@ export async function optimizeCbzLibrary(
                 false,
               )
             ) {
-              return;
+              continue;
             }
             const pageEncoder = downscaleHeight && resizeEncoder
               ? resizeEncoder
@@ -1172,8 +1194,21 @@ export async function optimizeCbzLibrary(
                 await Deno.remove(dstPath).catch(() => {});
               }
             }
-          }),
-        );
+          } finally {
+            pageBar?.increment(1, { file: `Page: ${pageLabel}` });
+          }
+        }
+      };
+      await Promise.all(
+        Array.from(
+          { length: Math.min(encConcurrency, targetPages.length) },
+          () => runPageWorker(),
+        ),
+      );
+
+      if (pageBar && progress) {
+        progress.remove(pageBar);
+        pageBar = undefined;
       }
 
       if (signal?.aborted) break;
@@ -1181,6 +1216,10 @@ export async function optimizeCbzLibrary(
         skippedLowSavings++;
         continue;
       }
+
+      optBar?.update(optBar.getValue(), {
+        file: `Repacking: ${item.fileName}`,
+      });
 
       for (const f of extractedFiles) {
         const rep = replacements.get(f);
@@ -1257,11 +1296,16 @@ export async function optimizeCbzLibrary(
         ),
       );
     } finally {
+      if (pageBar && progress) {
+        progress.remove(pageBar);
+        pageBar = undefined;
+      }
       await Deno.remove(stagingDir, { recursive: true }).catch(() => {});
       unregisterActiveStagingDir(stagingDir);
       optBar?.increment(1, { file: item.fileName });
     }
   }
+  progress?.setSummaryProvider(undefined);
   if (optBar && progress) progress.remove(optBar);
   progress?.stop();
 
