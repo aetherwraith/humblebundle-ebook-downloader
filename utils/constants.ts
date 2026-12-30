@@ -1177,6 +1177,12 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     description:
       "Minimum percentage size reduction required before replacing a `.cbz` in `optimize-cbz` (default 10)",
   },
+  allPages: {
+    type: "boolean",
+    default: false,
+    description:
+      "Also re-encode already-lossy comic pages (e.g. `.jpg` -> `.webp`/`.avif`) during `optimize-cbz` (default only converts lossless PNG/BMP/TIFF)",
+  },
   clean: {
     type: "boolean",
     default: false,
