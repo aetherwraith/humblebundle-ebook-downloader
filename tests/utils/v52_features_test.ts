@@ -3,7 +3,11 @@ import { exists } from "@std/fs/exists";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "@std/path";
 import { resolveEffectiveSidecarOptions } from "../../commands/maintenance.ts";
-import { isEligibleCbzPage, optimizeCbzLibrary } from "../../utils/cbr2cbz.ts";
+import {
+  isEligibleCbzPage,
+  optimizeCbzLibrary,
+  parseImageDimensionsFromBytes,
+} from "../../utils/cbr2cbz.ts";
 import {
   diffAgainstCalibre,
   findCalibreBook,
@@ -800,6 +804,51 @@ Deno.test("v5.2 F5/F6/F7 - upgrades report, auditMediaFile (DRM PDF/broken EPUB)
     assertEquals(optRes.scanned, 1);
     assertEquals(optRes.optimized, 1);
     assertEquals(optRes.skippedNoPng, 0);
+
+    // Pure-Deno image dimension parser (PNG, JPEG SOF0, WebP VP8X) for --cbz-max-height
+    assertEquals(parseImageDimensionsFromBytes(MINI_PNG), {
+      width: 1,
+      height: 1,
+    });
+    const fakeJpeg = new Uint8Array([
+      0xff,
+      0xd8, // SOI
+      0xff,
+      0xc0, // SOF0
+      0x00,
+      0x0b, // length 11
+      0x08, // precision
+      0x0b,
+      0xb8, // height = 3000
+      0x07,
+      0xd0, // width = 2000
+      0x01,
+      0x01,
+      0x11,
+      0x00,
+    ]);
+    assertEquals(parseImageDimensionsFromBytes(fakeJpeg), {
+      width: 2000,
+      height: 3000,
+    });
+    const fakeWebpX = new Uint8Array(30);
+    fakeWebpX.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+    fakeWebpX.set([0x57, 0x45, 0x42, 0x50], 8); // WEBP
+    fakeWebpX.set([0x56, 0x50, 0x38, 0x58], 12); // VP8X
+    fakeWebpX[24] = 0x3f;
+    fakeWebpX[25] = 0x06;
+    fakeWebpX[26] = 0x00;
+    fakeWebpX[27] = 0x5f;
+    fakeWebpX[28] = 0x09;
+    fakeWebpX[29] = 0x00;
+    assertEquals(parseImageDimensionsFromBytes(fakeWebpX), {
+      width: 1600,
+      height: 2400,
+    });
+    assertEquals(
+      isEligibleCbzPage("page01.jpg", "webp", false, false, true),
+      true,
+    );
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }

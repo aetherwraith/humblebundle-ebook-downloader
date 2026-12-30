@@ -534,6 +534,7 @@ export interface OptimizeCbzResult {
   skippedLowSavings: number;
   skippedMissing: number;
   failed: number;
+  pagesDownscaled?: number;
   bytesBefore: number;
   bytesAfter: number;
   bytesSaved: number;
@@ -557,23 +558,159 @@ const ALL_REENCODABLE_EXTS = new Set([
 ]);
 
 /**
+ * Parses pixel `{ width, height }` directly from PNG, JPEG, WebP, GIF, or BMP file
+ * headers in pure Deno (~0.05 ms, zero external processes) so `--cbz-max-height`
+ * strictly downscales oversized pages without ever upscaling smaller pages.
+ */
+export function parseImageDimensionsFromBytes(
+  buf: Uint8Array,
+): { width: number; height: number } | undefined {
+  if (buf.byteLength < 12) return undefined;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width/height at offsets 16/20 (BE)
+  if (
+    buf.byteLength >= 24 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  ) {
+    const width = view.getUint32(16, false);
+    const height = view.getUint32(20, false);
+    return width > 0 && height > 0 ? { width, height } : undefined;
+  }
+
+  // GIF: GIF87a / GIF89a, width/height at offsets 6/8 (LE)
+  if (
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38
+  ) {
+    const width = view.getUint16(6, true);
+    const height = view.getUint16(8, true);
+    return width > 0 && height > 0 ? { width, height } : undefined;
+  }
+
+  // BMP: 'BM', width/height at offsets 18/22 (signed LE)
+  if (buf.byteLength >= 26 && buf[0] === 0x42 && buf[1] === 0x4d) {
+    const width = Math.abs(view.getInt32(18, true));
+    const height = Math.abs(view.getInt32(22, true));
+    return width > 0 && height > 0 ? { width, height } : undefined;
+  }
+
+  // WebP: RIFF....WEBP + VP8 / VP8L / VP8X
+  if (
+    buf.byteLength >= 30 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    const chunk = String.fromCharCode(buf[12], buf[13], buf[14], buf[15]);
+    if (chunk === "VP8X") {
+      const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+      const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+      return width > 0 && height > 0 ? { width, height } : undefined;
+    }
+    if (
+      chunk === "VP8 " && buf[23] === 0x9d && buf[24] === 0x01 &&
+      buf[25] === 0x2a
+    ) {
+      const width = view.getUint16(26, true) & 0x3fff;
+      const height = view.getUint16(28, true) & 0x3fff;
+      return width > 0 && height > 0 ? { width, height } : undefined;
+    }
+    if (chunk === "VP8L" && buf[20] === 0x2f) {
+      const bits = view.getUint32(21, true);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >> 14) & 0x3fff) + 1;
+      return width > 0 && height > 0 ? { width, height } : undefined;
+    }
+  }
+
+  // JPEG: FF D8 -> scan markers for SOF0..SOF15 (excluding DHT/JPG/DAC)
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let pos = 2;
+    while (pos + 4 <= buf.byteLength) {
+      if (buf[pos] !== 0xff) {
+        pos++;
+        continue;
+      }
+      while (pos < buf.byteLength && buf[pos] === 0xff) pos++;
+      if (pos >= buf.byteLength) break;
+      const marker = buf[pos++];
+      if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (pos + 2 > buf.byteLength) break;
+      const segLen = view.getUint16(pos, false);
+      if (segLen < 2) break;
+      const isSof = marker >= 0xc0 &&
+        marker <= 0xcf &&
+        marker !== 0xc4 &&
+        marker !== 0xc8 &&
+        marker !== 0xcc;
+      if (isSof && pos + 7 <= buf.byteLength) {
+        const height = view.getUint16(pos + 3, false);
+        const width = view.getUint16(pos + 5, false);
+        return width > 0 && height > 0 ? { width, height } : undefined;
+      }
+      pos += segLen;
+    }
+  }
+
+  return undefined;
+}
+
+export async function readImageDimensions(
+  filePath: string,
+): Promise<{ width: number; height: number } | undefined> {
+  let f: Deno.FsFile | undefined;
+  try {
+    f = await Deno.open(filePath, { read: true });
+    const buf = new Uint8Array(65536);
+    const n = await f.read(buf);
+    if (!n || n <= 0) return undefined;
+    return parseImageDimensionsFromBytes(buf.subarray(0, n));
+  } catch {
+    return undefined;
+  } finally {
+    try {
+      f?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
  * Determines whether a comic archive entry is eligible for transcoding under
  * `optimize-cbz`. By default only lossless images (`.png`, `.bmp`, `.tif`/`.tiff`)
  * are re-encoded; when `allPages` is true, already-lossy formats (`.jpg`, `.webp`,
  * `.avif`) are also eligible whenever they differ from `targetFormat` (or always
- * when `overwrite` is also set).
+ * when `overwrite` is also set). When `hasMaxHeight` is true, any comic image
+ * entry is eligible so oversized pages can be checked and downscaled.
  */
 export function isEligibleCbzPage(
   entryName: string,
   targetFormat: CbzTargetFormat,
   allPages = false,
   overwrite = false,
+  hasMaxHeight = false,
 ): boolean {
   const norm = entryName.replaceAll("\\", "/");
   if (norm.endsWith("/") || /(?:^|\/)__MACOSX\//i.test(norm)) return false;
   const base = norm.slice(norm.lastIndexOf("/") + 1);
   if (base.startsWith(".")) return false;
   const ext = extname(base).toLowerCase();
+  if (hasMaxHeight) {
+    return ALL_REENCODABLE_EXTS.has(ext);
+  }
   if (!allPages) {
     return LOSSLESS_SOURCE_EXTS.has(ext);
   }
@@ -587,11 +724,14 @@ export function isEligibleCbzPage(
 
 async function detectImageEncoder(
   targetFormat: CbzTargetFormat,
+  requireResizeSupport = false,
 ): Promise<CbzImageEncoder | undefined> {
   const candidates: CbzImageEncoder[] = targetFormat === "webp"
     ? ["cwebp", "magick", "ffmpeg"]
     : targetFormat === "avif"
-    ? ["avifenc", "magick", "ffmpeg"]
+    ? (requireResizeSupport
+      ? ["magick", "ffmpeg"]
+      : ["avifenc", "magick", "ffmpeg"])
     : ["magick", "ffmpeg"];
   for (const cmd of candidates) {
     try {
@@ -616,11 +756,20 @@ async function transcodeComicImage(
   dstPath: string,
   targetFormat: CbzTargetFormat,
   quality: number,
+  downscaleHeight?: number,
   signal?: AbortSignal,
 ): Promise<boolean> {
   let args: string[];
   if (encoder === "cwebp") {
-    args = ["-quiet", "-q", String(quality), srcPath, "-o", dstPath];
+    args = [
+      "-quiet",
+      "-q",
+      String(quality),
+      ...(downscaleHeight ? ["-resize", "0", String(downscaleHeight)] : []),
+      srcPath,
+      "-o",
+      dstPath,
+    ];
   } else if (encoder === "avifenc") {
     // avifenc `--min` / `--max` quantizers (0=lossless .. 63=lowest); map quality 1..100 cleanly
     const cq = Math.max(0, Math.min(63, Math.round((100 - quality) * 0.63)));
@@ -635,7 +784,13 @@ async function transcodeComicImage(
       dstPath,
     ];
   } else if (encoder === "magick") {
-    args = [srcPath, "-quality", String(quality), dstPath];
+    args = [
+      srcPath,
+      ...(downscaleHeight ? ["-resize", `x${downscaleHeight}>`] : []),
+      "-quality",
+      String(quality),
+      dstPath,
+    ];
   } else if (targetFormat === "webp") {
     args = [
       "-y",
@@ -643,6 +798,7 @@ async function transcodeComicImage(
       "error",
       "-i",
       srcPath,
+      ...(downscaleHeight ? ["-vf", `scale=-2:${downscaleHeight}`] : []),
       "-quality",
       String(quality),
       dstPath,
@@ -655,6 +811,7 @@ async function transcodeComicImage(
       "error",
       "-i",
       srcPath,
+      ...(downscaleHeight ? ["-vf", `scale=-2:${downscaleHeight}`] : []),
       "-c:v",
       "libaom-av1",
       "-still-picture",
@@ -672,6 +829,7 @@ async function transcodeComicImage(
       "error",
       "-i",
       srcPath,
+      ...(downscaleHeight ? ["-vf", `scale=-2:${downscaleHeight}`] : []),
       "-q:v",
       String(Math.max(2, Math.min(31, Math.round((100 - quality) / 3.2)))),
       dstPath,
@@ -719,6 +877,9 @@ export async function optimizeCbzLibrary(
     : "webp";
   const allPages = Boolean(options.allPages);
   const overwrite = Boolean(options.overwrite);
+  const maxHeight = options.cbzMaxHeight && options.cbzMaxHeight >= 200
+    ? Math.round(options.cbzMaxHeight)
+    : undefined;
   const quality = Math.max(
     1,
     Math.min(100, Math.round(options.cbzQuality ?? 82)),
@@ -729,13 +890,21 @@ export async function optimizeCbzLibrary(
   );
   const dryRun = Boolean(options.dryRun);
   const defaultDryEncoder: CbzImageEncoder = targetFormat === "avif"
-    ? "avifenc"
+    ? (maxHeight ? "ffmpeg" : "avifenc")
     : targetFormat === "jpg"
     ? "magick"
     : "cwebp";
   const encoder = dryRun
     ? (await detectImageEncoder(targetFormat)) ?? defaultDryEncoder
     : await detectImageEncoder(targetFormat);
+  // `avifenc` lacks built-in scaling; detect `magick`/`ffmpeg` for oversized AVIF pages
+  const resizeEncoder: CbzImageEncoder | undefined = maxHeight
+    ? (encoder === "avifenc"
+      ? (dryRun
+        ? (await detectImageEncoder("avif", true)) ?? "ffmpeg"
+        : await detectImageEncoder("avif", true))
+      : encoder)
+    : encoder;
 
   if (!encoder) {
     const errMsg = targetFormat === "webp"
@@ -752,6 +921,7 @@ export async function optimizeCbzLibrary(
       skippedLowSavings: 0,
       skippedMissing: 0,
       failed: cbzItems.length > 0 ? 1 : 0,
+      pagesDownscaled: 0,
       bytesBefore: 0,
       bytesAfter: 0,
       bytesSaved: 0,
@@ -761,6 +931,15 @@ export async function optimizeCbzLibrary(
     return empty;
   }
 
+  if (maxHeight && !resizeEncoder && !dryRun) {
+    progressLog(
+      progress,
+      yellow(
+        `optimize-cbz: --cbz-max-height ${maxHeight} with AVIF requires \`magick\` or \`ffmpeg\` for downscaling (falling back to no resize).`,
+      ),
+    );
+  }
+
   const statMap = await statFilesBatched(cbzItems.map((d) => d.filePath));
   const rawChecksums = unwrapChecksumsMap(checksums);
   let optimized = 0;
@@ -768,6 +947,7 @@ export async function optimizeCbzLibrary(
   let skippedLowSavings = 0;
   let skippedMissing = 0;
   let failed = 0;
+  let pagesDownscaled = 0;
   let bytesBefore = 0;
   let bytesAfter = 0;
 
@@ -777,8 +957,8 @@ export async function optimizeCbzLibrary(
       `${
         dryRun ? "[Dry Run] Scanning" : "Optimizing"
       } ${cbzItems.length} .cbz archive(s) -> .${targetFormat} (encoder=${encoder}, q=${quality}${
-        allPages ? ", all-pages" : ", lossless-only"
-      })...`,
+        maxHeight ? `, max-height=${maxHeight}px` : ""
+      }${allPages ? ", all-pages" : ", lossless-only"})...`,
     );
   }
   const optBar = progress && cbzItems.length > 0 && !options.json
@@ -802,7 +982,13 @@ export async function optimizeCbzLibrary(
       continue;
     }
     const eligibleCdEntries = cdEntries.filter((name) =>
-      isEligibleCbzPage(name, targetFormat, allPages, overwrite)
+      isEligibleCbzPage(
+        name,
+        targetFormat,
+        allPages,
+        overwrite,
+        Boolean(maxHeight),
+      )
     );
     if (eligibleCdEntries.length === 0) {
       skippedNoPng++;
@@ -813,7 +999,9 @@ export async function optimizeCbzLibrary(
     if (dryRun) {
       progressLog(
         progress,
-        `[Dry Run] Would optimize ${eligibleCdEntries.length} page(s) in ${item.fileName} -> .${targetFormat} (q=${quality})`,
+        `[Dry Run] Would optimize up to ${eligibleCdEntries.length} page(s) in ${item.fileName} -> .${targetFormat} (q=${quality}${
+          maxHeight ? `, max-height=${maxHeight}px` : ""
+        })`,
       );
       optimized++;
       optBar?.increment(1, { file: item.fileName });
@@ -839,6 +1027,7 @@ export async function optimizeCbzLibrary(
           targetFormat,
           allPages,
           overwrite,
+          Boolean(maxHeight),
         )
       );
       if (targetPages.length === 0) {
@@ -849,6 +1038,7 @@ export async function optimizeCbzLibrary(
       const newExt = `.${targetFormat}`;
       const entries: StoredZipSourceEntry[] = [];
       let transcodedCount = 0;
+      let archiveDownscaled = 0;
       const encConcurrency = Math.max(
         1,
         Math.min(options.hashParallel || 4, 8),
@@ -860,6 +1050,33 @@ export async function optimizeCbzLibrary(
         const batch = targetPages.slice(i, i + encConcurrency);
         await Promise.all(
           batch.map(async (srcPagePath) => {
+            const relPage = relative(stagingDir, srcPagePath);
+            let downscaleHeight: number | undefined;
+            if (maxHeight) {
+              const dims = await readImageDimensions(srcPagePath);
+              if (dims && dims.height > maxHeight) {
+                downscaleHeight = maxHeight;
+              }
+            }
+            // If height is already <= maxHeight and page wouldn't otherwise be transcoded, skip!
+            if (
+              !downscaleHeight &&
+              !isEligibleCbzPage(
+                relPage,
+                targetFormat,
+                allPages,
+                overwrite,
+                false,
+              )
+            ) {
+              return;
+            }
+            const pageEncoder = downscaleHeight && resizeEncoder
+              ? resizeEncoder
+              : encoder;
+            const effectiveDownscale = pageEncoder === "avifenc"
+              ? undefined
+              : downscaleHeight;
             const sameExt = extname(srcPagePath).toLowerCase() === newExt;
             const dstPath = sameExt
               ? `${srcPagePath}.reenc${newExt}`
@@ -869,11 +1086,12 @@ export async function optimizeCbzLibrary(
               replaceFileExtension(srcPagePath, newExt),
             ).replaceAll("\\", "/");
             const ok = await transcodeComicImage(
-              encoder,
+              pageEncoder,
               srcPagePath,
               dstPath,
               targetFormat,
               quality,
+              effectiveDownscale,
               signal,
             );
             if (ok) {
@@ -887,6 +1105,7 @@ export async function optimizeCbzLibrary(
                   path: dstPath,
                 });
                 transcodedCount++;
+                if (effectiveDownscale) archiveDownscaled++;
               } else {
                 await Deno.remove(dstPath).catch(() => {});
               }
@@ -957,6 +1176,7 @@ export async function optimizeCbzLibrary(
 
       bytesBefore += st.size;
       bytesAfter += newStat.size;
+      pagesDownscaled += archiveDownscaled;
       optimized++;
       progressDebug(
         progress,
@@ -991,6 +1211,7 @@ export async function optimizeCbzLibrary(
     skippedLowSavings,
     skippedMissing,
     failed,
+    pagesDownscaled,
     bytesBefore,
     bytesAfter,
     bytesSaved,
@@ -1004,8 +1225,8 @@ export async function optimizeCbzLibrary(
     console.log(`\n${cyan("=== CBZ Image Optimization Summary ===")}`);
     console.log(
       `  Encoder         : ${encoder} (.${targetFormat}, q=${quality}${
-        allPages ? ", all-pages" : ", lossless-only"
-      })`,
+        maxHeight ? `, max-height=${maxHeight}px` : ""
+      }${allPages ? ", all-pages" : ", lossless-only"})`,
     );
     console.log(`  CBZ Scanned     : ${cbzItems.length}`);
     console.log(
@@ -1013,6 +1234,9 @@ export async function optimizeCbzLibrary(
         green(String(optimized))
       }`,
     );
+    if (pagesDownscaled > 0) {
+      console.log(`  Pages Downscaled: ${green(String(pagesDownscaled))}`);
+    }
     console.log(`  No Eligible Pgs : ${skippedNoPng}`);
     console.log(`  Low Savings Skip: ${skippedLowSavings}`);
     if (bytesBefore > 0) {

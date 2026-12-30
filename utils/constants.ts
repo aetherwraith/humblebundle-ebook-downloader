@@ -1177,6 +1177,11 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     description:
       "Minimum percentage size reduction required before replacing a `.cbz` in `optimize-cbz` (default 10)",
   },
+  cbzMaxHeight: {
+    type: "number",
+    description:
+      "Downscale comic pages taller than this pixel height (preserving aspect ratio, never upscaling; e.g. 2000 or 2400) during `optimize-cbz`",
+  },
   allPages: {
     type: "boolean",
     default: false,

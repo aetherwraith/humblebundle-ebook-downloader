@@ -185,6 +185,7 @@ export interface Options extends Record<string, unknown> {
   cbzFormat?: "webp" | "jpeg" | "avif";
   cbzQuality?: number;
   cbzMinSavings?: number;
+  cbzMaxHeight?: number;
   allPages?: boolean;
   clean?: boolean;
 }
