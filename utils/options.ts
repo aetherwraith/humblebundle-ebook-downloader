@@ -1251,6 +1251,20 @@ export function processOptions(
       );
     }
   }
+  if (options.cbzMaxHeight !== undefined) {
+    validateNumericOption(
+      options.cbzMaxHeight,
+      "--cbz-max-height",
+      200,
+      false,
+      true,
+    );
+    if (options.cbzMaxHeight > 20000) {
+      optionError(
+        `Invalid --cbz-max-height value: "${options.cbzMaxHeight}" (expected integer 200-20000)`,
+      );
+    }
+  }
   for (
     const [flagName, rawSpec] of [
       ["--notify-komga", options.notifyKomga],
