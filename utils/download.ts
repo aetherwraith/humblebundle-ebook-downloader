@@ -64,6 +64,7 @@ import {
 import { DownloadInfo, Options, Queues, Totals } from "../types/general.ts";
 import { Checksums } from "../types/bundle.ts";
 import { getTroveURL, parseRetryAfterMs, refreshDownloadUrl } from "./web.ts";
+import { cleanupActiveZipTempFilesSync } from "./zipReader.ts";
 
 // Track in-flight temporary .part files so shutdown cleans non-resumable temps
 const activePartFiles = new Set<string>();
@@ -253,6 +254,7 @@ export function cleanupActivePartFilesSync(ctx?: RunContext): void {
   ephemeralSet.clear();
   activeSet.clear();
   cleanupActiveStagingDirsSync();
+  cleanupActiveZipTempFilesSync();
 }
 
 function isVaultDownload(download: DownloadInfo): boolean {

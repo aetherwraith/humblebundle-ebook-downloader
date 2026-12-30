@@ -2,6 +2,7 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 import { exists } from "@std/fs/exists";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "@std/path";
+import { resolveEffectiveSidecarOptions } from "../../commands/maintenance.ts";
 import {
   diffAgainstCalibre,
   findCalibreBook,
@@ -35,7 +36,10 @@ import {
   createTrackedChecksumMap,
   openLibraryStateStore,
 } from "../../utils/sqliteCatalog.ts";
-import { writeStoredZipDetailed } from "../../utils/zipReader.ts";
+import {
+  appendOrReplaceZipEntry,
+  writeStoredZipDetailed,
+} from "../../utils/zipReader.ts";
 import { Bundle } from "../../types/bundle.ts";
 import { DownloadInfo, Options } from "../../types/general.ts";
 
@@ -697,6 +701,44 @@ Deno.test("v5.2 F5/F6/F7 - upgrades report, auditMediaFile (DRM PDF/broken EPUB)
     bar.stop();
     const logContent = await Deno.readTextFile(logPath);
     assertStringIncludes(logContent, "[ERROR] boom error");
+
+    // sidecars CLI flag scoping: explicit `--opf --overwrite` must NOT run covers/embedComicInfo from .humblerc.json
+    const rcOptions = {
+      downloadFolder: dir,
+      opf: true,
+      covers: true,
+      embedComicInfo: true,
+      overwrite: true,
+    } as Options;
+    const scoped = resolveEffectiveSidecarOptions(rcOptions, [
+      "sidecars",
+      "--opf",
+      "--overwrite",
+    ]);
+    assertEquals(scoped.explicitlyScoped, true);
+    assertEquals(scoped.effectiveOptions.opf, true);
+    assertEquals(scoped.effectiveOptions.covers, false);
+    assertEquals(scoped.effectiveOptions.embedComicInfo, false);
+
+    const unscoped = resolveEffectiveSidecarOptions(rcOptions, ["sidecars"]);
+    assertEquals(unscoped.explicitlyScoped, false);
+    assertEquals(unscoped.effectiveOptions.covers, true);
+    assertEquals(unscoped.effectiveOptions.embedComicInfo, true);
+
+    // appendOrReplaceZipEntry respects AbortSignal cleanly
+    const cbzAbort = join(dir, "abort_test.cbz");
+    await createSampleCbz(cbzAbort);
+    const ac = new AbortController();
+    ac.abort();
+    assertEquals(
+      await appendOrReplaceZipEntry(
+        cbzAbort,
+        "ComicInfo.xml",
+        "<ComicInfo/>",
+        ac.signal,
+      ),
+      false,
+    );
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }

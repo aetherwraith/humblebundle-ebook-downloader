@@ -19,6 +19,7 @@ import { enrichLibraryMetadata } from "../utils/enrich.ts";
 import { statFilesBatched, walkExistingFiles } from "../utils/fsWalk.ts";
 import { applyPostDownloadSidecars } from "../utils/hooks.ts";
 import { mirrorLibrary } from "../utils/mirror.ts";
+import { isOptionExplicitlySet } from "../utils/options.ts";
 import { MultiBarWrapper, writeRawStdout } from "../utils/progressWrapper.ts";
 import { printRunHistory, printUpgradesReport } from "../utils/reports.ts";
 import {
@@ -228,6 +229,59 @@ export async function runChecksumsCommand(
   }
 }
 
+const SIDECAR_FLAG_KEYS = [
+  "covers",
+  "opf",
+  "nfo",
+  "comicInfo",
+  "embedComicInfo",
+  "seriesJson",
+  "playlists",
+  "externalLinks",
+  "readingList",
+] as const;
+
+type SidecarFlagKey = (typeof SIDECAR_FLAG_KEYS)[number];
+
+/**
+ * When a user invokes `sidecars` with explicit CLI sidecar flag(s) (e.g.
+ * `sidecars --opf --overwrite`), scope the backfill ONLY to those explicitly
+ * requested sidecars instead of also re-downloading covers or rewriting multi-GB
+ * `.cbz` archives inherited from `.humblerc.json`. When no sidecar flags are
+ * explicitly passed on the CLI (e.g. bare `sidecars`), all `.humblerc.json`
+ * sidecar flags and per-bundle rules apply.
+ */
+export function resolveEffectiveSidecarOptions(
+  options: Options,
+  cliArgs: string[] = Deno.args,
+): {
+  effectiveOptions: Options;
+  explicitlyScoped: boolean;
+  activeLabels: string[];
+} {
+  const explicitPositive = SIDECAR_FLAG_KEYS.filter(
+    (k) => isOptionExplicitlySet(k, cliArgs) && Boolean(options[k]),
+  );
+  if (explicitPositive.length === 0) {
+    const activeLabels = SIDECAR_FLAG_KEYS.filter((k) => Boolean(options[k]));
+    return {
+      effectiveOptions: options,
+      explicitlyScoped: false,
+      activeLabels,
+    };
+  }
+  const allowedSet = new Set<SidecarFlagKey>(explicitPositive);
+  const scoped: Options = { ...options };
+  for (const k of SIDECAR_FLAG_KEYS) {
+    scoped[k] = allowedSet.has(k);
+  }
+  return {
+    effectiveOptions: scoped,
+    explicitlyScoped: true,
+    activeLabels: explicitPositive,
+  };
+}
+
 export async function runSidecarsCommand(
   allBundles: Bundle[],
   filteredBundles: DownloadInfo[],
@@ -239,24 +293,15 @@ export async function runSidecarsCommand(
   signal: AbortSignal,
   stateStore?: LibraryStateStore,
 ): Promise<void> {
-  const hasRuleSidecar = Boolean(
-    options.rules?.some((r) =>
+  const { effectiveOptions, explicitlyScoped, activeLabels } =
+    resolveEffectiveSidecarOptions(options);
+  const hasRuleSidecar = !explicitlyScoped && Boolean(
+    effectiveOptions.rules?.some((r) =>
       r.covers || r.opf || r.nfo || r.comicInfo || r.embedComicInfo ||
       r.seriesJson
     ),
   );
-  const hasAnySidecarFlag = Boolean(
-    options.covers ||
-      options.opf ||
-      options.nfo ||
-      options.comicInfo ||
-      options.embedComicInfo ||
-      options.seriesJson ||
-      options.playlists ||
-      options.externalLinks ||
-      options.readingList ||
-      hasRuleSidecar,
-  );
+  const hasAnySidecarFlag = activeLabels.length > 0 || hasRuleSidecar;
   if (!hasAnySidecarFlag) {
     progress.log(
       "No sidecar flags specified (pass any of --covers, --opf, --nfo, --comic-info, --embed-comic-info, --series-json, --playlists, --external-links, --reading-list).",
@@ -271,22 +316,27 @@ export async function runSidecarsCommand(
     const st = statMap.get(d.filePath);
     return Boolean(st?.isFile && st.size > 0);
   });
+  const scopeLabel = activeLabels.length > 0
+    ? ` [${activeLabels.join(", ")}]`
+    : "";
   progress.log(
     `${
-      options.dryRun ? "[Dry Run] Would backfill" : "Backfilling"
-    } sidecars for ${existingLocal.length} existing local file(s)...`,
+      effectiveOptions.dryRun ? "[Dry Run] Would backfill" : "Backfilling"
+    } sidecars${scopeLabel} for ${existingLocal.length} existing local file(s)...`,
   );
-  if (options.dryRun) return;
+  if (effectiveOptions.dryRun) return;
 
   const sidecarBar = progress.create(existingLocal.length, 0, {
     file: "Sidecar Backfill",
   });
   const maybeFlushChecksums = createChecksumFlusher(
-    options,
+    effectiveOptions,
     checksums,
     stateStore,
   );
-  const overwriteSidecars = Boolean(options.overwrite || options.update);
+  const overwriteSidecars = Boolean(
+    effectiveOptions.overwrite || effectiveOptions.update,
+  );
   const rawChecksums = unwrapChecksumsMap(checksums);
 
   for (const item of existingLocal) {
@@ -296,61 +346,68 @@ export async function runSidecarsCommand(
         const cacheKey = getChecksumCacheKey(
           item.filePath,
           item.fileName,
-          options.downloadFolder,
+          effectiveOptions.downloadFolder,
         );
+        const scopedItem = explicitlyScoped && item.ruleOverrides
+          ? { ...item, ruleOverrides: undefined }
+          : item;
         const res = await applyPostDownloadSidecars(
-          item,
+          scopedItem,
           overwriteSidecars,
-          options,
+          effectiveOptions,
           signal,
           {
             alreadyEmbeddedComicInfo:
               rawChecksums[cacheKey]?.embeddedComicInfo === true,
-            embedOverwrite: Boolean(options.overwrite),
+            embedOverwrite: Boolean(effectiveOptions.overwrite),
           },
         );
         if (res.cbzModified) {
           await recordEmbeddedCbzChecksum(
-            item,
+            scopedItem,
             checksums,
             cacheKey,
-            options,
+            effectiveOptions,
           ).catch(() => {});
           await maybeFlushChecksums();
           totals.doneDownloads++;
         } else if (
           overwriteSidecars ||
-          options.covers ||
-          options.opf ||
-          options.nfo ||
-          options.comicInfo ||
-          options.seriesJson ||
+          effectiveOptions.covers ||
+          effectiveOptions.opf ||
+          effectiveOptions.nfo ||
+          effectiveOptions.comicInfo ||
+          effectiveOptions.seriesJson ||
           hasRuleSidecar
         ) {
           totals.doneDownloads++;
         }
       } finally {
-        sidecarBar.increment();
+        sidecarBar.increment(1, { file: item.fileName });
       }
     })?.catch(() => {});
   }
 
-  if (options.playlists) {
+  if (effectiveOptions.playlists) {
     const generated = await generateAudioPlaylists(existingLocal, false);
     if (generated.length > 0) {
       progress.log(`Generated ${generated.length} M3U8 playlist(s)`);
     }
   }
-  if (options.readingList) {
-    const lists = await writeReadingListsCbl(existingLocal, options, progress);
+  if (effectiveOptions.readingList) {
+    const lists = await writeReadingListsCbl(
+      existingLocal,
+      effectiveOptions,
+      progress,
+    );
     if (lists.length > 0) {
       progress.log(`Generated ${lists.length} .cbl reading list(s)`);
     }
   }
-  if (options.externalLinks && allBundles.length > 0) {
+  if (effectiveOptions.externalLinks && allBundles.length > 0) {
     const linkCount = await writeExternalLinkSidecars(
       allBundles,
-      options,
+      effectiveOptions,
       progress,
     );
     if (linkCount > 0) {
