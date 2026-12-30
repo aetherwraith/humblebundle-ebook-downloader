@@ -74,6 +74,16 @@ Deno.test("cbr2cbz - converts PKZIP-in-CBR to Stored CBZ with embedded ComicInfo
       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|",
     );
     assert(Boolean(cached?.sha1 && cached.sha1.length === 40));
+
+    // Re-running after --delete-original must report Already CBZ (not Missing on Disk)
+    const second = await convertCbrToCbz([item], checksums, {
+      downloadFolder: dir,
+      deleteOriginal: true,
+      json: true,
+    } as Options);
+    assertEquals(second.converted, 0);
+    assertEquals(second.skippedExisting, 1);
+    assertEquals(second.skippedMissing, 0);
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
