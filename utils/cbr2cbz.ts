@@ -10,6 +10,7 @@ import {
 } from "./checksums.ts";
 import { auditMediaFile, MediaAuditFinding } from "./fileValidator.ts";
 import { formatBytes } from "./formatNumbers.ts";
+import { renameWithWindowsRetry } from "./fsStore.ts";
 import {
   collectFilesRecursive,
   getAvailableDiskSpaceBytes,
@@ -27,6 +28,7 @@ import { unwrapChecksumsMap } from "./sqliteCatalog.ts";
 import { CryptoWorkerPool } from "./workerPool.ts";
 import {
   extractZipArchive,
+  listZipEntries,
   StoredZipSourceEntry,
   writeStoredZipDetailed,
 } from "./zipReader.ts";
@@ -196,11 +198,24 @@ export async function convertCbrToCbz(
   let failed = 0;
   let deletedOriginals = 0;
 
+  if (!options.json && cbrItems.length > 0) {
+    progressLog(
+      progress,
+      `${
+        dryRun ? "[Dry Run] Scanning" : "Converting"
+      } ${cbrItems.length} .cbr archive(s) to .cbz...`,
+    );
+  }
+  const cbrBar = progress && cbrItems.length > 0 && !options.json
+    ? progress.create(cbrItems.length, 0, { file: "CBR -> CBZ" })
+    : undefined;
+
   for (const item of cbrItems) {
     if (signal?.aborted) break;
     const st = statMap.get(item.filePath);
     if (!st || !st.isFile || st.size === 0) {
       skippedMissing++;
+      cbrBar?.increment(1, { file: item.fileName });
       continue;
     }
 
@@ -210,6 +225,7 @@ export async function convertCbrToCbz(
         const existingCbz = await Deno.stat(cbzPath);
         if (existingCbz.isFile && existingCbz.size > 0) {
           skippedExisting++;
+          cbrBar?.increment(1, { file: item.fileName });
           continue;
         }
       } catch {
@@ -223,6 +239,7 @@ export async function convertCbrToCbz(
         `[Dry Run] Would convert CBR -> CBZ: ${item.filePath} -> ${cbzPath}`,
       );
       converted++;
+      cbrBar?.increment(1, { file: item.fileName });
       continue;
     }
 
@@ -354,8 +371,11 @@ export async function convertCbrToCbz(
     } finally {
       await Deno.remove(stagingDir, { recursive: true }).catch(() => {});
       unregisterActiveStagingDir(stagingDir);
+      cbrBar?.increment(1, { file: item.fileName });
     }
   }
+  if (cbrBar && progress) progress.remove(cbrBar);
+  progress?.stop();
 
   const result: Cbr2CbzResult = {
     scanned: cbrItems.length,
@@ -424,17 +444,31 @@ export async function auditMediaLibrary(
   const findings: MediaAuditFinding[] = [];
   let healthy = 0;
 
+  if (!options.json && present.length > 0) {
+    progressLog(
+      progress,
+      `Auditing ${present.length} local media file(s)${
+        options.deep ? " (deep)" : ""
+      }...`,
+    );
+  }
+  const auditBar = progress && present.length > 0 && !options.json
+    ? progress.create(present.length, 0, { file: "Auditing Media" })
+    : undefined;
+
   try {
     for (let i = 0; i < present.length; i += concurrency) {
       if (signal?.aborted) break;
       const batch = present.slice(i, i + concurrency);
       const batchResults = await Promise.all(
-        batch.map((item) =>
-          auditMediaFile(item.filePath, {
+        batch.map(async (item) => {
+          const itemFindings = await auditMediaFile(item.filePath, {
             deep: Boolean(options.deep),
             workerPool: pool,
-          })
-        ),
+          });
+          auditBar?.increment(1, { file: item.fileName });
+          return itemFindings;
+        }),
       );
       for (const itemFindings of batchResults) {
         if (itemFindings.length === 0) {
@@ -446,6 +480,8 @@ export async function auditMediaLibrary(
     }
   } finally {
     pool?.close();
+    if (auditBar && progress) progress.remove(auditBar);
+    progress?.stop();
   }
 
   const errorCount = findings.filter((f) => f.severity === "error").length;
@@ -505,17 +541,63 @@ export interface OptimizeCbzResult {
   dryRun: boolean;
 }
 
+export type CbzTargetFormat = "webp" | "jpg" | "avif";
+export type CbzImageEncoder = "cwebp" | "avifenc" | "magick" | "ffmpeg";
+
+const LOSSLESS_SOURCE_EXTS = new Set([".png", ".bmp", ".tif", ".tiff"]);
+const ALL_REENCODABLE_EXTS = new Set([
+  ".png",
+  ".bmp",
+  ".tif",
+  ".tiff",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".avif",
+]);
+
+/**
+ * Determines whether a comic archive entry is eligible for transcoding under
+ * `optimize-cbz`. By default only lossless images (`.png`, `.bmp`, `.tif`/`.tiff`)
+ * are re-encoded; when `allPages` is true, already-lossy formats (`.jpg`, `.webp`,
+ * `.avif`) are also eligible whenever they differ from `targetFormat` (or always
+ * when `overwrite` is also set).
+ */
+export function isEligibleCbzPage(
+  entryName: string,
+  targetFormat: CbzTargetFormat,
+  allPages = false,
+  overwrite = false,
+): boolean {
+  const norm = entryName.replaceAll("\\", "/");
+  if (norm.endsWith("/") || /(?:^|\/)__MACOSX\//i.test(norm)) return false;
+  const base = norm.slice(norm.lastIndexOf("/") + 1);
+  if (base.startsWith(".")) return false;
+  const ext = extname(base).toLowerCase();
+  if (!allPages) {
+    return LOSSLESS_SOURCE_EXTS.has(ext);
+  }
+  if (!ALL_REENCODABLE_EXTS.has(ext)) return false;
+  const isAlreadyTarget = (targetFormat === "jpg" &&
+    (ext === ".jpg" || ext === ".jpeg")) ||
+    (targetFormat === "webp" && ext === ".webp") ||
+    (targetFormat === "avif" && ext === ".avif");
+  return overwrite || !isAlreadyTarget;
+}
+
 async function detectImageEncoder(
-  targetFormat: "webp" | "jpg",
-): Promise<"cwebp" | "magick" | "ffmpeg" | undefined> {
-  const candidates: Array<"cwebp" | "magick" | "ffmpeg"> =
-    targetFormat === "webp"
-      ? ["cwebp", "magick", "ffmpeg"]
-      : ["magick", "ffmpeg"];
+  targetFormat: CbzTargetFormat,
+): Promise<CbzImageEncoder | undefined> {
+  const candidates: CbzImageEncoder[] = targetFormat === "webp"
+    ? ["cwebp", "magick", "ffmpeg"]
+    : targetFormat === "avif"
+    ? ["avifenc", "magick", "ffmpeg"]
+    : ["magick", "ffmpeg"];
   for (const cmd of candidates) {
     try {
+      const args = cmd === "avifenc" ? ["--version"] : ["-version"];
       const res = await new Deno.Command(cmd, {
-        args: cmd === "ffmpeg" ? ["-version"] : ["-version"],
+        args,
         stdin: "null",
         stdout: "null",
         stderr: "null",
@@ -528,41 +610,72 @@ async function detectImageEncoder(
   return undefined;
 }
 
-async function transcodePngImage(
-  encoder: "cwebp" | "magick" | "ffmpeg",
+async function transcodeComicImage(
+  encoder: CbzImageEncoder,
   srcPath: string,
   dstPath: string,
-  targetFormat: "webp" | "jpg",
+  targetFormat: CbzTargetFormat,
   quality: number,
   signal?: AbortSignal,
 ): Promise<boolean> {
   let args: string[];
   if (encoder === "cwebp") {
     args = ["-quiet", "-q", String(quality), srcPath, "-o", dstPath];
+  } else if (encoder === "avifenc") {
+    // avifenc `--min` / `--max` quantizers (0=lossless .. 63=lowest); map quality 1..100 cleanly
+    const cq = Math.max(0, Math.min(63, Math.round((100 - quality) * 0.63)));
+    args = [
+      "--min",
+      String(Math.max(0, cq - 4)),
+      "--max",
+      String(Math.min(63, cq + 4)),
+      "-s",
+      "6",
+      srcPath,
+      dstPath,
+    ];
   } else if (encoder === "magick") {
     args = [srcPath, "-quality", String(quality), dstPath];
+  } else if (targetFormat === "webp") {
+    args = [
+      "-y",
+      "-loglevel",
+      "error",
+      "-i",
+      srcPath,
+      "-quality",
+      String(quality),
+      dstPath,
+    ];
+  } else if (targetFormat === "avif") {
+    const crf = Math.max(0, Math.min(63, Math.round((100 - quality) * 0.63)));
+    args = [
+      "-y",
+      "-loglevel",
+      "error",
+      "-i",
+      srcPath,
+      "-c:v",
+      "libaom-av1",
+      "-still-picture",
+      "1",
+      "-crf",
+      String(crf),
+      "-cpu-used",
+      "6",
+      dstPath,
+    ];
   } else {
-    args = targetFormat === "webp"
-      ? [
-        "-y",
-        "-loglevel",
-        "error",
-        "-i",
-        srcPath,
-        "-quality",
-        String(quality),
-        dstPath,
-      ]
-      : [
-        "-y",
-        "-loglevel",
-        "error",
-        "-i",
-        srcPath,
-        "-q:v",
-        String(Math.max(2, Math.min(31, Math.round((100 - quality) / 3.2)))),
-        dstPath,
-      ];
+    args = [
+      "-y",
+      "-loglevel",
+      "error",
+      "-i",
+      srcPath,
+      "-q:v",
+      String(Math.max(2, Math.min(31, Math.round((100 - quality) / 3.2)))),
+      dstPath,
+    ];
   }
   try {
     const out = await new Deno.Command(encoder, {
@@ -581,9 +694,12 @@ async function transcodePngImage(
 }
 
 /**
- * Re-encodes lossless `.png` comic pages inside local `.cbz` archives into high-quality
- * WebP or JPEG (using `cwebp`, `magick`, or `ffmpeg`), preserving `originalApiHash` and
- * updating `checksums` so subsequent `sync`/`verify` runs never re-download the archive.
+ * Re-encodes lossless `.png`/`.bmp`/`.tif` comic pages (or all image pages when
+ * `--all-pages` is passed) inside local `.cbz` archives into high-quality WebP,
+ * AVIF, or JPEG (using `cwebp`, `avifenc`, `magick`, or `ffmpeg`). Peeks at the
+ * ZIP Central Directory first to skip ineligible archives in <1ms without extracting,
+ * keeps the smaller of original vs re-encoded per page, and preserves `originalApiHash`
+ * so subsequent `sync`/`verify` runs never re-download the archive.
  */
 export async function optimizeCbzLibrary(
   items: DownloadInfo[],
@@ -595,28 +711,39 @@ export async function optimizeCbzLibrary(
   const cbzItems = items.filter((d) =>
     d.fileName.toLowerCase().endsWith(".cbz")
   );
-  const targetFormat: "webp" | "jpg" =
-    options.cbzFormat?.toLowerCase() === "jpg" ||
-      options.cbzFormat?.toLowerCase() === "jpeg"
-      ? "jpg"
-      : "webp";
+  const rawFmt = options.cbzFormat?.toLowerCase();
+  const targetFormat: CbzTargetFormat = rawFmt === "jpg" || rawFmt === "jpeg"
+    ? "jpg"
+    : rawFmt === "avif"
+    ? "avif"
+    : "webp";
+  const allPages = Boolean(options.allPages);
+  const overwrite = Boolean(options.overwrite);
   const quality = Math.max(
-    40,
-    Math.min(100, Math.round(options.cbzQuality ?? 85)),
+    1,
+    Math.min(100, Math.round(options.cbzQuality ?? 82)),
   );
   const minSavingsPct = Math.max(
     0,
     Math.min(95, options.cbzMinSavings ?? 10),
   );
   const dryRun = Boolean(options.dryRun);
+  const defaultDryEncoder: CbzImageEncoder = targetFormat === "avif"
+    ? "avifenc"
+    : targetFormat === "jpg"
+    ? "magick"
+    : "cwebp";
   const encoder = dryRun
-    ? (await detectImageEncoder(targetFormat)) ?? "cwebp"
+    ? (await detectImageEncoder(targetFormat)) ?? defaultDryEncoder
     : await detectImageEncoder(targetFormat);
 
   if (!encoder) {
     const errMsg = targetFormat === "webp"
-      ? "No image encoder found (install `cwebp`, ImageMagick `magick`, or `ffmpeg`)"
+      ? "No WebP encoder found (install `cwebp` via `webp`, ImageMagick `magick`, or `ffmpeg`)"
+      : targetFormat === "avif"
+      ? "No AVIF encoder found (install `avifenc` via `libavif-bin`, ImageMagick `magick`, or `ffmpeg`)"
       : "No JPEG encoder found (install ImageMagick `magick` or `ffmpeg`)";
+    progress?.stop();
     progressLog(progress, yellow(`optimize-cbz: ${errMsg}`));
     const empty: OptimizeCbzResult = {
       scanned: cbzItems.length,
@@ -644,11 +771,52 @@ export async function optimizeCbzLibrary(
   let bytesBefore = 0;
   let bytesAfter = 0;
 
+  if (!options.json && cbzItems.length > 0) {
+    progressLog(
+      progress,
+      `${
+        dryRun ? "[Dry Run] Scanning" : "Optimizing"
+      } ${cbzItems.length} .cbz archive(s) -> .${targetFormat} (encoder=${encoder}, q=${quality}${
+        allPages ? ", all-pages" : ", lossless-only"
+      })...`,
+    );
+  }
+  const optBar = progress && cbzItems.length > 0 && !options.json
+    ? progress.create(cbzItems.length, 0, { file: "Optimizing CBZ" })
+    : undefined;
+
   for (const item of cbzItems) {
     if (signal?.aborted) break;
     const st = statMap.get(item.filePath);
     if (!st || !st.isFile || st.size === 0) {
       skippedMissing++;
+      optBar?.increment(1, { file: item.fileName });
+      continue;
+    }
+
+    // Fast-path Central Directory peek (<1ms) to skip ineligible CBZs without extracting gigabytes
+    const cdEntries = await listZipEntries(item.filePath);
+    if (!cdEntries) {
+      failed++;
+      optBar?.increment(1, { file: item.fileName });
+      continue;
+    }
+    const eligibleCdEntries = cdEntries.filter((name) =>
+      isEligibleCbzPage(name, targetFormat, allPages, overwrite)
+    );
+    if (eligibleCdEntries.length === 0) {
+      skippedNoPng++;
+      optBar?.increment(1, { file: item.fileName });
+      continue;
+    }
+
+    if (dryRun) {
+      progressLog(
+        progress,
+        `[Dry Run] Would optimize ${eligibleCdEntries.length} page(s) in ${item.fileName} -> .${targetFormat} (q=${quality})`,
+      );
+      optimized++;
+      optBar?.increment(1, { file: item.fileName });
       continue;
     }
 
@@ -665,20 +833,16 @@ export async function optimizeCbzLibrary(
       }
       const extractedFiles = (await collectFilesRecursive(stagingDir))
         .sort((a, b) => numericCollator.compare(a, b));
-      const pngFiles = extractedFiles.filter((f) =>
-        f.toLowerCase().endsWith(".png")
+      const targetPages = extractedFiles.filter((f) =>
+        isEligibleCbzPage(
+          relative(stagingDir, f),
+          targetFormat,
+          allPages,
+          overwrite,
+        )
       );
-      if (pngFiles.length === 0) {
+      if (targetPages.length === 0) {
         skippedNoPng++;
-        continue;
-      }
-
-      if (dryRun) {
-        progressLog(
-          progress,
-          `[Dry Run] Would optimize ${pngFiles.length} PNG page(s) in ${item.fileName} -> .${targetFormat} (q=${quality})`,
-        );
-        optimized++;
         continue;
       }
 
@@ -691,15 +855,22 @@ export async function optimizeCbzLibrary(
       );
       const replacements = new Map<string, { rel: string; path: string }>();
 
-      for (let i = 0; i < pngFiles.length; i += encConcurrency) {
+      for (let i = 0; i < targetPages.length; i += encConcurrency) {
         if (signal?.aborted) break;
-        const batch = pngFiles.slice(i, i + encConcurrency);
+        const batch = targetPages.slice(i, i + encConcurrency);
         await Promise.all(
-          batch.map(async (pngPath) => {
-            const dstPath = replaceFileExtension(pngPath, newExt);
-            const ok = await transcodePngImage(
+          batch.map(async (srcPagePath) => {
+            const sameExt = extname(srcPagePath).toLowerCase() === newExt;
+            const dstPath = sameExt
+              ? `${srcPagePath}.reenc${newExt}`
+              : replaceFileExtension(srcPagePath, newExt);
+            const finalRel = relative(
+              stagingDir,
+              replaceFileExtension(srcPagePath, newExt),
+            ).replaceAll("\\", "/");
+            const ok = await transcodeComicImage(
               encoder,
-              pngPath,
+              srcPagePath,
               dstPath,
               targetFormat,
               quality,
@@ -707,21 +878,24 @@ export async function optimizeCbzLibrary(
             );
             if (ok) {
               const [origSt, newSt] = await Promise.all([
-                Deno.stat(pngPath),
+                Deno.stat(srcPagePath),
                 Deno.stat(dstPath),
               ]);
               if (newSt.size < origSt.size) {
-                replacements.set(pngPath, {
-                  rel: relative(stagingDir, dstPath).replaceAll("\\", "/"),
+                replacements.set(srcPagePath, {
+                  rel: finalRel,
                   path: dstPath,
                 });
                 transcodedCount++;
+              } else {
+                await Deno.remove(dstPath).catch(() => {});
               }
             }
           }),
         );
       }
 
+      if (signal?.aborted) break;
       if (transcodedCount === 0) {
         skippedLowSavings++;
         continue;
@@ -746,9 +920,9 @@ export async function optimizeCbzLibrary(
         computeSha1: true,
         sync: true,
       });
-      if (!wrote.ok || !wrote.size) {
+      if (signal?.aborted || !wrote.ok || !wrote.size) {
         await Deno.remove(candidateCbz).catch(() => {});
-        failed++;
+        if (!signal?.aborted) failed++;
         continue;
       }
 
@@ -759,7 +933,7 @@ export async function optimizeCbzLibrary(
         continue;
       }
 
-      await Deno.rename(candidateCbz, item.filePath);
+      await renameWithWindowsRetry(candidateCbz, item.filePath);
       if (options.preserveMtime && !isNaN(item.date.getTime())) {
         await Deno.utime(item.filePath, item.date, item.date).catch(() => {});
       }
@@ -803,8 +977,11 @@ export async function optimizeCbzLibrary(
     } finally {
       await Deno.remove(stagingDir, { recursive: true }).catch(() => {});
       unregisterActiveStagingDir(stagingDir);
+      optBar?.increment(1, { file: item.fileName });
     }
   }
+  if (optBar && progress) progress.remove(optBar);
+  progress?.stop();
 
   const bytesSaved = Math.max(0, bytesBefore - bytesAfter);
   const result: OptimizeCbzResult = {
@@ -826,7 +1003,9 @@ export async function optimizeCbzLibrary(
   } else {
     console.log(`\n${cyan("=== CBZ Image Optimization Summary ===")}`);
     console.log(
-      `  Encoder         : ${encoder} (${targetFormat}, q=${quality})`,
+      `  Encoder         : ${encoder} (.${targetFormat}, q=${quality}${
+        allPages ? ", all-pages" : ", lossless-only"
+      })`,
     );
     console.log(`  CBZ Scanned     : ${cbzItems.length}`);
     console.log(
@@ -834,7 +1013,7 @@ export async function optimizeCbzLibrary(
         green(String(optimized))
       }`,
     );
-    console.log(`  No PNG Pages    : ${skippedNoPng}`);
+    console.log(`  No Eligible Pgs : ${skippedNoPng}`);
     console.log(`  Low Savings Skip: ${skippedLowSavings}`);
     if (bytesBefore > 0) {
       const pct = ((bytesSaved / bytesBefore) * 100).toFixed(1);

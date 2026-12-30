@@ -3,6 +3,7 @@ import { exists } from "@std/fs/exists";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "@std/path";
 import { resolveEffectiveSidecarOptions } from "../../commands/maintenance.ts";
+import { isEligibleCbzPage, optimizeCbzLibrary } from "../../utils/cbr2cbz.ts";
 import {
   diffAgainstCalibre,
   findCalibreBook,
@@ -766,6 +767,39 @@ Deno.test("v5.2 F5/F6/F7 - upgrades report, auditMediaFile (DRM PDF/broken EPUB)
       ),
       false,
     );
+
+    // optimize-cbz: lossless-only default vs --all-pages, avif/webp/jpg targeting & dry-run Central Directory fast-skip
+    assertEquals(isEligibleCbzPage("page01.png", "webp", false, false), true);
+    assertEquals(isEligibleCbzPage("page01.jpg", "webp", false, false), false);
+    assertEquals(isEligibleCbzPage("page01.jpg", "webp", true, false), true);
+    assertEquals(isEligibleCbzPage("page01.webp", "webp", true, false), false);
+    assertEquals(isEligibleCbzPage("page01.webp", "webp", true, true), true);
+    assertEquals(isEligibleCbzPage("page01.jpg", "avif", true, false), true);
+    assertEquals(isEligibleCbzPage("page01.avif", "avif", true, false), false);
+    assertEquals(
+      isEligibleCbzPage("__MACOSX/._page01.png", "webp", true, true),
+      false,
+    );
+
+    const optRes = await optimizeCbzLibrary(
+      [{
+        ...safeItem,
+        fileName: "abort_test.cbz",
+        filePath: cbzAbort,
+        structName: "CBZ",
+      }],
+      createTrackedChecksumMap(),
+      {
+        downloadFolder: dir,
+        cbzFormat: "avif",
+        cbzQuality: 80,
+        dryRun: true,
+        json: true,
+      } as Options,
+    );
+    assertEquals(optRes.scanned, 1);
+    assertEquals(optRes.optimized, 1);
+    assertEquals(optRes.skippedNoPng, 0);
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }

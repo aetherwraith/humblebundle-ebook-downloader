@@ -452,7 +452,6 @@ export async function runCbr2CbzCommand(
   progress: MultiBarWrapper,
   signal: AbortSignal,
 ): Promise<{ printedJson: boolean; converted: number; failed: number }> {
-  progress.stop();
   const res = await convertCbrToCbz(
     filteredBundles,
     checksums,
@@ -460,6 +459,7 @@ export async function runCbr2CbzCommand(
     progress,
     signal,
   );
+  progress.stop();
   totals.doneDownloads += res.converted;
   if (res.failed > 0) {
     totals.failedDownloads = totals.failedDownloads ?? [];
@@ -482,13 +482,13 @@ export async function runAuditMediaCommand(
   progress: MultiBarWrapper,
   signal: AbortSignal,
 ): Promise<{ printedJson: boolean; issueCount: number }> {
-  progress.stop();
   const res = await auditMediaLibrary(
     filteredBundles,
     options,
     progress,
     signal,
   );
+  progress.stop();
   return {
     printedJson: Boolean(options.json),
     issueCount: res.errorCount,
@@ -503,7 +503,6 @@ export async function runOptimizeCbzCommand(
   progress: MultiBarWrapper,
   signal: AbortSignal,
 ): Promise<{ printedJson: boolean; optimized: number; failed: number }> {
-  progress.stop();
   const res = await optimizeCbzLibrary(
     filteredBundles,
     checksums,
@@ -511,6 +510,7 @@ export async function runOptimizeCbzCommand(
     progress,
     signal,
   );
+  progress.stop();
   totals.doneDownloads += res.optimized;
   if (res.failed > 0) {
     totals.failedDownloads = totals.failedDownloads ?? [];

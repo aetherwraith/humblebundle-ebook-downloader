@@ -87,6 +87,44 @@ deno run --allow-net --allow-read --allow-write --allow-env --allow-run=unzip,ta
 deno install --global -A -n humblebundle-ebook-downloader index.ts
 ```
 
+### Optional External Tools
+
+Core downloading, pure-Deno ZIP/EPUB/CBZ handling, SQLite catalog, OPDS server,
+and sidecars require **only Deno**. Install these optional CLI tools if you want
+`optimize-cbz`, RAR-based `cbr2cbz`, Linux GNOME Keyring cookie import, or
+direct `calibredb` import:
+
+- **Ubuntu / Debian**:
+  ```shell
+  sudo apt update && sudo apt install -y webp libavif-bin ffmpeg 7zip 7zip-rar libarchive-tools libsecret-tools
+  ```
+  _(Add `calibre` if you also want `calibredb` for `calibre-import --calibre`.)_
+- **Fedora**:
+  ```shell
+  sudo dnf install -y libwebp-tools libavif-tools ffmpeg-free 7zip libarchive libsecret
+  ```
+- **Arch Linux**:
+  ```shell
+  sudo pacman -S --needed libwebp libavif ffmpeg 7zip libarchive libsecret
+  ```
+- **macOS (Homebrew)**:
+  ```shell
+  brew install webp libavif ffmpeg sevenzip
+  ```
+- **Windows (winget)**:
+  ```powershell
+  winget install Google.Libwebp Gyan.FFmpeg 7zip.7zip ImageMagick.ImageMagick
+  ```
+
+| Tool / Package                                                        | Used By                                                                  |
+| :-------------------------------------------------------------------- | :----------------------------------------------------------------------- |
+| `cwebp` (`webp`)                                                      | `optimize-cbz --cbz-format webp` (fastest WebP encoder)                  |
+| `avifenc` (`libavif-bin`)                                             | `optimize-cbz --cbz-format avif` (fastest AVIF encoder)                  |
+| `ffmpeg` / `magick`                                                   | `optimize-cbz --cbz-format jpeg` (and WebP/AVIF fallback)                |
+| `7z` (`7zip` + `7zip-rar`), `bsdtar` (`libarchive-tools`), or `unrar` | `cbr2cbz` for RAR/RAR5 `.cbr` comics                                     |
+| `secret-tool` (`libsecret-tools`)                                     | `--cookies-from-browser` Linux GNOME Keyring (`v11`) Chromium decryption |
+| `calibredb` (`calibre`)                                               | `calibre-import --calibre <libDir\|serverUrl>`                           |
+
 ---
 
 ## Usage
@@ -226,6 +264,7 @@ deno run -A index.ts [command] [options]
 | `--cbz-format <fmt>`                         | —     | Target image codec for `optimize-cbz`: `webp`, `jpeg`, or `avif`                                                                                                                                                      | `webp`                                                 |
 | `--cbz-quality <1-100>`                      | —     | Target image quality for `optimize-cbz`                                                                                                                                                                               | `82`                                                   |
 | `--cbz-min-savings <pct>`                    | —     | Minimum percentage size reduction required before replacing a `.cbz` in `optimize-cbz`                                                                                                                                | `10`                                                   |
+| `--all-pages`                                | —     | Also re-encode already-lossy comic pages (e.g. `.jpg` → `.webp`/`.avif`) during `optimize-cbz` (default only converts lossless PNG/BMP/TIFF)                                                                          | `false`                                                |
 | `--clean`                                    | —     | Remove orphaned files in destination directory no longer present in the source library (`mirror --clean`)                                                                                                             | `false`                                                |
 | `--storage`                                  | —     | Show detailed storage footprint & duplicate overlap audit by bundle, publisher, and format (`stats --storage`)                                                                                                        | `false`                                                |
 | `--older-than <dur>`                         | —     | Incremental bitrot scrubbing: skip files verified more recently than `<dur>` (e.g. `30d`, `12h`) during `verify`                                                                                                      | —                                                      |
