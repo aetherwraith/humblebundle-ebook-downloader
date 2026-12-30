@@ -849,6 +849,28 @@ Deno.test("v5.2 F5/F6/F7 - upgrades report, auditMediaFile (DRM PDF/broken EPUB)
       isEligibleCbzPage("page01.jpg", "webp", false, false, true),
       true,
     );
+
+    // optimizeCbzLibrary also picks up converted .cbr -> .cbz siblings on disk
+    const sibOptRes = await optimizeCbzLibrary(
+      [{
+        ...safeItem,
+        fileName: "abort_test.cbr",
+        filePath: join(dir, "abort_test.cbr"),
+        structName: "CBR",
+      }],
+      createTrackedChecksumMap(),
+      {
+        downloadFolder: dir,
+        cbzFormat: "jpeg",
+        cbzQuality: 85,
+        cbzMaxHeight: 2400,
+        allPages: true,
+        dryRun: true,
+        json: true,
+      } as Options,
+    );
+    assertEquals(sibOptRes.scanned, 1);
+    assertEquals(sibOptRes.optimized, 1);
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }

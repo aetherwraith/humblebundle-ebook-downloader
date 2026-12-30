@@ -431,11 +431,40 @@ export async function auditMediaLibrary(
   progress?: MultiBarWrapper,
   signal?: AbortSignal,
 ): Promise<MediaAuditReport> {
-  const statMap = await statFilesBatched(items.map((d) => d.filePath));
-  const present = items.filter((d) => {
+  const probePaths = new Set<string>();
+  for (const d of items) {
+    probePaths.add(d.filePath);
+    if (d.fileName.toLowerCase().endsWith(".cbr")) {
+      probePaths.add(resolve(replaceFileExtension(d.filePath, ".cbz")));
+    }
+  }
+  const statMap = await statFilesBatched([...probePaths]);
+  const present: DownloadInfo[] = [];
+  const seenPaths = new Set<string>();
+  for (const d of items) {
     const st = statMap.get(d.filePath);
-    return Boolean(st && st.isFile && st.size > 0);
-  });
+    if (st && st.isFile && st.size > 0) {
+      if (!seenPaths.has(d.filePath)) {
+        seenPaths.add(d.filePath);
+        present.push(d);
+      }
+      continue;
+    }
+    if (d.fileName.toLowerCase().endsWith(".cbr")) {
+      const siblingCbz = resolve(replaceFileExtension(d.filePath, ".cbz"));
+      const sibSt = statMap.get(siblingCbz);
+      if (
+        sibSt && sibSt.isFile && sibSt.size > 0 && !seenPaths.has(siblingCbz)
+      ) {
+        seenPaths.add(siblingCbz);
+        present.push({
+          ...d,
+          filePath: siblingCbz,
+          fileName: basename(siblingCbz),
+        });
+      }
+    }
+  }
 
   const concurrency = Math.max(1, Math.min(options.hashParallel || 4, 8));
   const pool = options.deep && present.length >= 2
@@ -866,9 +895,42 @@ export async function optimizeCbzLibrary(
   progress?: MultiBarWrapper,
   signal?: AbortSignal,
 ): Promise<OptimizeCbzResult> {
-  const cbzItems = items.filter((d) =>
-    d.fileName.toLowerCase().endsWith(".cbz")
-  );
+  // Include both native .cbz items and converted .cbr -> .cbz siblings on disk
+  const cbzCandidates: DownloadInfo[] = [];
+  const seenCbzPaths = new Set<string>();
+  const cbrSiblingPairs: Array<{ item: DownloadInfo; cbzPath: string }> = [];
+  for (const d of items) {
+    const lower = d.fileName.toLowerCase();
+    if (lower.endsWith(".cbz")) {
+      const resolved = resolve(d.filePath);
+      if (!seenCbzPaths.has(resolved)) {
+        seenCbzPaths.add(resolved);
+        cbzCandidates.push(d);
+      }
+    } else if (lower.endsWith(".cbr")) {
+      const cbzPath = resolve(replaceFileExtension(d.filePath, ".cbz"));
+      if (!seenCbzPaths.has(cbzPath)) {
+        cbrSiblingPairs.push({ item: d, cbzPath });
+      }
+    }
+  }
+  if (cbrSiblingPairs.length > 0) {
+    const sibStats = await statFilesBatched(
+      cbrSiblingPairs.map((p) => p.cbzPath),
+    );
+    for (const { item, cbzPath } of cbrSiblingPairs) {
+      const st = sibStats.get(cbzPath);
+      if (st && st.isFile && st.size > 0 && !seenCbzPaths.has(cbzPath)) {
+        seenCbzPaths.add(cbzPath);
+        cbzCandidates.push({
+          ...item,
+          filePath: cbzPath,
+          fileName: basename(cbzPath),
+        });
+      }
+    }
+  }
+  const cbzItems = cbzCandidates;
   const rawFmt = options.cbzFormat?.toLowerCase();
   const targetFormat: CbzTargetFormat = rawFmt === "jpg" || rawFmt === "jpeg"
     ? "jpg"
