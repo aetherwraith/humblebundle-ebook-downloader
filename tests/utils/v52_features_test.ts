@@ -19,6 +19,7 @@ import { isValidIsbn } from "../../utils/embeddedMetadata.ts";
 import {
   enrichLibraryMetadata,
   fetchOpenLibraryMetadata,
+  fetchOpenLibraryMetadataBatch,
 } from "../../utils/enrich.ts";
 import { auditMediaFile } from "../../utils/fileValidator.ts";
 import { inspectFilesystemCapabilities } from "../../utils/fsWalk.ts";
@@ -552,6 +553,32 @@ Deno.test("v5.2 F4 - .cbl reading lists & OpenLibrary enrich with SQLite metadat
     );
     assertEquals(cached.fromCache, true);
     assertEquals(fetchCalls, 1);
+
+    // Batch lookup requests multiple uncached ISBNs in a single HTTP call
+    const batchFetch = (_url: string): Promise<Response> => {
+      fetchCalls++;
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            "ISBN:0306406152": {
+              title: "Batch Book 1",
+              authors: [{ name: "Grace Hopper" }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    };
+    const batchMap = await fetchOpenLibraryMetadataBatch(
+      ["9780306406157", "0306406152", "043942089X"],
+      store,
+      undefined,
+      batchFetch,
+    );
+    assertEquals(fetchCalls, 2);
+    assertEquals(batchMap.get("9780306406157")?.fromCache, true);
+    assertEquals(batchMap.get("0306406152")?.data?.authors, ["Grace Hopper"]);
+    assertEquals(batchMap.get("043942089X")?.data, undefined);
     store.close();
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});

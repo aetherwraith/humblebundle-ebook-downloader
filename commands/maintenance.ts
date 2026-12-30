@@ -535,7 +535,6 @@ export async function runEnrichCommand(
   progress: MultiBarWrapper,
   signal: AbortSignal,
 ): Promise<{ printedJson: boolean; failed: number }> {
-  progress.stop();
   const res = await enrichLibraryMetadata(
     filteredBundles,
     options,
@@ -543,6 +542,7 @@ export async function runEnrichCommand(
     progress,
     signal,
   );
+  progress.stop();
   totals.doneDownloads += res.opfUpdated;
   if (res.failed > 0) {
     totals.failedDownloads = totals.failedDownloads ?? [];
