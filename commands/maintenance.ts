@@ -20,6 +20,7 @@ import { statFilesBatched, walkExistingFiles } from "../utils/fsWalk.ts";
 import { applyPostDownloadSidecars } from "../utils/hooks.ts";
 import { mirrorLibrary } from "../utils/mirror.ts";
 import { isOptionExplicitlySet } from "../utils/options.ts";
+import { optimizePdfLibrary } from "../utils/pdfOptimize.ts";
 import { MultiBarWrapper, writeRawStdout } from "../utils/progressWrapper.ts";
 import { printRunHistory, printUpgradesReport } from "../utils/reports.ts";
 import {
@@ -518,6 +519,38 @@ export async function runOptimizeCbzCommand(
       fileName: "optimize-cbz",
       bundle: options.downloadFolder,
       error: `${res.failed} .cbz archive(s) failed optimization`,
+    });
+  }
+  return {
+    printedJson: Boolean(options.json),
+    optimized: res.optimized,
+    failed: res.failed,
+  };
+}
+
+export async function runOptimizePdfCommand(
+  filteredBundles: DownloadInfo[],
+  checksums: Record<string, Checksums>,
+  totals: Totals,
+  options: Options,
+  progress: MultiBarWrapper,
+  signal: AbortSignal,
+): Promise<{ printedJson: boolean; optimized: number; failed: number }> {
+  const res = await optimizePdfLibrary(
+    filteredBundles,
+    checksums,
+    options,
+    progress,
+    signal,
+  );
+  progress.stop();
+  totals.doneDownloads += res.optimized;
+  if (res.failed > 0) {
+    totals.failedDownloads = totals.failedDownloads ?? [];
+    totals.failedDownloads.push({
+      fileName: "optimize-pdf",
+      bundle: options.downloadFolder,
+      error: `${res.failed} .pdf file(s) failed optimization`,
     });
   }
   return {

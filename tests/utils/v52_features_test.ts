@@ -35,6 +35,12 @@ import {
   createOpdsHttpHandler,
   exportCatalog,
 } from "../../utils/opdsServer.ts";
+import {
+  buildGhostscriptArgs,
+  isPdfEncrypted,
+  optimizePdfLibrary,
+  parsePdfInfoPageCount,
+} from "../../utils/pdfOptimize.ts";
 import { MultiBarWrapper } from "../../utils/progressWrapper.ts";
 import { buildUpgradesReport } from "../../utils/reports.ts";
 import { writeOpfSidecar, writeReadingListsCbl } from "../../utils/sidecars.ts";
@@ -871,6 +877,51 @@ Deno.test("v5.2 F5/F6/F7 - upgrades report, auditMediaFile (DRM PDF/broken EPUB)
     );
     assertEquals(sibOptRes.scanned, 1);
     assertEquals(sibOptRes.optimized, 1);
+
+    // optimize-pdf: Ghostscript args, pdfinfo page count parser, DRM skip, min-size skip & dry-run
+    const gsArgs = buildGhostscriptArgs("/in.pdf", "/out.pdf", "ebook", 200);
+    assertEquals(gsArgs.includes("-dPDFSETTINGS=/ebook"), true);
+    assertEquals(gsArgs.includes("-dColorImageResolution=200"), true);
+    assertEquals(gsArgs.includes("-dSAFER"), true);
+    assertEquals(
+      parsePdfInfoPageCount("Title: Test\nPages:          42\n"),
+      42,
+    );
+    assertEquals(await isPdfEncrypted(drmPdfPath, 2000), true);
+
+    const smallPdfPath = join(dir, "small_clean.pdf");
+    await Deno.writeTextFile(
+      smallPdfPath,
+      "%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n" +
+        " ".repeat(2000),
+    );
+    const pdfChecksums = createTrackedChecksumMap();
+    const pdfOptRes = await optimizePdfLibrary(
+      [
+        {
+          ...safeItem,
+          fileName: "drm.pdf",
+          filePath: drmPdfPath,
+        },
+        {
+          ...safeItem,
+          fileName: "small_clean.pdf",
+          filePath: smallPdfPath,
+        },
+      ],
+      pdfChecksums,
+      {
+        downloadFolder: dir,
+        pdfPreset: "ebook",
+        pdfDpi: 200,
+        pdfMinSize: "1KB",
+        dryRun: true,
+        json: true,
+      } as Options,
+    );
+    assertEquals(pdfOptRes.scanned, 2);
+    assertEquals(pdfOptRes.skippedEncrypted, 1);
+    assertEquals(pdfOptRes.optimized, 1);
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }

@@ -187,6 +187,10 @@ export interface Options extends Record<string, unknown> {
   cbzMinSavings?: number;
   cbzMaxHeight?: number;
   allPages?: boolean;
+  pdfPreset?: "screen" | "ebook" | "printer" | "prepress" | "lossless";
+  pdfDpi?: number;
+  pdfMinSize?: string;
+  pdfMinSavings?: number;
   clean?: boolean;
 }
 

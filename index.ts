@@ -15,6 +15,7 @@ import {
   runHistoryCommand,
   runMirrorCommand,
   runOptimizeCbzCommand,
+  runOptimizePdfCommand,
   runRestoreTrashCommand,
   runSidecarsCommand,
   runUpgradesCommand,
@@ -1000,6 +1001,7 @@ async function runCycle(
             command === COMMANDS.calibreImport ||
             command === COMMANDS.cbr2cbz ||
             command === COMMANDS.optimizeCbz ||
+            command === COMMANDS.optimizePdf ||
             command === COMMANDS.enrich
           ) {
             filteredBundles = filterEbooks(
@@ -1266,6 +1268,17 @@ async function runCycle(
         }
       } else if (command === COMMANDS.optimizeCbz) {
         const res = await runOptimizeCbzCommand(
+          filteredBundles,
+          checksums,
+          totals,
+          options,
+          progress,
+          signal,
+        );
+        printedJson = res.printedJson;
+        mediaMutatedCount += res.optimized;
+      } else if (command === COMMANDS.optimizePdf) {
+        const res = await runOptimizePdfCommand(
           filteredBundles,
           checksums,
           totals,
@@ -1724,6 +1737,7 @@ async function runCycle(
         command === COMMANDS.cbr2cbz ||
         command === COMMANDS.auditMedia ||
         command === COMMANDS.optimizeCbz ||
+        command === COMMANDS.optimizePdf ||
         command === COMMANDS.enrich ||
         command === COMMANDS.mirror ||
         command === COMMANDS.checksums)

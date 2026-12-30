@@ -847,7 +847,10 @@ async function findVerifiedCandidateOnDisk(
   return undefined;
 }
 
-async function moveFileCrossDevice(src: string, dst: string): Promise<void> {
+export async function moveFileCrossDevice(
+  src: string,
+  dst: string,
+): Promise<void> {
   try {
     await renameWithWindowsRetry(src, dst);
   } catch (err) {

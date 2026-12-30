@@ -12,6 +12,7 @@ import {
   SUPPORTED_CBZ_FORMATS,
   SUPPORTED_EXPORT_SUMS,
   SUPPORTED_FORMATS,
+  SUPPORTED_PDF_PRESETS,
   SUPPORTED_VIDEO_QUALITIES,
   SUPPORTED_WEBHOOK_FORMATS,
   toKebabCase,
@@ -62,6 +63,7 @@ export function generateShellCompletion(
     exportSums: SUPPORTED_EXPORT_SUMS.join(" "),
     cookiesFromBrowser: SUPPORTED_BROWSERS.join(" "),
     cbzFormat: SUPPORTED_CBZ_FORMATS.join(" "),
+    pdfPreset: SUPPORTED_PDF_PRESETS.join(" "),
   };
   const fnName = `_${sanitizeProgramVar(programName)}`;
 
@@ -228,6 +230,10 @@ ${fnName}() {
       ;;
     --cbz-format)
       COMPREPLY=( $(compgen -W "${valueCompletions.cbzFormat}" -- "\${cur}") )
+      return 0
+      ;;
+    --pdf-preset)
+      COMPREPLY=( $(compgen -W "${valueCompletions.pdfPreset}" -- "\${cur}") )
       return 0
       ;;
   esac
