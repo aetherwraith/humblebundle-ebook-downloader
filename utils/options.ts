@@ -39,6 +39,7 @@ import {
   SUPPORTED_CBZ_FORMATS,
   SUPPORTED_EXPORT_SUMS,
   SUPPORTED_FORMATS,
+  SUPPORTED_PDF_PRESETS,
   SUPPORTED_VIDEO_QUALITIES,
   SUPPORTED_WEBHOOK_FORMATS,
   toKebabCase,
@@ -1262,6 +1263,44 @@ export function processOptions(
     if (options.cbzMaxHeight > 20000) {
       optionError(
         `Invalid --cbz-max-height value: "${options.cbzMaxHeight}" (expected integer 200-20000)`,
+      );
+    }
+  }
+  if (options.pdfPreset !== undefined && String(options.pdfPreset) !== "") {
+    options.pdfPreset = options.pdfPreset
+      .trim()
+      .toLowerCase() as Options["pdfPreset"];
+    if (
+      !(SUPPORTED_PDF_PRESETS as readonly string[]).includes(
+        options.pdfPreset ?? "",
+      )
+    ) {
+      optionError(
+        `Invalid --pdf-preset value: "${options.pdfPreset}" (expected ${
+          SUPPORTED_PDF_PRESETS.join(", ")
+        })`,
+      );
+    }
+  }
+  if (options.pdfDpi !== undefined) {
+    validateNumericOption(options.pdfDpi, "--pdf-dpi", 72, false, true);
+    if (options.pdfDpi > 600) {
+      optionError(
+        `Invalid --pdf-dpi value: "${options.pdfDpi}" (expected integer 72-600)`,
+      );
+    }
+  }
+  if (options.pdfMinSize !== undefined && options.pdfMinSize !== "") {
+    const parsedPdfMin = parseSize(options.pdfMinSize);
+    if (parsedPdfMin === undefined || parsedPdfMin < 0) {
+      optionError(`Invalid --pdf-min-size value: "${options.pdfMinSize}"`);
+    }
+  }
+  if (options.pdfMinSavings !== undefined) {
+    validateNumericOption(options.pdfMinSavings, "--pdf-min-savings", 0);
+    if (options.pdfMinSavings > 95) {
+      optionError(
+        `Invalid --pdf-min-savings value: "${options.pdfMinSavings}" (expected 0-95)`,
       );
     }
   }

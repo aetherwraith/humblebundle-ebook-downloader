@@ -65,6 +65,13 @@ export const SUPPORTED_BUNDLE_FIELDS = [
 ] as const;
 export const SUPPORTED_EXPORT_SUMS = ["sha1", "md5", "both"] as const;
 export const SUPPORTED_CBZ_FORMATS = ["webp", "jpeg", "avif"] as const;
+export const SUPPORTED_PDF_PRESETS = [
+  "screen",
+  "ebook",
+  "printer",
+  "prepress",
+  "lossless",
+] as const;
 export const SUPPORTED_BROWSERS = [
   "firefox",
   "librewolf",
@@ -153,6 +160,7 @@ export const COMMANDS = {
   history: "history",
   mirror: "mirror",
   optimizeCbz: "optimizecbz",
+  optimizePdf: "optimizepdf",
   repair: "repair",
   restoreTrash: "restoretrash",
   search: "search",
@@ -230,6 +238,8 @@ export const COMMAND_ALIASES: Record<string, string> = {
   backup: COMMANDS.mirror,
   "optimize-cbz": COMMANDS.optimizeCbz,
   "shrink-cbz": COMMANDS.optimizeCbz,
+  "optimize-pdf": COMMANDS.optimizePdf,
+  "shrink-pdf": COMMANDS.optimizePdf,
   revisions: COMMANDS.upgrades,
   runs: COMMANDS.history,
   "restore-trash": COMMANDS.restoreTrash,
@@ -425,7 +435,17 @@ export const COMMAND_SCHEMA: Record<string, CommandSchemaEntry> = {
   },
   [COMMANDS.optimizeCbz]: {
     description:
-      "Re-encode oversized PNG/JPEG comic pages inside .cbz archives to WebP/AVIF/JPEG (--cbz-format, --cbz-quality, --cbz-min-savings)",
+      "Re-encode oversized PNG/JPEG comic pages inside .cbz archives to WebP/AVIF/JPEG (--cbz-format, --cbz-quality, --cbz-min-savings, --cbz-max-height, --all-pages)",
+    readOnly: true,
+    requiresLock: true,
+    printsJsonDirectly: true,
+    offlineCacheable: true,
+    supportsWatch: false,
+    authMode: "withoutCache",
+  },
+  [COMMANDS.optimizePdf]: {
+    description:
+      "Downsample/recompress large local .pdf files via Ghostscript or lossless qpdf while preserving vector text & originalApiHash (--pdf-preset, --pdf-dpi, --pdf-min-size, --pdf-min-savings)",
     readOnly: true,
     requiresLock: true,
     printsJsonDirectly: true,
@@ -1187,6 +1207,29 @@ export const OPTION_SCHEMA: Record<string, OptionSchemaEntry> = {
     default: false,
     description:
       "Also re-encode already-lossy comic pages (e.g. `.jpg` -> `.webp`/`.avif`) during `optimize-cbz` (default only converts lossless PNG/BMP/TIFF)",
+  },
+  pdfPreset: {
+    type: "string",
+    default: "ebook",
+    description:
+      "Optimization preset for `optimize-pdf`: screen, ebook (150 DPI default), printer (300 DPI), prepress, or lossless (qpdf)",
+  },
+  pdfDpi: {
+    type: "number",
+    description:
+      "Override embedded image target DPI (72-600, e.g. 200 for high-DPI tablets) during `optimize-pdf`",
+  },
+  pdfMinSize: {
+    type: "string",
+    default: "20MB",
+    description:
+      "Minimum `.pdf` file size to consider during `optimize-pdf` (default 20MB; skips small text PDFs)",
+  },
+  pdfMinSavings: {
+    type: "number",
+    default: 15,
+    description:
+      "Minimum percentage size reduction required before replacing a `.pdf` in `optimize-pdf` (default 15)",
   },
   clean: {
     type: "boolean",
