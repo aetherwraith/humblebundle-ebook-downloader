@@ -61,7 +61,23 @@ const WRITE_SINGLE_READ_MAX_BYTES = 4 * 1024 * 1024;
 const NATIVE_INFLATE_FAST_PATH_MAX_BYTES = 8 * 1024 * 1024;
 const MAX_ZIP_BUF_POOL_SIZE = 4;
 const freeZipBuffers: Uint8Array<ArrayBuffer>[] = [];
+const activeZipTempFiles = new Set<string>();
 const utf8Encoder = new TextEncoder();
+
+/**
+ * Synchronously removes any in-flight `.zip.tmp` rewrite files on abrupt SIGINT/SIGTERM
+ * so interrupted multi-GB CBZ updates never leave gigabyte orphans on disk.
+ */
+export function cleanupActiveZipTempFilesSync(): void {
+  for (const tmp of activeZipTempFiles) {
+    try {
+      Deno.removeSync(tmp);
+    } catch {
+      // Ignore if already renamed or removed
+    }
+  }
+  activeZipTempFiles.clear();
+}
 const ZIP_IMAGE_EXT_RE = /\.(?:jpe?g|png|webp|gif|avif|bmp)$/i;
 const ZIP_PAGE_COLLATOR = new Intl.Collator(undefined, {
   numeric: true,
@@ -1369,7 +1385,9 @@ export async function appendOrReplaceZipEntry(
   zipPath: string,
   entryName: string,
   content: Uint8Array | string,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  if (signal?.aborted) return false;
   const payload = typeof content === "string"
     ? utf8Encoder.encode(content)
     : content;
@@ -1594,12 +1612,14 @@ export async function appendOrReplaceZipEntry(
       srcFile = undefined;
 
       return await withSerializedZipRewrite(async () => {
+        if (signal?.aborted) return false;
         const copyBuf = acquireZipBuffer();
+        activeZipTempFiles.add(tmpPath);
         try {
           srcFile = await Deno.open(resolvedZip, { read: true });
           // Re-parse inside the serialized rewrite lock so entry offsets are always fresh
           const fresh = await parseTargetArchive(srcFile);
-          if (!fresh) return false;
+          if (!fresh || signal?.aborted) return false;
 
           dstFile = await Deno.open(tmpPath, {
             write: true,
@@ -1610,6 +1630,7 @@ export async function appendOrReplaceZipEntry(
           let outOffset = 0;
 
           for (const { entry, cdRecord } of fresh.keptRecords) {
+            if (signal?.aborted) return false;
             const lfhFixed = await readFileRange(
               srcFile,
               entry.localHeaderOffset,
@@ -1658,6 +1679,7 @@ export async function appendOrReplaceZipEntry(
 
             let remaining = entry.compressedSize;
             while (remaining > 0) {
+              if (signal?.aborted) return false;
               const toRead = Math.min(remaining, copyBuf.byteLength);
               const n = await readExactInto(srcFile, copyBuf, toRead);
               if (n === 0) return false;
@@ -1668,7 +1690,7 @@ export async function appendOrReplaceZipEntry(
             newCdChunks.push(cdRecord);
           }
 
-          if (outOffset >= 0xffffffff) return false;
+          if (signal?.aborted || outOffset >= 0xffffffff) return false;
           const { newLfh, newCdRec } = buildStoredEntryHeaders(
             normNewName,
             payload,
@@ -1710,9 +1732,26 @@ export async function appendOrReplaceZipEntry(
           srcFile = undefined;
 
           await renameWithWindowsRetry(tmpPath, resolvedZip);
+          activeZipTempFiles.delete(tmpPath);
           return true;
         } finally {
           releaseZipBuffer(copyBuf);
+          try {
+            dstFile?.close();
+          } catch {
+            // ignore
+          }
+          dstFile = undefined;
+          try {
+            srcFile?.close();
+          } catch {
+            // ignore
+          }
+          srcFile = undefined;
+          if (activeZipTempFiles.has(tmpPath)) {
+            activeZipTempFiles.delete(tmpPath);
+            await Deno.remove(tmpPath).catch(() => {});
+          }
         }
       });
     } catch {

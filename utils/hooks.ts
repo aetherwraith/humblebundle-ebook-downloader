@@ -134,6 +134,7 @@ export async function applyPostDownloadSidecars(
         Boolean(wantEmbedComicInfo),
         Boolean(wantComicInfo),
         Boolean(extra?.embedOverwrite),
+        signal,
       ).then((res) => {
         if (res?.cbzModified) cbzModified = true;
       }).catch(() => {}),

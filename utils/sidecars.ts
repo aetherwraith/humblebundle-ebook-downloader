@@ -715,8 +715,11 @@ export async function writeComicInfoSidecar(
   embedInCbz = false,
   writeExternalXml = true,
   embedOverwrite = false,
+  signal?: AbortSignal,
 ): Promise<{ cbzModified: boolean }> {
-  if (!COMIC_EXT_RE.test(download.fileName)) return { cbzModified: false };
+  if (signal?.aborted || !COMIC_EXT_RE.test(download.fileName)) {
+    return { cbzModified: false };
+  }
 
   let pageCount: number | undefined;
   let existingEmbeddedXml: string | undefined;
@@ -760,6 +763,7 @@ export async function writeComicInfoSidecar(
       download.filePath,
       "ComicInfo.xml",
       comicXml,
+      signal,
     );
   }
   return { cbzModified };
