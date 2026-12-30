@@ -212,13 +212,6 @@ export async function convertCbrToCbz(
 
   for (const item of cbrItems) {
     if (signal?.aborted) break;
-    const st = statMap.get(item.filePath);
-    if (!st || !st.isFile || st.size === 0) {
-      skippedMissing++;
-      cbrBar?.increment(1, { file: item.fileName });
-      continue;
-    }
-
     const cbzPath = resolve(replaceFileExtension(item.filePath, ".cbz"));
     if (!overwrite) {
       try {
@@ -231,6 +224,13 @@ export async function convertCbrToCbz(
       } catch {
         // Does not exist yet
       }
+    }
+
+    const st = statMap.get(item.filePath);
+    if (!st || !st.isFile || st.size === 0) {
+      skippedMissing++;
+      cbrBar?.increment(1, { file: item.fileName });
+      continue;
     }
 
     if (dryRun) {
