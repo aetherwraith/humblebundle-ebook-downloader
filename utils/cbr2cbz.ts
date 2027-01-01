@@ -586,6 +586,7 @@ export async function auditMediaLibrary(
 export interface OptimizeCbzResult {
   scanned: number;
   optimized: number;
+  skippedCached: number;
   skippedNoPng: number;
   skippedLowSavings: number;
   skippedMissing: number;
@@ -1113,6 +1114,7 @@ export async function optimizeCbzLibrary(
     const empty: OptimizeCbzResult = {
       scanned: cbzItems.length,
       optimized: 0,
+      skippedCached: 0,
       skippedNoPng: 0,
       skippedLowSavings: 0,
       skippedMissing: 0,
@@ -1179,6 +1181,7 @@ export async function optimizeCbzLibrary(
   };
 
   let optimized = 0;
+  let skippedCached = 0;
   let skippedNoPng = 0;
   let skippedLowSavings = 0;
   let skippedMissing = 0;
@@ -1211,83 +1214,170 @@ export async function optimizeCbzLibrary(
       }${allPages ? ", all-pages" : ", lossless-only"})...`,
     );
   }
-  const optBar = progress && cbzItems.length > 0 && !options.json
-    ? progress.create(cbzItems.length, 0, { file: "Optimizing CBZ" })
-    : undefined;
-  if (progress && cbzItems.length > 0 && !options.json && !dryRun) {
-    progress.setSummaryProvider(() => {
-      const saved = Math.max(0, bytesBefore - bytesAfter);
-      const skipped = skippedNoPng + skippedLowSavings + skippedMissing;
-      return `Optimized: ${optimized} | Skipped: ${skipped}${
-        pagesDownscaled > 0 ? ` | Downscaled: ${pagesDownscaled} pgs` : ""
-      } | Saved: ${formatBytes(saved)}${
-        failed > 0 ? ` | Failed: ${failed}` : ""
-      }`;
-    });
+
+  interface CbzInspectItem {
+    item: DownloadInfo;
+    st: Deno.FileInfo;
+    itemCacheKey: string;
+    itemMtimeMs: number;
+  }
+  interface CbzWorkItem extends CbzInspectItem {
+    candidateCount: number;
   }
 
+  // Phase 1: 0 ms in-memory filter (missing files + SQLite optimization-decision cache)
+  const needsInspect: CbzInspectItem[] = [];
+  for (const item of cbzItems) {
+    if (signal?.aborted) break;
+    const st = statMap.get(item.filePath);
+    if (!st || !st.isFile || st.size === 0) {
+      skippedMissing++;
+      continue;
+    }
+    const itemCacheKey = getChecksumCacheKey(
+      item.filePath,
+      item.fileName,
+      options.downloadFolder,
+    );
+    const itemMtimeMs = st.mtime?.getTime() ?? 0;
+
+    if (cachedDecisions) {
+      const prevDecision = parseCachedOptDecision(
+        cachedDecisions.get(`optimize-cbz:${itemCacheKey}`),
+      );
+      if (
+        prevDecision &&
+        prevDecision.sig === optSig &&
+        prevDecision.size === st.size &&
+        Math.abs(prevDecision.mtimeMs - itemMtimeMs) < 2000
+      ) {
+        skippedCached++;
+        continue;
+      }
+    }
+    needsInspect.push({ item, st, itemCacheKey, itemMtimeMs });
+  }
+
+  let optBar: ReturnType<MultiBarWrapper["create"]> | undefined;
+  let scanBar: ReturnType<MultiBarWrapper["create"]> | undefined;
+
   try {
-    for (const item of cbzItems) {
-      if (signal?.aborted) break;
-      const st = statMap.get(item.filePath);
-      if (!st || !st.isFile || st.size === 0) {
-        skippedMissing++;
-        optBar?.increment(1, { file: item.fileName });
-        continue;
-      }
-
-      const itemCacheKey = getChecksumCacheKey(
-        item.filePath,
-        item.fileName,
-        options.downloadFolder,
+    // Phase 2: Parallel Central Directory + in-ZIP Stored image header pre-scan
+    const orderedWork: Array<CbzWorkItem | undefined> = new Array(
+      needsInspect.length,
+    );
+    if (needsInspect.length > 0 && !signal?.aborted) {
+      scanBar = progress && !options.json
+        ? progress.create(needsInspect.length, 0, {
+          file: "Checking CBZ headers",
+        })
+        : undefined;
+      const prescanConcurrency = Math.min(
+        8,
+        Math.max(4, options.hashParallel || 4),
       );
-      const itemMtimeMs = st.mtime?.getTime() ?? 0;
-
-      // Layer 1: 0 ms SQLite optimization-decision cache check (invalidates on flag/size/mtime change)
-      if (cachedDecisions) {
-        const prevDecision = parseCachedOptDecision(
-          cachedDecisions.get(`optimize-cbz:${itemCacheKey}`),
-        );
-        if (
-          prevDecision &&
-          prevDecision.sig === optSig &&
-          prevDecision.size === st.size &&
-          Math.abs(prevDecision.mtimeMs - itemMtimeMs) < 2000
-        ) {
-          if (prevDecision.status === "low_savings") {
-            skippedLowSavings++;
-          } else {
-            skippedNoPng++;
+      let nextInspectIdx = 0;
+      const runInspectWorker = async () => {
+        while (nextInspectIdx < needsInspect.length && !signal?.aborted) {
+          const idx = nextInspectIdx++;
+          const entry = needsInspect[idx];
+          try {
+            const eligibility = await inspectCbzEligibility(
+              entry.item.filePath,
+              targetFormat,
+              allPages,
+              overwrite,
+              maxHeight,
+            );
+            if (!eligibility.valid) {
+              recordCbzFailure(
+                entry.item,
+                "Invalid or unreadable ZIP Central Directory",
+              );
+            } else if (!eligibility.eligible) {
+              skippedNoPng++;
+              recordDecision(
+                entry.itemCacheKey,
+                entry.st.size,
+                entry.itemMtimeMs,
+                "no_eligible",
+              );
+            } else {
+              orderedWork[idx] = {
+                ...entry,
+                candidateCount: eligibility.candidateCount,
+              };
+            }
+          } catch (err) {
+            if (!signal?.aborted) {
+              recordCbzFailure(
+                entry.item,
+                err instanceof Error ? err.message : String(err),
+              );
+            }
+          } finally {
+            scanBar?.increment(1, { file: `Checking: ${entry.item.fileName}` });
           }
-          optBar?.increment(1, { file: item.fileName });
-          continue;
         }
-      }
-
-      // Layer 2: Central Directory + in-ZIP Stored image header peek (zero extraction!)
-      const eligibility = await inspectCbzEligibility(
-        item.filePath,
-        targetFormat,
-        allPages,
-        overwrite,
-        maxHeight,
+      };
+      await Promise.all(
+        Array.from(
+          { length: Math.min(prescanConcurrency, needsInspect.length) },
+          () => runInspectWorker(),
+        ),
       );
-      if (!eligibility.valid) {
-        recordCbzFailure(item, "Invalid or unreadable ZIP Central Directory");
-        optBar?.increment(1, { file: item.fileName });
-        continue;
+      flushDecisionCache();
+      if (scanBar && progress) {
+        progress.remove(scanBar);
+        scanBar = undefined;
       }
-      if (!eligibility.eligible) {
-        skippedNoPng++;
-        recordDecision(itemCacheKey, st.size, itemMtimeMs, "no_eligible");
-        optBar?.increment(1, { file: item.fileName });
-        continue;
-      }
+    }
+
+    const toOptimize = orderedWork.filter(
+      (x): x is CbzWorkItem => x !== undefined,
+    );
+
+    if (
+      !options.json &&
+      !dryRun &&
+      cbzItems.length > 0 &&
+      (skippedCached > 0 || skippedNoPng > 0)
+    ) {
+      progressLog(
+        progress,
+        `Pre-scan complete: ${toOptimize.length} to optimize, ${
+          skippedCached + skippedNoPng
+        } skipped (${skippedCached} cached, ${skippedNoPng} already optimal).`,
+      );
+    }
+
+    optBar = progress && toOptimize.length > 0 && !options.json
+      ? progress.create(toOptimize.length, 0, { file: "Optimizing CBZ" })
+      : undefined;
+    if (progress && toOptimize.length > 0 && !options.json && !dryRun) {
+      progress.setSummaryProvider(() => {
+        const saved = Math.max(0, bytesBefore - bytesAfter);
+        const skipped = skippedCached + skippedNoPng + skippedLowSavings +
+          skippedMissing;
+        return `Optimized: ${optimized} | Skipped: ${skipped}${
+          skippedCached > 0 ? ` (${skippedCached} cached)` : ""
+        }${
+          pagesDownscaled > 0 ? ` | Downscaled: ${pagesDownscaled} pgs` : ""
+        } | Saved: ${formatBytes(saved)}${
+          failed > 0 ? ` | Failed: ${failed}` : ""
+        }`;
+      });
+    }
+
+    // Phase 3: Extract, transcode, and repack only eligible archives
+    for (const work of toOptimize) {
+      if (signal?.aborted) break;
+      const { item, st, itemCacheKey, itemMtimeMs, candidateCount } = work;
 
       if (dryRun) {
         progressLog(
           progress,
-          `[Dry Run] Would optimize up to ${eligibility.candidateCount} page(s) in ${item.fileName} -> .${targetFormat} (q=${quality}${
+          `[Dry Run] Would optimize up to ${candidateCount} page(s) in ${item.fileName} -> .${targetFormat} (q=${quality}${
             maxHeight ? `, max-height=${maxHeight}px` : ""
           })`,
         );
@@ -1543,6 +1633,10 @@ export async function optimizeCbzLibrary(
       }
     }
   } finally {
+    if (scanBar && progress) {
+      progress.remove(scanBar);
+      scanBar = undefined;
+    }
     flushDecisionCache();
   }
   progress?.setSummaryProvider(undefined);
@@ -1553,6 +1647,7 @@ export async function optimizeCbzLibrary(
   const result: OptimizeCbzResult = {
     scanned: cbzItems.length,
     optimized,
+    skippedCached,
     skippedNoPng,
     skippedLowSavings,
     skippedMissing,
@@ -1583,6 +1678,9 @@ export async function optimizeCbzLibrary(
     );
     if (pagesDownscaled > 0) {
       console.log(`  Pages Downscaled: ${green(String(pagesDownscaled))}`);
+    }
+    if (skippedCached > 0) {
+      console.log(`  Cached Skip     : ${skippedCached}`);
     }
     console.log(`  No Eligible Pgs : ${skippedNoPng}`);
     console.log(`  Low Savings Skip: ${skippedLowSavings}`);
