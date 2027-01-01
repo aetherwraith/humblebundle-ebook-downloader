@@ -1,5 +1,6 @@
 import { dirname, resolve } from "@std/path";
 import { cyan, green, yellow } from "@std/fmt/colors";
+import { OptimizationFailure } from "./cbr2cbz.ts";
 import {
   getChecksumCacheKey,
   getExpectedApiHashFingerprint,
@@ -37,6 +38,7 @@ export interface OptimizePdfResult {
   skippedLowSavings: number;
   skippedMissing: number;
   failed: number;
+  failures: OptimizationFailure[];
   bytesBefore: number;
   bytesAfter: number;
   bytesSaved: number;
@@ -238,6 +240,9 @@ export async function optimizePdfLibrary(
       skippedLowSavings: 0,
       skippedMissing: 0,
       failed: pdfItems.length > 0 ? 1 : 0,
+      failures: pdfItems.length > 0
+        ? [{ fileName: "(tool)", filePath: "", reason: hint }]
+        : [],
       bytesBefore: 0,
       bytesAfter: 0,
       bytesSaved: 0,
@@ -260,8 +265,22 @@ export async function optimizePdfLibrary(
   let skippedLowSavings = 0;
   let skippedMissing = 0;
   let failed = 0;
+  const failures: OptimizationFailure[] = [];
   let bytesBefore = 0;
   let bytesAfter = 0;
+
+  const recordPdfFailure = (item: DownloadInfo, reason: string) => {
+    failed++;
+    failures.push({
+      fileName: item.fileName,
+      filePath: item.filePath,
+      reason,
+    });
+    progressLog(
+      progress,
+      yellow(`Failed optimizing PDF ${item.fileName}: ${reason}`),
+    );
+  };
 
   if (!options.json && pdfItems.length > 0) {
     progressLog(
@@ -380,15 +399,10 @@ export async function optimizePdfLibrary(
         const okExit = out.success || (preset === "lossless" && out.code === 3);
         if (!okExit) {
           await Deno.remove(tmpOut).catch(() => {});
-          failed++;
           const errText = utf8Decoder.decode(out.stderr).trim().slice(0, 200);
-          progressLog(
-            progress,
-            yellow(
-              `${tool} failed for ${item.fileName}: ${
-                errText || `exit ${out.code}`
-              }`,
-            ),
+          recordPdfFailure(
+            item,
+            `${tool} failed: ${errText || `exit ${out.code}`}`,
           );
           continue;
         }
@@ -396,7 +410,7 @@ export async function optimizePdfLibrary(
         const outStat = await Deno.stat(tmpOut).catch(() => undefined);
         if (!outStat || !outStat.isFile || outStat.size === 0) {
           await Deno.remove(tmpOut).catch(() => {});
-          failed++;
+          recordPdfFailure(item, `${tool} produced an empty or missing output`);
           continue;
         }
 
@@ -417,12 +431,9 @@ export async function optimizePdfLibrary(
         const struct = await validateFileStructure(tmpOut, false);
         if (!struct.valid) {
           await Deno.remove(tmpOut).catch(() => {});
-          failed++;
-          progressLog(
-            progress,
-            yellow(
-              `Discarded invalid optimized PDF for ${item.fileName}: ${struct.reason}`,
-            ),
+          recordPdfFailure(
+            item,
+            `discarded invalid optimized PDF (${struct.reason})`,
           );
           continue;
         }
@@ -430,12 +441,9 @@ export async function optimizePdfLibrary(
           const newPages = await getPdfPageCount(pdfInfoBin, tmpOut, signal);
           if (newPages !== undefined && newPages !== origPages) {
             await Deno.remove(tmpOut).catch(() => {});
-            failed++;
-            progressLog(
-              progress,
-              yellow(
-                `Discarded optimized PDF for ${item.fileName}: page count mismatch (${origPages} -> ${newPages})`,
-              ),
+            recordPdfFailure(
+              item,
+              `page count mismatch (${origPages} -> ${newPages})`,
             );
             continue;
           }
@@ -477,14 +485,9 @@ export async function optimizePdfLibrary(
       } catch (err) {
         await Deno.remove(tmpOut).catch(() => {});
         if (signal?.aborted) break;
-        failed++;
-        progressLog(
-          progress,
-          yellow(
-            `Failed optimizing PDF ${item.fileName}: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          ),
+        recordPdfFailure(
+          item,
+          err instanceof Error ? err.message : String(err),
         );
       } finally {
         pdfBar?.increment(1, { file: item.fileName });
@@ -513,6 +516,7 @@ export async function optimizePdfLibrary(
     skippedLowSavings,
     skippedMissing,
     failed,
+    failures,
     bytesBefore,
     bytesAfter,
     bytesSaved,
@@ -559,6 +563,16 @@ export async function optimizePdfLibrary(
     }
     if (failed > 0) {
       console.log(`  Failed          : ${yellow(String(failed))}`);
+      for (const f of failures.slice(0, 40)) {
+        console.log(`    - ${yellow(f.fileName)}: ${f.reason}`);
+      }
+      if (failures.length > 40) {
+        console.log(
+          `    ... and ${
+            failures.length - 40
+          } more failure(s) (use --json for full output).`,
+        );
+      }
     }
     console.log("");
   }

@@ -27,7 +27,7 @@ import { buildComicInfoXml } from "./sidecars.ts";
 import { unwrapChecksumsMap } from "./sqliteCatalog.ts";
 import { CryptoWorkerPool } from "./workerPool.ts";
 import {
-  extractZipArchive,
+  extractZipArchiveDetailed,
   listZipEntries,
   StoredZipSourceEntry,
   writeStoredZipDetailed,
@@ -97,9 +97,16 @@ async function extractRarOrZipToStaging(
   }
 
   if (isPkZip) {
-    const res = await extractZipArchive(cbrPath, stagingDir, { signal });
-    if (res === "extracted") return { ok: true, tool: "pure-deno-zip" };
-    return { ok: false, error: `ZIP extraction failed (${res})` };
+    const res = await extractZipArchiveDetailed(cbrPath, stagingDir, {
+      signal,
+    });
+    if (res.status === "extracted") return { ok: true, tool: "pure-deno-zip" };
+    return {
+      ok: false,
+      error: res.reason
+        ? `ZIP extraction failed (${res.status}): ${res.reason}`
+        : `ZIP extraction failed (${res.status})`,
+    };
   }
 
   const candidates: Array<{ name: string; cmd: string; args: string[] }> = [
@@ -159,12 +166,19 @@ async function extractRarOrZipToStaging(
   };
 }
 
+export interface OptimizationFailure {
+  fileName: string;
+  filePath: string;
+  reason: string;
+}
+
 export interface Cbr2CbzResult {
   scanned: number;
   converted: number;
   skippedExisting: number;
   skippedMissing: number;
   failed: number;
+  failures: OptimizationFailure[];
   deletedOriginals: number;
   dryRun: boolean;
 }
@@ -196,7 +210,21 @@ export async function convertCbrToCbz(
   let skippedExisting = 0;
   let skippedMissing = 0;
   let failed = 0;
+  const failures: OptimizationFailure[] = [];
   let deletedOriginals = 0;
+
+  const recordCbrFailure = (item: DownloadInfo, reason: string) => {
+    failed++;
+    failures.push({
+      fileName: item.fileName,
+      filePath: item.filePath,
+      reason,
+    });
+    progressLog(
+      progress,
+      yellow(`Failed converting ${item.fileName}: ${reason}`),
+    );
+  };
 
   if (!options.json && cbrItems.length > 0) {
     progressLog(
@@ -253,13 +281,8 @@ export async function convertCbrToCbz(
         signal,
       );
       if (!extracted.ok) {
-        failed++;
-        progressLog(
-          progress,
-          yellow(
-            `Failed to extract ${item.fileName}: ${extracted.error}`,
-          ),
-        );
+        if (signal?.aborted) break;
+        recordCbrFailure(item, extracted.error || "archive extraction failed");
         continue;
       }
 
@@ -271,11 +294,7 @@ export async function convertCbrToCbz(
         .sort((a, b) => numericCollator.compare(a, b));
 
       if (extractedFiles.length === 0) {
-        failed++;
-        progressLog(
-          progress,
-          yellow(`Skipping ${item.fileName}: archive contained no files`),
-        );
+        recordCbrFailure(item, "archive contained no files");
         continue;
       }
 
@@ -307,10 +326,11 @@ export async function convertCbrToCbz(
         sync: deleteOriginal,
       });
       if (!wrote.ok) {
-        failed++;
-        progressLog(
-          progress,
-          yellow(`Failed to build CBZ archive for ${item.fileName}`),
+        recordCbrFailure(
+          item,
+          wrote.reason
+            ? `failed to build CBZ archive: ${wrote.reason}`
+            : "failed to build CBZ archive",
         );
         continue;
       }
@@ -359,14 +379,10 @@ export async function convertCbrToCbz(
         } (${pageCount} pages)`,
       );
     } catch (err) {
-      failed++;
-      progressLog(
-        progress,
-        yellow(
-          `Failed converting ${item.fileName}: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        ),
+      if (signal?.aborted) break;
+      recordCbrFailure(
+        item,
+        err instanceof Error ? err.message : String(err),
       );
     } finally {
       await Deno.remove(stagingDir, { recursive: true }).catch(() => {});
@@ -383,6 +399,7 @@ export async function convertCbrToCbz(
     skippedExisting,
     skippedMissing,
     failed,
+    failures,
     deletedOriginals,
     dryRun,
   };
@@ -406,6 +423,16 @@ export async function convertCbrToCbz(
     }
     if (failed > 0) {
       console.log(`  Failed:              ${yellow(String(failed))}`);
+      for (const f of failures.slice(0, 40)) {
+        console.log(`    - ${yellow(f.fileName)}: ${f.reason}`);
+      }
+      if (failures.length > 40) {
+        console.log(
+          `    ... and ${
+            failures.length - 40
+          } more failure(s) (use --json for full output).`,
+        );
+      }
     }
     console.log("");
   }
@@ -563,6 +590,7 @@ export interface OptimizeCbzResult {
   skippedLowSavings: number;
   skippedMissing: number;
   failed: number;
+  failures: OptimizationFailure[];
   pagesDownscaled?: number;
   bytesBefore: number;
   bytesAfter: number;
@@ -983,6 +1011,9 @@ export async function optimizeCbzLibrary(
       skippedLowSavings: 0,
       skippedMissing: 0,
       failed: cbzItems.length > 0 ? 1 : 0,
+      failures: cbzItems.length > 0
+        ? [{ fileName: "(encoder)", filePath: "", reason: errMsg }]
+        : [],
       pagesDownscaled: 0,
       bytesBefore: 0,
       bytesAfter: 0,
@@ -1009,9 +1040,23 @@ export async function optimizeCbzLibrary(
   let skippedLowSavings = 0;
   let skippedMissing = 0;
   let failed = 0;
+  const failures: OptimizationFailure[] = [];
   let pagesDownscaled = 0;
   let bytesBefore = 0;
   let bytesAfter = 0;
+
+  const recordCbzFailure = (item: DownloadInfo, reason: string) => {
+    failed++;
+    failures.push({
+      fileName: item.fileName,
+      filePath: item.filePath,
+      reason,
+    });
+    progressLog(
+      progress,
+      yellow(`Failed optimizing ${item.fileName}: ${reason}`),
+    );
+  };
 
   if (!options.json && cbzItems.length > 0) {
     progressLog(
@@ -1050,7 +1095,7 @@ export async function optimizeCbzLibrary(
     // Fast-path Central Directory peek (<1ms) to skip ineligible CBZs without extracting gigabytes
     const cdEntries = await listZipEntries(item.filePath);
     if (!cdEntries) {
-      failed++;
+      recordCbzFailure(item, "Invalid or unreadable ZIP Central Directory");
       optBar?.increment(1, { file: item.fileName });
       continue;
     }
@@ -1087,11 +1132,19 @@ export async function optimizeCbzLibrary(
     let pageBar: ReturnType<MultiBarWrapper["create"]> | undefined;
     try {
       await Deno.mkdir(stagingDir, { recursive: true });
-      const extRes = await extractZipArchive(item.filePath, stagingDir, {
-        signal,
-      });
-      if (extRes !== "extracted") {
-        failed++;
+      const extRes = await extractZipArchiveDetailed(
+        item.filePath,
+        stagingDir,
+        { signal },
+      );
+      if (signal?.aborted) break;
+      if (extRes.status !== "extracted") {
+        recordCbzFailure(
+          item,
+          extRes.reason
+            ? `ZIP extraction failed (${extRes.status}): ${extRes.reason}`
+            : `ZIP extraction failed (${extRes.status})`,
+        );
         continue;
       }
       const extractedFiles = (await collectFilesRecursive(stagingDir))
@@ -1242,7 +1295,14 @@ export async function optimizeCbzLibrary(
       });
       if (signal?.aborted || !wrote.ok || !wrote.size) {
         await Deno.remove(candidateCbz).catch(() => {});
-        if (!signal?.aborted) failed++;
+        if (!signal?.aborted) {
+          recordCbzFailure(
+            item,
+            wrote.reason
+              ? `Failed writing optimized CBZ: ${wrote.reason}`
+              : "Failed writing optimized CBZ (empty or incomplete output)",
+          );
+        }
         continue;
       }
 
@@ -1286,14 +1346,10 @@ export async function optimizeCbzLibrary(
         } (-${savingsPct.toFixed(1)}%)`,
       );
     } catch (err) {
-      failed++;
-      progressLog(
-        progress,
-        yellow(
-          `Failed optimizing ${item.fileName}: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        ),
+      if (signal?.aborted) break;
+      recordCbzFailure(
+        item,
+        err instanceof Error ? err.message : String(err),
       );
     } finally {
       if (pageBar && progress) {
@@ -1317,6 +1373,7 @@ export async function optimizeCbzLibrary(
     skippedLowSavings,
     skippedMissing,
     failed,
+    failures,
     pagesDownscaled,
     bytesBefore,
     bytesAfter,
@@ -1355,6 +1412,16 @@ export async function optimizeCbzLibrary(
     }
     if (failed > 0) {
       console.log(`  Failed          : ${yellow(String(failed))}`);
+      for (const f of failures.slice(0, 40)) {
+        console.log(`    - ${yellow(f.fileName)}: ${f.reason}`);
+      }
+      if (failures.length > 40) {
+        console.log(
+          `    ... and ${
+            failures.length - 40
+          } more failure(s) (use --json for full output).`,
+        );
+      }
     }
     console.log("");
   }

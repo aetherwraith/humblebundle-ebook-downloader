@@ -49,6 +49,11 @@ export type PureZipExtractResult =
   | "unsupported"
   | "failed";
 
+export interface PureZipExtractDetailedResult {
+  status: PureZipExtractResult;
+  reason?: string;
+}
+
 const EOCD_SIG = 0x06054b50;
 const ZIP64_LOCATOR_SIG = 0x07064b50;
 const ZIP64_EOCD_SIG = 0x06064b50;
@@ -971,9 +976,9 @@ export async function verifyZipArchiveIntegrity(
 /**
  * Extracts a ZIP archive into `destDir` in pure Deno using streaming Stored/Deflate
  * extraction with built-in ZIP64, CRC-32, exact-length, zip-slip, symlink, encryption,
- * `AbortSignal`, and decompressed-size guards.
+ * `AbortSignal`, and decompressed-size guards, returning a detailed failure reason.
  */
-export async function extractZipArchive(
+export async function extractZipArchiveDetailed(
   zipPath: string,
   destDir: string,
   limits?: {
@@ -981,37 +986,81 @@ export async function extractZipArchive(
     maxEntryBytes?: number;
     signal?: AbortSignal;
   },
-): Promise<PureZipExtractResult> {
+): Promise<PureZipExtractDetailedResult> {
   const maxTotalBytes = limits?.maxTotalBytes ?? 10 * 1024 * 1024 * 1024;
   const maxEntryBytes = limits?.maxEntryBytes ?? 4 * 1024 * 1024 * 1024;
   const signal = limits?.signal;
-  if (signal?.aborted) return "failed";
+  if (signal?.aborted) return { status: "failed", reason: "Aborted" };
 
   let file: Deno.FsFile;
   try {
     file = await Deno.open(zipPath, { read: true });
-  } catch {
-    return "failed";
+  } catch (err) {
+    return {
+      status: "failed",
+      reason: `Cannot open ZIP archive: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    };
   }
 
   try {
     const st = await file.stat();
     const { entries, unsupported } = await readCentralDirectory(file, st.size);
-    if (unsupported) return "unsupported";
-    if (!entries) return "failed";
+    if (unsupported) {
+      return {
+        status: "unsupported",
+        reason: "Unsupported multi-disk or non-standard ZIP archive",
+      };
+    }
+    if (!entries) {
+      return {
+        status: "failed",
+        reason: "Invalid or corrupt ZIP Central Directory",
+      };
+    }
 
     // Pre-validate every entry before writing a single file to disk
     let declaredTotal = 0;
     for (const entry of entries) {
-      if (entry.isSymlink) return "unsafe";
-      if (!isSafeArchiveEntryPath(entry.fileName, destDir)) return "unsafe";
-      if (entry.isEncrypted) return "unsupported";
-      if (entry.compressionMethod !== 0 && entry.compressionMethod !== 8) {
-        return "unsupported";
+      if (entry.isSymlink) {
+        return {
+          status: "unsafe",
+          reason: `ZIP entry "${entry.fileName}" is a symbolic link`,
+        };
       }
-      if (entry.uncompressedSize > maxEntryBytes) return "unsafe";
+      if (!isSafeArchiveEntryPath(entry.fileName, destDir)) {
+        return {
+          status: "unsafe",
+          reason: `Unsafe ZIP entry path "${entry.fileName}"`,
+        };
+      }
+      if (entry.isEncrypted) {
+        return {
+          status: "unsupported",
+          reason: `Encrypted ZIP entry "${entry.fileName}"`,
+        };
+      }
+      if (entry.compressionMethod !== 0 && entry.compressionMethod !== 8) {
+        return {
+          status: "unsupported",
+          reason:
+            `Unsupported compression method ${entry.compressionMethod} in "${entry.fileName}"`,
+        };
+      }
+      if (entry.uncompressedSize > maxEntryBytes) {
+        return {
+          status: "unsafe",
+          reason: `ZIP entry "${entry.fileName}" exceeds max entry size limit`,
+        };
+      }
       declaredTotal += entry.uncompressedSize;
-      if (declaredTotal > maxTotalBytes) return "unsafe";
+      if (declaredTotal > maxTotalBytes) {
+        return {
+          status: "unsafe",
+          reason: "Archive decompressed size exceeds safety limit",
+        };
+      }
     }
 
     const resolvedDest = resolve(destDir);
@@ -1023,7 +1072,7 @@ export async function extractZipArchive(
 
     try {
       for (const entry of entries) {
-        if (signal?.aborted) return "failed";
+        if (signal?.aborted) return { status: "failed", reason: "Aborted" };
         const normalized = normalizeZipPath(entry.fileName);
         const targetPath = resolve(resolvedDest, normalized);
         // Skip degenerate root entries like "." or "./"
@@ -1060,7 +1109,14 @@ export async function extractZipArchive(
             reusableLfhBuf,
           );
           if (res.status !== "ok") {
-            return res.status;
+            return {
+              status: res.status,
+              reason: res.status === "unsafe"
+                ? `ZIP entry "${entry.fileName}" exceeds safety size limits`
+                : signal?.aborted
+                ? "Aborted"
+                : `Corrupt ZIP entry "${entry.fileName}" (CRC-32 or stream length mismatch)`,
+            };
           }
           actualTotalBytes += res.bytes;
         } finally {
@@ -1068,15 +1124,36 @@ export async function extractZipArchive(
         }
       }
 
-      return "extracted";
+      return { status: "extracted" };
     } finally {
       releaseZipBuffer(reusableBuf);
     }
-  } catch {
-    return "failed";
+  } catch (err) {
+    return {
+      status: "failed",
+      reason: err instanceof Error ? err.message : String(err),
+    };
   } finally {
     file.close();
   }
+}
+
+/**
+ * Extracts a ZIP archive into `destDir` in pure Deno using streaming Stored/Deflate
+ * extraction with built-in ZIP64, CRC-32, exact-length, zip-slip, symlink, encryption,
+ * `AbortSignal`, and decompressed-size guards.
+ */
+export async function extractZipArchive(
+  zipPath: string,
+  destDir: string,
+  limits?: {
+    maxTotalBytes?: number;
+    maxEntryBytes?: number;
+    signal?: AbortSignal;
+  },
+): Promise<PureZipExtractResult> {
+  const res = await extractZipArchiveDetailed(zipPath, destDir, limits);
+  return res.status;
 }
 
 // Serialize per-file ZIP mutations so concurrent writers never race on cdOffset.
@@ -1216,8 +1293,16 @@ export async function writeStoredZipDetailed(
   zipPath: string,
   entries: StoredZipSourceEntry[],
   options?: { computeSha1?: boolean; sync?: boolean },
-): Promise<{ ok: boolean; sha1?: string; size?: number }> {
-  if (entries.length === 0 || entries.length >= 0xffff) return { ok: false };
+): Promise<{ ok: boolean; sha1?: string; size?: number; reason?: string }> {
+  if (entries.length === 0) {
+    return { ok: false, reason: "Archive has no entries to write" };
+  }
+  if (entries.length >= 0xffff) {
+    return {
+      ok: false,
+      reason: `Archive has ${entries.length} entries (>= 65,535 ZIP32 limit)`,
+    };
+  }
   const resolvedZip = resolve(zipPath);
   const tmpPath = `${resolvedZip}.${crypto.randomUUID().slice(0, 8)}.zip.tmp`;
   const copyBuf = acquireZipBuffer();
@@ -1225,6 +1310,7 @@ export async function writeStoredZipDetailed(
     ? createStreamHasher({ sha1: true, md5: false })
     : undefined;
   let dstFile: Deno.FsFile | undefined;
+  let succeeded = false;
 
   const emitBytes = async (buf: Uint8Array) => {
     if (buf.byteLength === 0) return;
@@ -1244,14 +1330,19 @@ export async function writeStoredZipDetailed(
 
     for (const item of entries) {
       const normName = normalizeZipPath(item.name).replace(/^\/+/, "");
-      if (!normName || normName.includes("..")) return { ok: false };
+      if (!normName || normName.split("/").some((s) => s === "..")) {
+        return { ok: false, reason: `Unsafe entry name "${item.name}"` };
+      }
       const nameByteLen = utf8Encoder.encode(normName).byteLength;
 
       if (item.data !== undefined) {
         if (
           outOffset + 30 + nameByteLen + item.data.byteLength >= 0xffffffff
         ) {
-          return { ok: false };
+          return {
+            ok: false,
+            reason: "Output ZIP exceeds 4 GiB standard ZIP32 limit",
+          };
         }
         const { newLfh, newCdRec } = buildStoredEntryHeaders(
           normName,
@@ -1267,16 +1358,26 @@ export async function writeStoredZipDetailed(
         continue;
       }
 
-      if (!item.filePath) return { ok: false };
+      if (!item.filePath) {
+        return { ok: false, reason: `Missing source path for "${normName}"` };
+      }
       const srcSt = await Deno.stat(item.filePath);
       const fileSize = srcSt.size;
       if (outOffset + 30 + nameByteLen + fileSize >= 0xffffffff) {
-        return { ok: false };
+        return {
+          ok: false,
+          reason: "Output ZIP exceeds 4 GiB standard ZIP32 limit",
+        };
       }
 
       if (fileSize <= WRITE_SINGLE_READ_MAX_BYTES) {
         const bytes = await Deno.readFile(item.filePath);
-        if (bytes.byteLength !== fileSize) return { ok: false };
+        if (bytes.byteLength !== fileSize) {
+          return {
+            ok: false,
+            reason: `Short read while packing "${normName}"`,
+          };
+        }
         const crc = crc32(bytes);
         const { newLfh, newCdRec } = buildStoredEntryHeadersFromMeta(
           normName,
@@ -1313,7 +1414,12 @@ export async function writeStoredZipDetailed(
           while (written < fileSize) {
             const toRead = Math.min(fileSize - written, copyBuf.byteLength);
             const n = await readExactInto(srcFile, copyBuf, toRead);
-            if (n === 0) return { ok: false };
+            if (n === 0) {
+              return {
+                ok: false,
+                reason: `Unexpected EOF while streaming "${normName}"`,
+              };
+            }
             await emitBytes(copyBuf.subarray(0, n));
             written += n;
             outOffset += n;
@@ -1328,7 +1434,10 @@ export async function writeStoredZipDetailed(
 
     const cdStart = outOffset;
     if (cdStart >= 0xffffffff || cdTotalSize >= 0xffffffff) {
-      return { ok: false };
+      return {
+        ok: false,
+        reason: "Output ZIP Central Directory exceeds 4 GiB ZIP32 limit",
+      };
     }
     const eocdBuf = buildEocdRecord(entries.length, cdTotalSize, cdStart);
     const tailBuf = new Uint8Array(cdTotalSize + eocdBuf.byteLength);
@@ -1349,17 +1458,25 @@ export async function writeStoredZipDetailed(
 
     const digest = hasher ? await hasher.digest() : undefined;
     await renameWithWindowsRetry(tmpPath, resolvedZip);
+    succeeded = true;
     return { ok: true, sha1: digest?.sha1, size: outOffset };
-  } catch {
-    hasher?.dispose();
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    if (!succeeded) {
+      hasher?.dispose();
+    }
     try {
       dstFile?.close();
     } catch {
       // ignore
     }
-    await Deno.remove(tmpPath).catch(() => {});
-    return { ok: false };
-  } finally {
+    if (!succeeded) {
+      await Deno.remove(tmpPath).catch(() => {});
+    }
     releaseZipBuffer(copyBuf);
   }
 }
@@ -1393,7 +1510,9 @@ export async function appendOrReplaceZipEntry(
     : content;
   const normNewName = normalizeZipPath(entryName).replace(/^\/+/, "");
   const lowerNewName = normNewName.toLowerCase();
-  if (!normNewName || normNewName.includes("..")) return false;
+  if (!normNewName || normNewName.split("/").some((s) => s === "..")) {
+    return false;
+  }
 
   const resolvedZip = resolve(zipPath);
   const lockKey = Deno.build.os === "windows" || Deno.build.os === "darwin"
