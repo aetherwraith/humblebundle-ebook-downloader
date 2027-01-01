@@ -24,12 +24,12 @@ import {
   writeRawStdout,
 } from "./progressWrapper.ts";
 import { buildComicInfoXml } from "./sidecars.ts";
-import { unwrapChecksumsMap } from "./sqliteCatalog.ts";
+import { LibraryStateStore, unwrapChecksumsMap } from "./sqliteCatalog.ts";
 import { CryptoWorkerPool } from "./workerPool.ts";
 import {
   extractZipArchiveDetailed,
-  listZipEntries,
   StoredZipSourceEntry,
+  withZipArchive,
   writeStoredZipDetailed,
 } from "./zipReader.ts";
 import { Checksums } from "../types/bundle.ts";
@@ -908,11 +908,116 @@ async function transcodeComicImage(
   }
 }
 
+interface CachedOptDecision {
+  sig: string;
+  size: number;
+  mtimeMs: number;
+  status: "optimized" | "no_eligible" | "low_savings";
+}
+
+function parseCachedOptDecision(
+  raw: Record<string, unknown> | undefined,
+): CachedOptDecision | undefined {
+  if (!raw) return undefined;
+  const sig = typeof raw.sig === "string" ? raw.sig : undefined;
+  const size = typeof raw.size === "number" ? raw.size : undefined;
+  const mtimeMs = typeof raw.mtimeMs === "number" ? raw.mtimeMs : undefined;
+  const status = raw.status;
+  if (
+    !sig ||
+    size === undefined ||
+    mtimeMs === undefined ||
+    (status !== "optimized" && status !== "no_eligible" &&
+      status !== "low_savings")
+  ) {
+    return undefined;
+  }
+  return { sig, size, mtimeMs, status };
+}
+
+/**
+ * Inspects a `.cbz` archive's Central Directory (and when `--cbz-max-height` is set on an
+ * already-target-format Stored archive, peeks only 64-byte/64-KiB image headers directly
+ * inside the ZIP without extracting a single file to disk) to determine if any page needs
+ * transcoding or downscaling.
+ */
+async function inspectCbzEligibility(
+  zipPath: string,
+  targetFormat: CbzTargetFormat,
+  allPages: boolean,
+  overwrite: boolean,
+  maxHeight?: number,
+): Promise<{ valid: boolean; eligible: boolean; candidateCount: number }> {
+  const res = await withZipArchive(zipPath, async (archive) => {
+    let formatEligibleCount = 0;
+    for (const entry of archive.entries) {
+      if (
+        isEligibleCbzPage(
+          entry.fileName,
+          targetFormat,
+          allPages,
+          overwrite,
+          false,
+        )
+      ) {
+        formatEligibleCount++;
+      }
+    }
+    if (formatEligibleCount > 0) {
+      return {
+        valid: true,
+        eligible: true,
+        candidateCount: formatEligibleCount,
+      };
+    }
+    if (!maxHeight) {
+      return { valid: true, eligible: false, candidateCount: 0 };
+    }
+
+    // All pages are already in the target format — peek Stored image headers directly
+    // inside the ZIP to skip archives whose pages are already <= maxHeight!
+    const imageEntries = archive.entries.filter((e) =>
+      isEligibleCbzPage(e.fileName, targetFormat, allPages, overwrite, true)
+    );
+    if (imageEntries.length === 0) {
+      return { valid: true, eligible: false, candidateCount: 0 };
+    }
+
+    for (const entry of imageEntries) {
+      if (entry.compressionMethod !== 0) {
+        // Deflated entry: fall back to extraction to check dimensions
+        return {
+          valid: true,
+          eligible: true,
+          candidateCount: imageEntries.length,
+        };
+      }
+      const ext = extname(entry.fileName).toLowerCase();
+      const probeBytes = ext === ".jpg" || ext === ".jpeg" ? 65536 : 64;
+      const prefix = await archive.readStoredEntryPrefix(entry, probeBytes);
+      const dims = prefix ? parseImageDimensionsFromBytes(prefix) : undefined;
+      if (!dims || dims.height > maxHeight) {
+        return {
+          valid: true,
+          eligible: true,
+          candidateCount: imageEntries.length,
+        };
+      }
+    }
+
+    return { valid: true, eligible: false, candidateCount: 0 };
+  });
+
+  if (!res) return { valid: false, eligible: false, candidateCount: 0 };
+  return res;
+}
+
 /**
  * Re-encodes lossless `.png`/`.bmp`/`.tif` comic pages (or all image pages when
  * `--all-pages` is passed) inside local `.cbz` archives into high-quality WebP,
- * AVIF, or JPEG (using `cwebp`, `avifenc`, `magick`, or `ffmpeg`). Peeks at the
- * ZIP Central Directory first to skip ineligible archives in <1ms without extracting,
+ * AVIF, or JPEG (using `cwebp`, `avifenc`, `magick`, or `ffmpeg`). Uses SQLite
+ * `metadata_cache` (0 ms repeat skips) + in-ZIP Central Directory & Stored image
+ * header peeks (~2 ms without extracting) to skip already-optimized archives,
  * keeps the smaller of original vs re-encoded per page, and preserves `originalApiHash`
  * so subsequent `sync`/`verify` runs never re-download the archive.
  */
@@ -922,6 +1027,7 @@ export async function optimizeCbzLibrary(
   options: Options,
   progress?: MultiBarWrapper,
   signal?: AbortSignal,
+  stateStore?: LibraryStateStore,
 ): Promise<OptimizeCbzResult> {
   // Include both native .cbz items and converted .cbr -> .cbz siblings on disk
   const cbzCandidates: DownloadInfo[] = [];
@@ -1035,6 +1141,43 @@ export async function optimizeCbzLibrary(
 
   const statMap = await statFilesBatched(cbzItems.map((d) => d.filePath));
   const rawChecksums = unwrapChecksumsMap(checksums);
+  const optSig = `${targetFormat}:q${quality}:h${maxHeight ?? 0}:all${
+    allPages ? 1 : 0
+  }:min${minSavingsPct}`;
+  const cachedDecisions = !overwrite && stateStore
+    ? stateStore.loadCachedMetadataBySource("optimize-cbz")
+    : undefined;
+  const pendingDecisionWrites: Array<{
+    cacheKey: string;
+    source: string;
+    payload: Record<string, unknown>;
+  }> = [];
+  const flushDecisionCache = () => {
+    if (!stateStore || pendingDecisionWrites.length === 0) return;
+    try {
+      stateStore.setCachedMetadataBatch(pendingDecisionWrites);
+    } catch {
+      // Non-fatal cache write error
+    }
+    pendingDecisionWrites.length = 0;
+  };
+  const recordDecision = (
+    cacheKey: string,
+    size: number,
+    mtimeMs: number,
+    status: CachedOptDecision["status"],
+  ) => {
+    if (dryRun || !stateStore) return;
+    pendingDecisionWrites.push({
+      cacheKey: `optimize-cbz:${cacheKey}`,
+      source: "optimize-cbz",
+      payload: { sig: optSig, size, mtimeMs, status },
+    });
+    if (pendingDecisionWrites.length >= 25) {
+      flushDecisionCache();
+    }
+  };
+
   let optimized = 0;
   let skippedNoPng = 0;
   let skippedLowSavings = 0;
@@ -1083,283 +1226,324 @@ export async function optimizeCbzLibrary(
     });
   }
 
-  for (const item of cbzItems) {
-    if (signal?.aborted) break;
-    const st = statMap.get(item.filePath);
-    if (!st || !st.isFile || st.size === 0) {
-      skippedMissing++;
-      optBar?.increment(1, { file: item.fileName });
-      continue;
-    }
-
-    // Fast-path Central Directory peek (<1ms) to skip ineligible CBZs without extracting gigabytes
-    const cdEntries = await listZipEntries(item.filePath);
-    if (!cdEntries) {
-      recordCbzFailure(item, "Invalid or unreadable ZIP Central Directory");
-      optBar?.increment(1, { file: item.fileName });
-      continue;
-    }
-    const eligibleCdEntries = cdEntries.filter((name) =>
-      isEligibleCbzPage(
-        name,
-        targetFormat,
-        allPages,
-        overwrite,
-        Boolean(maxHeight),
-      )
-    );
-    if (eligibleCdEntries.length === 0) {
-      skippedNoPng++;
-      optBar?.increment(1, { file: item.fileName });
-      continue;
-    }
-
-    if (dryRun) {
-      progressLog(
-        progress,
-        `[Dry Run] Would optimize up to ${eligibleCdEntries.length} page(s) in ${item.fileName} -> .${targetFormat} (q=${quality}${
-          maxHeight ? `, max-height=${maxHeight}px` : ""
-        })`,
-      );
-      optimized++;
-      optBar?.increment(1, { file: item.fileName });
-      continue;
-    }
-
-    optBar?.update(optBar.getValue(), { file: `Extracting: ${item.fileName}` });
-    const stagingDir = await pickStagingDir(item.filePath, st.size, "cbr2cbz");
-    registerActiveStagingDir(stagingDir);
-    let pageBar: ReturnType<MultiBarWrapper["create"]> | undefined;
-    try {
-      await Deno.mkdir(stagingDir, { recursive: true });
-      const extRes = await extractZipArchiveDetailed(
-        item.filePath,
-        stagingDir,
-        { signal },
-      );
+  try {
+    for (const item of cbzItems) {
       if (signal?.aborted) break;
-      if (extRes.status !== "extracted") {
-        recordCbzFailure(
-          item,
-          extRes.reason
-            ? `ZIP extraction failed (${extRes.status}): ${extRes.reason}`
-            : `ZIP extraction failed (${extRes.status})`,
-        );
-        continue;
-      }
-      const extractedFiles = (await collectFilesRecursive(stagingDir))
-        .sort((a, b) => numericCollator.compare(a, b));
-      const targetPages = extractedFiles.filter((f) =>
-        isEligibleCbzPage(
-          relative(stagingDir, f),
-          targetFormat,
-          allPages,
-          overwrite,
-          Boolean(maxHeight),
-        )
-      );
-      if (targetPages.length === 0) {
-        skippedNoPng++;
+      const st = statMap.get(item.filePath);
+      if (!st || !st.isFile || st.size === 0) {
+        skippedMissing++;
+        optBar?.increment(1, { file: item.fileName });
         continue;
       }
 
-      optBar?.update(optBar.getValue(), { file: item.fileName });
-      pageBar = progress && !options.json
-        ? progress.create(targetPages.length, 0, {
-          file: `Encoding pages (${item.fileName})`,
-        })
-        : undefined;
-
-      const newExt = `.${targetFormat}`;
-      const entries: StoredZipSourceEntry[] = [];
-      let transcodedCount = 0;
-      let archiveDownscaled = 0;
-      const encConcurrency = Math.max(
-        1,
-        Math.min(options.hashParallel || 4, 8),
-      );
-      const replacements = new Map<string, { rel: string; path: string }>();
-
-      // Continuous pull-worker pool keeps all CPU cores busy without wave-barrier stalls
-      let nextPageIdx = 0;
-      const runPageWorker = async () => {
-        while (nextPageIdx < targetPages.length && !signal?.aborted) {
-          const srcPagePath = targetPages[nextPageIdx++];
-          const pageLabel = basename(srcPagePath);
-          try {
-            const relPage = relative(stagingDir, srcPagePath);
-            let downscaleHeight: number | undefined;
-            if (maxHeight) {
-              const dims = await readImageDimensions(srcPagePath);
-              if (dims && dims.height > maxHeight) {
-                downscaleHeight = maxHeight;
-              }
-            }
-            // If height is already <= maxHeight and page wouldn't otherwise be transcoded, skip!
-            if (
-              !downscaleHeight &&
-              !isEligibleCbzPage(
-                relPage,
-                targetFormat,
-                allPages,
-                overwrite,
-                false,
-              )
-            ) {
-              continue;
-            }
-            const pageEncoder = downscaleHeight && resizeEncoder
-              ? resizeEncoder
-              : encoder;
-            const effectiveDownscale = pageEncoder === "avifenc"
-              ? undefined
-              : downscaleHeight;
-            const sameExt = extname(srcPagePath).toLowerCase() === newExt;
-            const dstPath = sameExt
-              ? `${srcPagePath}.reenc${newExt}`
-              : replaceFileExtension(srcPagePath, newExt);
-            const finalRel = relative(
-              stagingDir,
-              replaceFileExtension(srcPagePath, newExt),
-            ).replaceAll("\\", "/");
-            const ok = await transcodeComicImage(
-              pageEncoder,
-              srcPagePath,
-              dstPath,
-              targetFormat,
-              quality,
-              effectiveDownscale,
-              signal,
-            );
-            if (ok) {
-              const [origSt, newSt] = await Promise.all([
-                Deno.stat(srcPagePath),
-                Deno.stat(dstPath),
-              ]);
-              if (newSt.size < origSt.size) {
-                replacements.set(srcPagePath, {
-                  rel: finalRel,
-                  path: dstPath,
-                });
-                transcodedCount++;
-                if (effectiveDownscale) archiveDownscaled++;
-              } else {
-                await Deno.remove(dstPath).catch(() => {});
-              }
-            }
-          } finally {
-            pageBar?.increment(1, { file: `Page: ${pageLabel}` });
-          }
-        }
-      };
-      await Promise.all(
-        Array.from(
-          { length: Math.min(encConcurrency, targetPages.length) },
-          () => runPageWorker(),
-        ),
-      );
-
-      if (pageBar && progress) {
-        progress.remove(pageBar);
-        pageBar = undefined;
-      }
-
-      if (signal?.aborted) break;
-      if (transcodedCount === 0) {
-        skippedLowSavings++;
-        continue;
-      }
-
-      optBar?.update(optBar.getValue(), {
-        file: `Repacking: ${item.fileName}`,
-      });
-
-      for (const f of extractedFiles) {
-        const rep = replacements.get(f);
-        if (rep) {
-          entries.push({ name: rep.rel, filePath: rep.path });
-        } else {
-          entries.push({
-            name: relative(stagingDir, f).replaceAll("\\", "/"),
-            filePath: f,
-          });
-        }
-      }
-
-      const candidateCbz = `${item.filePath}.${
-        crypto.randomUUID().slice(0, 8)
-      }.opt.cbz`;
-      const wrote = await writeStoredZipDetailed(candidateCbz, entries, {
-        computeSha1: true,
-        sync: true,
-      });
-      if (signal?.aborted || !wrote.ok || !wrote.size) {
-        await Deno.remove(candidateCbz).catch(() => {});
-        if (!signal?.aborted) {
-          recordCbzFailure(
-            item,
-            wrote.reason
-              ? `Failed writing optimized CBZ: ${wrote.reason}`
-              : "Failed writing optimized CBZ (empty or incomplete output)",
-          );
-        }
-        continue;
-      }
-
-      const savingsPct = ((st.size - wrote.size) / st.size) * 100;
-      if (savingsPct < minSavingsPct) {
-        await Deno.remove(candidateCbz).catch(() => {});
-        skippedLowSavings++;
-        continue;
-      }
-
-      await renameWithWindowsRetry(candidateCbz, item.filePath);
-      if (options.preserveMtime && !isNaN(item.date.getTime())) {
-        await Deno.utime(item.filePath, item.date, item.date).catch(() => {});
-      }
-      const newStat = await Deno.stat(item.filePath);
-      const cacheKey = getChecksumCacheKey(
+      const itemCacheKey = getChecksumCacheKey(
         item.filePath,
         item.fileName,
         options.downloadFolder,
       );
-      const prev = rawChecksums[cacheKey];
-      checksums[cacheKey] = {
-        ...prev,
-        ...(wrote.sha1 ? { sha1: wrote.sha1 } : {}),
-        verifiedSize: newStat.size,
-        ...(newStat.mtime ? { verifiedMtime: newStat.mtime.getTime() } : {}),
-        embeddedComicInfo: true,
-        originalApiHash: prev?.originalApiHash ??
-          getExpectedApiHashFingerprint(item),
-        lastVerifiedAt: Date.now(),
-      };
+      const itemMtimeMs = st.mtime?.getTime() ?? 0;
 
-      bytesBefore += st.size;
-      bytesAfter += newStat.size;
-      pagesDownscaled += archiveDownscaled;
-      optimized++;
-      progressDebug(
-        progress,
-        `Optimized ${item.fileName}: ${formatBytes(st.size)} -> ${
-          formatBytes(newStat.size)
-        } (-${savingsPct.toFixed(1)}%)`,
-      );
-    } catch (err) {
-      if (signal?.aborted) break;
-      recordCbzFailure(
-        item,
-        err instanceof Error ? err.message : String(err),
-      );
-    } finally {
-      if (pageBar && progress) {
-        progress.remove(pageBar);
-        pageBar = undefined;
+      // Layer 1: 0 ms SQLite optimization-decision cache check (invalidates on flag/size/mtime change)
+      if (cachedDecisions) {
+        const prevDecision = parseCachedOptDecision(
+          cachedDecisions.get(`optimize-cbz:${itemCacheKey}`),
+        );
+        if (
+          prevDecision &&
+          prevDecision.sig === optSig &&
+          prevDecision.size === st.size &&
+          Math.abs(prevDecision.mtimeMs - itemMtimeMs) < 2000
+        ) {
+          if (prevDecision.status === "low_savings") {
+            skippedLowSavings++;
+          } else {
+            skippedNoPng++;
+          }
+          optBar?.increment(1, { file: item.fileName });
+          continue;
+        }
       }
-      await Deno.remove(stagingDir, { recursive: true }).catch(() => {});
-      unregisterActiveStagingDir(stagingDir);
-      optBar?.increment(1, { file: item.fileName });
+
+      // Layer 2: Central Directory + in-ZIP Stored image header peek (zero extraction!)
+      const eligibility = await inspectCbzEligibility(
+        item.filePath,
+        targetFormat,
+        allPages,
+        overwrite,
+        maxHeight,
+      );
+      if (!eligibility.valid) {
+        recordCbzFailure(item, "Invalid or unreadable ZIP Central Directory");
+        optBar?.increment(1, { file: item.fileName });
+        continue;
+      }
+      if (!eligibility.eligible) {
+        skippedNoPng++;
+        recordDecision(itemCacheKey, st.size, itemMtimeMs, "no_eligible");
+        optBar?.increment(1, { file: item.fileName });
+        continue;
+      }
+
+      if (dryRun) {
+        progressLog(
+          progress,
+          `[Dry Run] Would optimize up to ${eligibility.candidateCount} page(s) in ${item.fileName} -> .${targetFormat} (q=${quality}${
+            maxHeight ? `, max-height=${maxHeight}px` : ""
+          })`,
+        );
+        optimized++;
+        optBar?.increment(1, { file: item.fileName });
+        continue;
+      }
+
+      optBar?.update(optBar.getValue(), {
+        file: `Extracting: ${item.fileName}`,
+      });
+      const stagingDir = await pickStagingDir(
+        item.filePath,
+        st.size,
+        "cbr2cbz",
+      );
+      registerActiveStagingDir(stagingDir);
+      let pageBar: ReturnType<MultiBarWrapper["create"]> | undefined;
+      try {
+        await Deno.mkdir(stagingDir, { recursive: true });
+        const extRes = await extractZipArchiveDetailed(
+          item.filePath,
+          stagingDir,
+          { signal },
+        );
+        if (signal?.aborted) break;
+        if (extRes.status !== "extracted") {
+          recordCbzFailure(
+            item,
+            extRes.reason
+              ? `ZIP extraction failed (${extRes.status}): ${extRes.reason}`
+              : `ZIP extraction failed (${extRes.status})`,
+          );
+          continue;
+        }
+        const extractedFiles = (await collectFilesRecursive(stagingDir))
+          .sort((a, b) => numericCollator.compare(a, b));
+        const targetPages = extractedFiles.filter((f) =>
+          isEligibleCbzPage(
+            relative(stagingDir, f),
+            targetFormat,
+            allPages,
+            overwrite,
+            Boolean(maxHeight),
+          )
+        );
+        if (targetPages.length === 0) {
+          skippedNoPng++;
+          recordDecision(itemCacheKey, st.size, itemMtimeMs, "no_eligible");
+          continue;
+        }
+
+        optBar?.update(optBar.getValue(), { file: item.fileName });
+        pageBar = progress && !options.json
+          ? progress.create(targetPages.length, 0, {
+            file: `Encoding pages (${item.fileName})`,
+          })
+          : undefined;
+
+        const newExt = `.${targetFormat}`;
+        const entries: StoredZipSourceEntry[] = [];
+        let transcodedCount = 0;
+        let archiveDownscaled = 0;
+        const encConcurrency = Math.max(
+          1,
+          Math.min(options.hashParallel || 4, 8),
+        );
+        const replacements = new Map<string, { rel: string; path: string }>();
+
+        // Continuous pull-worker pool keeps all CPU cores busy without wave-barrier stalls
+        let nextPageIdx = 0;
+        const runPageWorker = async () => {
+          while (nextPageIdx < targetPages.length && !signal?.aborted) {
+            const srcPagePath = targetPages[nextPageIdx++];
+            const pageLabel = basename(srcPagePath);
+            try {
+              const relPage = relative(stagingDir, srcPagePath);
+              let downscaleHeight: number | undefined;
+              if (maxHeight) {
+                const dims = await readImageDimensions(srcPagePath);
+                if (dims && dims.height > maxHeight) {
+                  downscaleHeight = maxHeight;
+                }
+              }
+              // If height is already <= maxHeight and page wouldn't otherwise be transcoded, skip!
+              if (
+                !downscaleHeight &&
+                !isEligibleCbzPage(
+                  relPage,
+                  targetFormat,
+                  allPages,
+                  overwrite,
+                  false,
+                )
+              ) {
+                continue;
+              }
+              const pageEncoder = downscaleHeight && resizeEncoder
+                ? resizeEncoder
+                : encoder;
+              const effectiveDownscale = pageEncoder === "avifenc"
+                ? undefined
+                : downscaleHeight;
+              const sameExt = extname(srcPagePath).toLowerCase() === newExt;
+              const dstPath = sameExt
+                ? `${srcPagePath}.reenc${newExt}`
+                : replaceFileExtension(srcPagePath, newExt);
+              const finalRel = relative(
+                stagingDir,
+                replaceFileExtension(srcPagePath, newExt),
+              ).replaceAll("\\", "/");
+              const ok = await transcodeComicImage(
+                pageEncoder,
+                srcPagePath,
+                dstPath,
+                targetFormat,
+                quality,
+                effectiveDownscale,
+                signal,
+              );
+              if (ok) {
+                const [origSt, newSt] = await Promise.all([
+                  Deno.stat(srcPagePath),
+                  Deno.stat(dstPath),
+                ]);
+                if (newSt.size < origSt.size) {
+                  replacements.set(srcPagePath, {
+                    rel: finalRel,
+                    path: dstPath,
+                  });
+                  transcodedCount++;
+                  if (effectiveDownscale) archiveDownscaled++;
+                } else {
+                  await Deno.remove(dstPath).catch(() => {});
+                }
+              }
+            } finally {
+              pageBar?.increment(1, { file: `Page: ${pageLabel}` });
+            }
+          }
+        };
+        await Promise.all(
+          Array.from(
+            { length: Math.min(encConcurrency, targetPages.length) },
+            () => runPageWorker(),
+          ),
+        );
+
+        if (pageBar && progress) {
+          progress.remove(pageBar);
+          pageBar = undefined;
+        }
+
+        if (signal?.aborted) break;
+        if (transcodedCount === 0) {
+          skippedLowSavings++;
+          recordDecision(itemCacheKey, st.size, itemMtimeMs, "low_savings");
+          continue;
+        }
+
+        optBar?.update(optBar.getValue(), {
+          file: `Repacking: ${item.fileName}`,
+        });
+
+        for (const f of extractedFiles) {
+          const rep = replacements.get(f);
+          if (rep) {
+            entries.push({ name: rep.rel, filePath: rep.path });
+          } else {
+            entries.push({
+              name: relative(stagingDir, f).replaceAll("\\", "/"),
+              filePath: f,
+            });
+          }
+        }
+
+        const candidateCbz = `${item.filePath}.${
+          crypto.randomUUID().slice(0, 8)
+        }.opt.cbz`;
+        const wrote = await writeStoredZipDetailed(candidateCbz, entries, {
+          computeSha1: true,
+          sync: true,
+        });
+        if (signal?.aborted || !wrote.ok || !wrote.size) {
+          await Deno.remove(candidateCbz).catch(() => {});
+          if (!signal?.aborted) {
+            recordCbzFailure(
+              item,
+              wrote.reason
+                ? `Failed writing optimized CBZ: ${wrote.reason}`
+                : "Failed writing optimized CBZ (empty or incomplete output)",
+            );
+          }
+          continue;
+        }
+
+        const savingsPct = ((st.size - wrote.size) / st.size) * 100;
+        if (savingsPct < minSavingsPct) {
+          await Deno.remove(candidateCbz).catch(() => {});
+          skippedLowSavings++;
+          recordDecision(itemCacheKey, st.size, itemMtimeMs, "low_savings");
+          continue;
+        }
+
+        await renameWithWindowsRetry(candidateCbz, item.filePath);
+        if (options.preserveMtime && !isNaN(item.date.getTime())) {
+          await Deno.utime(item.filePath, item.date, item.date).catch(() => {});
+        }
+        const newStat = await Deno.stat(item.filePath);
+        const cacheKey = itemCacheKey;
+        const prev = rawChecksums[cacheKey];
+        checksums[cacheKey] = {
+          ...prev,
+          ...(wrote.sha1 ? { sha1: wrote.sha1 } : {}),
+          verifiedSize: newStat.size,
+          ...(newStat.mtime ? { verifiedMtime: newStat.mtime.getTime() } : {}),
+          embeddedComicInfo: true,
+          originalApiHash: prev?.originalApiHash ??
+            getExpectedApiHashFingerprint(item),
+          lastVerifiedAt: Date.now(),
+        };
+        recordDecision(
+          cacheKey,
+          newStat.size,
+          newStat.mtime?.getTime() ?? 0,
+          "optimized",
+        );
+
+        bytesBefore += st.size;
+        bytesAfter += newStat.size;
+        pagesDownscaled += archiveDownscaled;
+        optimized++;
+        progressDebug(
+          progress,
+          `Optimized ${item.fileName}: ${formatBytes(st.size)} -> ${
+            formatBytes(newStat.size)
+          } (-${savingsPct.toFixed(1)}%)`,
+        );
+      } catch (err) {
+        if (signal?.aborted) break;
+        recordCbzFailure(
+          item,
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        if (pageBar && progress) {
+          progress.remove(pageBar);
+          pageBar = undefined;
+        }
+        await Deno.remove(stagingDir, { recursive: true }).catch(() => {});
+        unregisterActiveStagingDir(stagingDir);
+        optBar?.increment(1, { file: item.fileName });
+      }
     }
+  } finally {
+    flushDecisionCache();
   }
   progress?.setSummaryProvider(undefined);
   if (optBar && progress) progress.remove(optBar);

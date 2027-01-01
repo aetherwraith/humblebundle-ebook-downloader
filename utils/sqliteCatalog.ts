@@ -1047,6 +1047,48 @@ export class LibraryStateStore {
     `).run(cacheKey, source, JSON.stringify(payload), new Date().toISOString());
   }
 
+  loadCachedMetadataBySource(
+    source: string,
+  ): Map<string, Record<string, unknown>> {
+    const rows = this.db.prepare(
+      "SELECT cache_key, payload_json FROM metadata_cache WHERE source = ?",
+    ).all(source) as Array<{ cache_key: string; payload_json: string }>;
+    const map = new Map<string, Record<string, unknown>>();
+    for (const r of rows) {
+      try {
+        map.set(r.cache_key, JSON.parse(r.payload_json));
+      } catch {
+        // Ignore malformed cache row
+      }
+    }
+    return map;
+  }
+
+  setCachedMetadataBatch(
+    entries: Array<{
+      cacheKey: string;
+      source: string;
+      payload: Record<string, unknown>;
+    }>,
+  ): void {
+    if (entries.length === 0) return;
+    const stmt = this.db.prepare(`
+      INSERT OR REPLACE INTO metadata_cache (cache_key, source, payload_json, fetched_at)
+      VALUES (?, ?, ?, ?)
+    `);
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN");
+    try {
+      for (const e of entries) {
+        stmt.run(e.cacheKey, e.source, JSON.stringify(e.payload), now);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
   upsertTrashEntries(entries: TrashEntryRecord[]): void {
     if (entries.length === 0) return;
     const stmt = this.db.prepare(`

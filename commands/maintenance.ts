@@ -503,6 +503,7 @@ export async function runOptimizeCbzCommand(
   options: Options,
   progress: MultiBarWrapper,
   signal: AbortSignal,
+  stateStore?: LibraryStateStore,
 ): Promise<{ printedJson: boolean; optimized: number; failed: number }> {
   const res = await optimizeCbzLibrary(
     filteredBundles,
@@ -510,6 +511,7 @@ export async function runOptimizeCbzCommand(
     options,
     progress,
     signal,
+    stateStore,
   );
   progress.stop();
   totals.doneDownloads += res.optimized;
@@ -535,6 +537,7 @@ export async function runOptimizePdfCommand(
   options: Options,
   progress: MultiBarWrapper,
   signal: AbortSignal,
+  stateStore?: LibraryStateStore,
 ): Promise<{ printedJson: boolean; optimized: number; failed: number }> {
   const res = await optimizePdfLibrary(
     filteredBundles,
@@ -542,6 +545,7 @@ export async function runOptimizePdfCommand(
     options,
     progress,
     signal,
+    stateStore,
   );
   progress.stop();
   totals.doneDownloads += res.optimized;

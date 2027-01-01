@@ -1274,6 +1274,7 @@ async function runCycle(
           options,
           progress,
           signal,
+          stateStore,
         );
         printedJson = res.printedJson;
         mediaMutatedCount += res.optimized;
@@ -1285,6 +1286,7 @@ async function runCycle(
           options,
           progress,
           signal,
+          stateStore,
         );
         printedJson = res.printedJson;
         mediaMutatedCount += res.optimized;

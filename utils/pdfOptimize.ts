@@ -17,7 +17,7 @@ import {
   progressLog,
   writeRawStdout,
 } from "./progressWrapper.ts";
-import { unwrapChecksumsMap } from "./sqliteCatalog.ts";
+import { LibraryStateStore, unwrapChecksumsMap } from "./sqliteCatalog.ts";
 import { readFileRange } from "./zipReader.ts";
 import { Checksums } from "../types/bundle.ts";
 import { DownloadInfo, Options } from "../types/general.ts";
@@ -194,6 +194,7 @@ export async function optimizePdfLibrary(
   options: Options,
   progress?: MultiBarWrapper,
   signal?: AbortSignal,
+  stateStore?: LibraryStateStore,
 ): Promise<OptimizePdfResult> {
   const pdfItems = items.filter((d) =>
     d.fileName.toLowerCase().endsWith(".pdf")
@@ -257,6 +258,35 @@ export async function optimizePdfLibrary(
   const pdfInfoBin = dryRun ? undefined : await detectCommand(["pdfinfo"]);
   const statMap = await statFilesBatched(pdfItems.map((d) => d.filePath));
   const rawChecksums = unwrapChecksumsMap(checksums);
+  const pdfOptSig = `${preset}:dpi${dpi ?? 0}:min${minSavingsPct}`;
+  const cachedPdfSkips = !overwrite && stateStore
+    ? stateStore.loadCachedMetadataBySource("optimize-pdf")
+    : undefined;
+  const pendingPdfDecisions: Array<{
+    cacheKey: string;
+    source: string;
+    payload: Record<string, unknown>;
+  }> = [];
+  const flushPdfDecisionCache = () => {
+    if (!stateStore || pendingPdfDecisions.length === 0) return;
+    try {
+      stateStore.setCachedMetadataBatch(pendingPdfDecisions);
+    } catch {
+      // Non-fatal cache write error
+    }
+    pendingPdfDecisions.length = 0;
+  };
+  const recordPdfSkip = (cacheKey: string, size: number, mtimeMs: number) => {
+    if (dryRun || !stateStore) return;
+    pendingPdfDecisions.push({
+      cacheKey: `optimize-pdf:${cacheKey}`,
+      source: "optimize-pdf",
+      payload: { sig: pdfOptSig, size, mtimeMs, status: "low_savings" },
+    });
+    if (pendingPdfDecisions.length >= 25) {
+      flushPdfDecisionCache();
+    }
+  };
 
   let optimized = 0;
   let skippedTooSmall = 0;
@@ -334,6 +364,7 @@ export async function optimizePdfLibrary(
         options.downloadFolder,
       );
       const prev = rawChecksums[cacheKey];
+      const itemMtimeMs = st.mtime?.getTime() ?? 0;
       if (
         !overwrite &&
         prev?.embeddedComicInfo === true &&
@@ -342,6 +373,20 @@ export async function optimizePdfLibrary(
         skippedAlreadyOptimized++;
         pdfBar?.increment(1, { file: item.fileName });
         continue;
+      }
+      if (cachedPdfSkips) {
+        const cached = cachedPdfSkips.get(`optimize-pdf:${cacheKey}`);
+        if (
+          cached &&
+          cached.sig === pdfOptSig &&
+          cached.size === st.size &&
+          typeof cached.mtimeMs === "number" &&
+          Math.abs(cached.mtimeMs - itemMtimeMs) < 2000
+        ) {
+          skippedLowSavings++;
+          pdfBar?.increment(1, { file: item.fileName });
+          continue;
+        }
       }
 
       if (await isPdfEncrypted(item.filePath, st.size)) {
@@ -418,6 +463,7 @@ export async function optimizePdfLibrary(
         if (savingsPct < minSavingsPct) {
           await Deno.remove(tmpOut).catch(() => {});
           skippedLowSavings++;
+          recordPdfSkip(cacheKey, st.size, itemMtimeMs);
           progressDebug(
             progress,
             `Skipping ${item.fileName}: only ${
@@ -495,12 +541,16 @@ export async function optimizePdfLibrary(
     }
   };
 
-  await Promise.all(
-    Array.from(
-      { length: Math.min(concurrency, pdfItems.length) },
-      () => runWorker(),
-    ),
-  );
+  try {
+    await Promise.all(
+      Array.from(
+        { length: Math.min(concurrency, pdfItems.length) },
+        () => runWorker(),
+      ),
+    );
+  } finally {
+    flushPdfDecisionCache();
+  }
 
   progress?.setSummaryProvider(undefined);
   if (pdfBar && progress) progress.remove(pdfBar);

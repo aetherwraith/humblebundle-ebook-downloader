@@ -2,7 +2,10 @@ import { assert, assertEquals } from "@std/assert";
 import { exists } from "@std/fs/exists";
 import { join } from "@std/path";
 import { convertCbrToCbz, optimizeCbzLibrary } from "../../utils/cbr2cbz.ts";
-import { createTrackedChecksumMap } from "../../utils/sqliteCatalog.ts";
+import {
+  createTrackedChecksumMap,
+  openLibraryStateStore,
+} from "../../utils/sqliteCatalog.ts";
 import {
   extractZipArchiveDetailed,
   verifyZipArchiveIntegrity,
@@ -171,6 +174,128 @@ Deno.test("optimize-cbz - records detailed failure filename and reason for inval
     assertEquals(res.failures[0].filePath, badCbz);
     assert(res.failures[0].reason.includes("Central Directory"));
   } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+function makeVp8xWebpHeader(width: number, height: number): Uint8Array {
+  const buf = new Uint8Array(32);
+  buf.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+  buf.set([0x57, 0x45, 0x42, 0x50], 8); // WEBP
+  buf.set([0x56, 0x50, 0x38, 0x58], 12); // VP8X
+  const w = width - 1;
+  const h = height - 1;
+  buf[24] = w & 0xff;
+  buf[25] = (w >> 8) & 0xff;
+  buf[26] = (w >> 16) & 0xff;
+  buf[27] = h & 0xff;
+  buf[28] = (h >> 8) & 0xff;
+  buf[29] = (h >> 16) & 0xff;
+  return buf;
+}
+
+Deno.test("optimize-cbz - fast-skips already-sized Stored WebP CBZs via in-ZIP header peek and SQLite decision cache", async () => {
+  const dir = await Deno.makeTempDir();
+  const store = await openLibraryStateStore(dir);
+  try {
+    const sizedCbz = join(dir, "Already Sized.cbz");
+    const tallCbz = join(dir, "Tall Pages.cbz");
+
+    assertEquals(
+      await writeStoredZip(sizedCbz, [
+        { name: "001.webp", data: makeVp8xWebpHeader(1600, 2400) },
+        { name: "002.webp", data: makeVp8xWebpHeader(1500, 2200) },
+      ]),
+      true,
+    );
+    assertEquals(
+      await writeStoredZip(tallCbz, [
+        { name: "001.webp", data: makeVp8xWebpHeader(1600, 2400) },
+        { name: "002.webp", data: makeVp8xWebpHeader(2000, 3200) },
+      ]),
+      true,
+    );
+
+    const makeItem = (name: string, filePath: string): DownloadInfo => ({
+      name,
+      bundle: "Test Bundle",
+      publisher: "Test Publisher",
+      gameKey: "gk_fast",
+      machineName: name.toLowerCase().replaceAll(" ", "_"),
+      fileName: `${name}.cbz`,
+      downloadPath: dir,
+      filePath,
+      url: new URL("https://example.com/comic.cbz"),
+      structName: "CBZ",
+      date: new Date("2025-10-31T00:00:00Z"),
+    });
+
+    const sizedItem = makeItem("Already Sized", sizedCbz);
+    const tallItem = makeItem("Tall Pages", tallCbz);
+    const checksums = createTrackedChecksumMap();
+
+    // 1. Dry-run with maxHeight=2400: in-ZIP header peek skips Already Sized and flags Tall Pages
+    const dryRes = await optimizeCbzLibrary(
+      [sizedItem, tallItem],
+      checksums,
+      {
+        downloadFolder: dir,
+        cbzFormat: "webp",
+        cbzQuality: 82,
+        cbzMaxHeight: 2400,
+        allPages: true,
+        dryRun: true,
+        json: true,
+      } as Options,
+      undefined,
+      undefined,
+      store,
+    );
+    assertEquals(dryRes.skippedNoPng, 1);
+    assertEquals(dryRes.optimized, 1);
+
+    // 2. Non-dry run on Already Sized records `no_eligible` in SQLite metadata_cache
+    const liveRes = await optimizeCbzLibrary(
+      [sizedItem],
+      checksums,
+      {
+        downloadFolder: dir,
+        cbzFormat: "webp",
+        cbzQuality: 82,
+        cbzMaxHeight: 2400,
+        allPages: true,
+        json: true,
+      } as Options,
+      undefined,
+      undefined,
+      store,
+    );
+    assertEquals(liveRes.skippedNoPng, 1);
+    assertEquals(liveRes.optimized, 0);
+    const cachedMap = store.loadCachedMetadataBySource("optimize-cbz");
+    assertEquals(cachedMap.size, 1);
+
+    // 3. Changing maxHeight to 1600 invalidates cache and detects 2400px pages as oversized
+    const tighterRes = await optimizeCbzLibrary(
+      [sizedItem],
+      checksums,
+      {
+        downloadFolder: dir,
+        cbzFormat: "webp",
+        cbzQuality: 82,
+        cbzMaxHeight: 1600,
+        allPages: true,
+        dryRun: true,
+        json: true,
+      } as Options,
+      undefined,
+      undefined,
+      store,
+    );
+    assertEquals(tighterRes.skippedNoPng, 0);
+    assertEquals(tighterRes.optimized, 1);
+  } finally {
+    store.close();
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
 });
