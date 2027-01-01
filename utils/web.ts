@@ -749,13 +749,10 @@ function flushSignedBatch(
 }
 
 function createBatchTimer(fn: () => void): ReturnType<typeof setTimeout> {
-  const timer = setTimeout(fn, 15);
-  try {
-    Deno.unrefTimer(timer as unknown as number);
-  } catch {
-    // Ignore if unrefTimer unavailable
-  }
-  return timer;
+  // Keep this 15 ms batch flush timer ref'd: callers await the Promise resolved by `fn()`,
+  // so unref'ing it lets Deno exit immediately with code 0 when < 25 items are queued and
+  // no other ref'd handles exist on the event loop.
+  return setTimeout(fn, 15);
 }
 
 function enqueueSignedBatchItem(
