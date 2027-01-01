@@ -41,6 +41,10 @@ export interface ZipArchiveHandle {
     entryName: string,
     maxBytes?: number,
   ): Promise<Uint8Array | undefined>;
+  readStoredEntryPrefix(
+    entry: ZipEntryInfo,
+    maxBytes: number,
+  ): Promise<Uint8Array | undefined>;
 }
 
 export type PureZipExtractResult =
@@ -511,6 +515,47 @@ async function extractEntryFromFile(
   return undefined;
 }
 
+async function readStoredEntryPrefixFromFile(
+  file: Deno.FsFile,
+  fileSize: number,
+  entry: ZipEntryInfo,
+  maxBytes: number,
+): Promise<Uint8Array | undefined> {
+  if (entry.isEncrypted || entry.isSymlink || entry.compressionMethod !== 0) {
+    return undefined;
+  }
+  const want = Math.min(entry.compressedSize, maxBytes);
+  if (want <= 0 || entry.localHeaderOffset + 30 > fileSize) return undefined;
+
+  // Single-syscall fast path for small header probes (WebP/PNG/GIF/BMP <= 256 bytes):
+  // reads LFH + filename/extra + image header in one seek+read without extracting!
+  if (want <= 256) {
+    const probeLen = Math.min(
+      fileSize - entry.localHeaderOffset,
+      30 + entry.fileName.length * 3 + 128 + want,
+    );
+    const probe = await readFileRange(file, entry.localHeaderOffset, probeLen);
+    if (probe.byteLength < 30) return undefined;
+    const view = new DataView(probe.buffer, probe.byteOffset, probe.byteLength);
+    if (view.getUint32(0, true) !== LFH_SIG) return undefined;
+    const nameLen = view.getUint16(26, true);
+    const extraLen = view.getUint16(28, true);
+    const relDataOff = 30 + nameLen + extraLen;
+    if (relDataOff + want <= probe.byteLength) {
+      return probe.subarray(relDataOff, relDataOff + want);
+    }
+    const absDataOff = entry.localHeaderOffset + relDataOff;
+    if (absDataOff + want > fileSize) return undefined;
+    return await readFileRange(file, absDataOff, want);
+  }
+
+  const dataOffset = await getEntryDataOffset(file, fileSize, entry);
+  if (dataOffset === undefined || dataOffset + want > fileSize) {
+    return undefined;
+  }
+  return await readFileRange(file, dataOffset, want);
+}
+
 function findMatchingEntry(
   entries: ZipEntryInfo[],
   entryName: string,
@@ -558,6 +603,18 @@ export async function withZipArchive<T>(
           const target = findMatchingEntry(entries, entryName, true);
           if (!target) return undefined;
           return await extractEntryFromFile(file, st.size, target, maxBytes);
+        });
+        ioChain = next;
+        return next;
+      },
+      readStoredEntryPrefix: (entry: ZipEntryInfo, maxBytes: number) => {
+        const next = ioChain.catch(() => {}).then(async () => {
+          return await readStoredEntryPrefixFromFile(
+            file,
+            st.size,
+            entry,
+            maxBytes,
+          );
         });
         ioChain = next;
         return next;
