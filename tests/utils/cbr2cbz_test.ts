@@ -271,9 +271,30 @@ Deno.test("optimize-cbz - fast-skips already-sized Stored WebP CBZs via in-ZIP h
       store,
     );
     assertEquals(liveRes.skippedNoPng, 1);
+    assertEquals(liveRes.skippedCached, 0);
     assertEquals(liveRes.optimized, 0);
     const cachedMap = store.loadCachedMetadataBySource("optimize-cbz");
     assertEquals(cachedMap.size, 1);
+
+    // 2b. Repeat run with identical settings hits 0 ms SQLite cache (`skippedCached === 1`)
+    const cachedRes = await optimizeCbzLibrary(
+      [sizedItem],
+      checksums,
+      {
+        downloadFolder: dir,
+        cbzFormat: "webp",
+        cbzQuality: 82,
+        cbzMaxHeight: 2400,
+        allPages: true,
+        json: true,
+      } as Options,
+      undefined,
+      undefined,
+      store,
+    );
+    assertEquals(cachedRes.skippedCached, 1);
+    assertEquals(cachedRes.skippedNoPng, 0);
+    assertEquals(cachedRes.optimized, 0);
 
     // 3. Changing maxHeight to 1600 invalidates cache and detects 2400px pages as oversized
     const tighterRes = await optimizeCbzLibrary(
