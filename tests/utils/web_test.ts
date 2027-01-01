@@ -678,3 +678,57 @@ Deno.test("fetchBundleDetails & refreshDownloadUrl - fails fast on Next.js soft-
     globalThis.fetch = origFetch;
   }
 });
+
+Deno.test("refreshDownloadUrl - single-item signed-URL batch timer keeps event loop alive", async () => {
+  const script = `
+    import { refreshDownloadUrl } from "./utils/web.ts";
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.includes("/home/library/") && init?.method !== "POST") {
+        return new Response('<script src="/_next/static/chunks/main.js"></script>', {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      if (url.includes("/_next/static/chunks/main.js")) {
+        return new Response('createServerReference("0123456789abcdef0123456789abcdef01234567",callServer,void 0,findSourceMapURL,"getSignedUrlsForEntitlements")', {
+          status: 200,
+          headers: { "content-type": "application/javascript" },
+        });
+      }
+      return new Response('0:{"a":"$@1","f":"","b":"build"}\\n1:{"ok":true,"data":{"signedUrls":{"book":{"dl":{"book.cbz":"https://cdn.example.com/signed-book.cbz"}}}}}\\n', {
+        status: 200,
+        headers: { "content-type": "text/x-component" },
+      });
+    };
+    const url = await refreshDownloadUrl({
+      bundle: "Test",
+      gameKey: "gk1",
+      name: "Book",
+      machineName: "book",
+      fileName: "book.cbz",
+      downloadPath: "/tmp",
+      filePath: "/tmp/book.cbz",
+      url: new URL("https://www.humblebundle.com/book.cbz"),
+      structName: "CBZ",
+      entitlementId: "ent_1",
+      webFilename: "book.cbz",
+      date: new Date(),
+    }, { authToken: "ory_kratos_session=test", downloadFolder: "/tmp" }, true);
+    console.log("RESOLVED:" + url.href);
+  `;
+  const out = await new Deno.Command(Deno.execPath(), {
+    args: ["eval", script],
+    stdin: "null",
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  const stdout = new TextDecoder().decode(out.stdout);
+  const stderr = new TextDecoder().decode(out.stderr);
+  assertEquals(out.success, true, `Subprocess failed: ${stderr}`);
+  assertEquals(
+    stdout.includes("RESOLVED:https://cdn.example.com/signed-book.cbz"),
+    true,
+    `Expected batch timer to fire and resolve URL, got stdout=${stdout} stderr=${stderr}`,
+  );
+});
